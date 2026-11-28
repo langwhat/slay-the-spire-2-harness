@@ -79,6 +79,7 @@ from sts2_harness.journal_models import (
     BlobEncoding,
     BlobKind,
     ConfigurationSnapshot,
+    DeckContextPolicy,
     HandoffRecord,
     InputDelta,
     MaterialFailed,
@@ -218,6 +219,7 @@ class Manifest(native.WireModel):
     capacity_policy: CapacityPolicy = CapacityPolicy()
     minimal: bool = False
     run_context_policy: Literal["node_local_v1", "act_local_v1"] = "act_local_v1"
+    deck_context_policy: DeckContextPolicy = DeckContextPolicy.NODE_LOCAL_V1
     state_format: Literal["sections_v2"] = "sections_v2"
     seed: str | None = None
     template: str | None = None

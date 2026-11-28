@@ -21,7 +21,12 @@ from sts2_harness.game import (
     RunEndReason,
     SessionStopped,
 )
-from sts2_harness.journal import Manifest, SessionMaterials, current_core_identity
+from sts2_harness.journal import (
+    DeckContextPolicy,
+    Manifest,
+    SessionMaterials,
+    current_core_identity,
+)
 from sts2_harness.live_session import live_session
 from sts2_harness.llm.client import Llm
 from sts2_harness.llm.messages import ModelUnavailable
@@ -181,6 +186,7 @@ async def run_interactive(
                 archive = directory / recording_id / "archive.sqlite"
                 manifest = Manifest(
                     minimal=configuration.minimal,
+                    deck_context_policy=DeckContextPolicy.ACT_LOCAL_V1,
                     capacity_policy=CapacityPolicy.for_configuration(model),
                     materials=materials.settings
                     if materials is not None

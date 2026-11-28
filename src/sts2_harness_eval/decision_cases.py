@@ -11,6 +11,7 @@ from sts2_harness.context.models import AutomaticProgress
 from sts2_harness.decisions import BattleReport
 from sts2_harness.fights import Fight, FightEncounter
 from sts2_harness.game import Catalog, Inspect
+from sts2_harness.journal import DeckContextPolicy
 from sts2_harness.journal_models import NativeSnapshot
 from sts2_harness.note_values import NotesView
 from sts2_harness.results import ActionOutcome, Outcome, PlanData
@@ -161,6 +162,7 @@ class DecisionCase(RecordedDecision):
     combat_history: native.HistoryData | None = None
     decision_tool: str
     decision_offer: str | None = None
+    deck_context_policy: DeckContextPolicy | None = None
 
 
 class DecisionVerdict(StrEnum):

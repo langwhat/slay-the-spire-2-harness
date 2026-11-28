@@ -17,6 +17,7 @@ from sts2_harness.decisions import (
     ActTask,
     CardRewardChoice,
     CardRewardPlan,
+    CombatHandoff,
     Decision,
     DecisionSource,
     DecisionTask,
@@ -34,6 +35,7 @@ from sts2_harness.diagnostics import Diagnostics, MechanismTracker
 from sts2_harness.execution.recovery import DecisionInterrupted, ToolRecoveryBudget
 from sts2_harness.knowledge import DocumentView
 from sts2_harness.llm.messages import ModelClient, ModelReply, ToolCall
+from sts2_harness.note_values import NotesView
 from sts2_harness.prompts import PackagedPrompts, PromptReader
 from sts2_harness.results import (
     ActionCompleted,
@@ -376,7 +378,8 @@ class DeckAgent(Agent):
         self._previewed_offer_ref: str | None = None
         self._choice: PendingCardChoice | None = None
         self._resolutions: list[CardResolution] = []
-        self._notes_delivered = False
+        self._delivered_notes: NotesView | None = None
+        self._delivered_battle: CombatHandoff | None = None
 
     def _accepts_tools(self, tools: ToolCatalog) -> bool:
         return tuple(tool.name for tool in tools.definitions) == (ToolName.RUN_DECK_CHOICE,)
@@ -432,13 +435,25 @@ class DeckAgent(Agent):
     ) -> None:
         if not isinstance(task, ActTask):
             raise TypeError("Deck accepts action tasks only.")
-        context.begin_group(observation, self._notes.read(), None)
-        notes = (
-            self._notes.read() if not self._notes_delivered and not self._tools.minimal else MISSING
+        current_notes = self._notes.read()
+        context.begin_group(observation, current_notes, None)
+        notes: NotesView | MISSING = (
+            current_notes
+            if not self._tools.minimal and current_notes != self._delivered_notes
+            else MISSING
         )
         previous = task.handoff or task.previous_battle
+        if (
+            previous is not None
+            and self._delivered_battle is not None
+            and previous.report == self._delivered_battle.report
+        ):
+            previous = self._delivered_battle
         context.append_task(RunActInput(notes, None, previous), observation)
-        self._notes_delivered = True
+        if not self._tools.minimal:
+            self._delivered_notes = current_notes
+        if previous is not None:
+            self._delivered_battle = previous
 
     def _close_query(
         self,
@@ -498,6 +513,8 @@ class DeckAgent(Agent):
         self._preview_pending = None
         self._previewed_offer_ref = None
         view = self._reward_view(observation, resolved)
+        if self._context is not None:
+            self._context.begin_group(view, self._notes.read(), None)
         completed = False
         try:
             decision = await super().decide(task, view)

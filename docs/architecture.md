@@ -49,10 +49,10 @@ The core runs its own model/tool loop, orchestration, role contexts, and skill d
 `DefaultFlow.run()` (in `loop.py`) is one loop:
 
 1. Get a ready observation from the game.
-2. If this is the first act or the native act number changed, create a fresh `RunAgent` and call `enter_act`. The new agent starts from the current public state, the current strategy notes, and the act's guidance. Nothing from the previous act's conversation carries over.
+2. If this is the first act or the native act number changed, create a fresh `RunAgent`, reset any active `DeckAgent`, and call `enter_act`. The new Run agent starts from the current public state, the current strategy notes, and the act's guidance. Nothing from the previous act's conversation carries over.
 3. If Combat owns the current decision, create a `CombatAgent` for this battle and run a `CombatTask` until the battle ends. The task returns a combat handoff: a program-written report plus the Combat role's review.
 4. Otherwise, pick the decision source:
-   - a card reward offer or a card-adding selection goes to a `DeckAgent`;
+   - a card reward offer or a card-adding selection goes to the act's lazily created `DeckAgent`;
    - everything else goes to the `RunAgent`.
 5. Run one execution unit with `Execution.run_unit(source, task)`. A pending combat handoff rides along on the next Run task. If Combat starts again before Run gets a decision, Run receives a handoff-only task first.
 
@@ -82,14 +82,14 @@ Decisions are plain data:
 | Role | Agent lifetime | Context | Tools |
 | --- | --- | --- | --- |
 | Run | One native act | One per act (append-only across nodes, compacted on capacity) | `run_act`, `run_plan`, `run_next`, `run_notes`, `run_inspect`, `run_knowledge`, `run_skill` |
-| Deck | One node's visible card reward groups or card-adding selection | Its own, across re-decisions until those rewards resolve or the node changes | `run_deck_choice` |
+| Deck | One native act (lazily created on first card reward or card-adding selection) | One per act (append-only across nodes and re-decisions, compacted on capacity) | `run_deck_choice` |
 | Combat | One battle, including its review | One per battle | `combat_act`, `combat_inspect`, `combat_knowledge`, `combat_skill` |
 
 See [ADR 0004](adr/0004-role-agent-and-context-lifetimes.md) for why the lifetimes are set this way.
 
 **Run** handles routes, rewards, shops, events, and rest sites, and owns the strategy notes. Its agent and context both last one act: Run starts from current public state, map, route plan, guidance, and (in ordinary mode) notes, then appends changed sections, guidance, notes, and battle evidence incrementally across map nodes so stable definitions, mechanisms, and prefix caches are reused. Capacity compaction bounds long acts, and the full history stays in the archive.
 
-**Deck** plans the node's visible card reward groups jointly (or resolves a standalone card-adding selection). `DeckAgent` is an independent `Agent` that composes shared notes, fight history, deck statistics, and route-plan projection without inheriting `RunAgent`, using its own prompt (including battle-report reading rules) and only the `run_deck_choice` tool. Execution resolves the submitted `CardRewardPlan` sequentially, re-validating each group against the live native state and stopping on any change or failure so Deck can re-decide in the same context. `DefaultFlow` owns the node's resolved reward progress; attempted group outcomes are reported back to Run as progress without consuming Run's pending combat handoff.
+**Deck** plans each node's visible card reward groups jointly (or resolves a standalone card-adding selection) within one act-scoped agent and context. `DeckAgent` is an independent `Agent` that composes shared notes, fight history, deck statistics, and route-plan projection without inheriting `RunAgent`, using its own prompt (including battle-report reading rules) and only the `run_deck_choice` tool. Across map nodes in the same act, Deck keeps one append-only conversation so its system prompt, act Boss/Elite mechanisms, stable definitions, and documents stay in the cached prefix, while fresh node references and changed deck, statistics, relics, potions, route plan, notes, and battle evidence append incrementally. Execution resolves the submitted `CardRewardPlan` sequentially, re-validating each group against live native state and stopping on any change or failure so Deck can re-decide in the same context. `DefaultFlow` owns the node's resolved reward progress and resets Deck alongside Run on an act change; attempted group outcomes are reported back to Run as progress without consuming Run's pending combat handoff.
 
 **Combat** plays one battle from the opening state, with a fixed copy of the strategy notes taken at the start. After a nonterminal battle it writes a review in the same context. Run then reads the report and review and may update the notes.
 

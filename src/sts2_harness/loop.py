@@ -26,6 +26,7 @@ from sts2_harness.execution.recovery import (
     ToolRecoveryBudget,
 )
 from sts2_harness.game import GameLifetimeEnded, RunEnded
+from sts2_harness.journal_models import DeckContextPolicy
 from sts2_harness.note_values import NotesView
 from sts2_harness.notes import Notes
 from sts2_harness.results import (
@@ -87,6 +88,7 @@ class DefaultFlow:
         *,
         new_run: Callable[[], RunRole],
         deck: DeckFactory,
+        deck_context_policy: DeckContextPolicy = DeckContextPolicy.ACT_LOCAL_V1,
         diagnostics: Diagnostics | None = None,
         minimal: bool = False,
     ) -> None:
@@ -104,6 +106,7 @@ class DefaultFlow:
         self._latest_handoff: CombatHandoff | None = None
         self._minimal = minimal
         self._deck_factory = deck
+        self._deck_context_policy = deck_context_policy
         self._deck: DeckRole | None = None
         self._rewards = NodeRewardProgress()
 
@@ -131,15 +134,38 @@ class DefaultFlow:
                 result = replace(result, observation=observation)
             self._run.card_progress(resolution.progress, result)
 
+    def _reset_act_roles(self, observation: native.Observation) -> None:
+        self._run = self._new_run()
+        self._finish_card(observation)
+        self._deck = None
+
+    async def _run_combat(self, observation: native.Observation) -> CombatHandoff | RunEnded:
+        self._enter_role(native.DecisionOwner.COMBAT)
+        role = self._combat(
+            observation,
+            NotesView() if self._minimal else self._notes.read(),
+            reconcile_plan(self._run.route_plan, observation.state.progress.position).plan,
+        )
+        return await CombatTask(
+            self._execution,
+            role,
+            observation,
+            self._recovery,
+            diagnostics=self._diagnostics,
+            minimal=self._minimal,
+        ).run()
+
     def _card_source(self, observation: native.Observation) -> DecisionSource:
         state = observation.state
+        act_local = self._deck_context_policy is DeckContextPolicy.ACT_LOCAL_V1
         if not isinstance(state, native.RunState):
-            self._deck = None
+            if not act_local:
+                self._deck = None
             return self._run
-        if self._rewards.sync_node(observation.location):
+        if self._rewards.sync_node(observation.location) and not act_local:
             self._deck = None
         resolved = self._rewards.resolved
-        if self._deck is not None:
+        if not act_local and self._deck is not None:
             if self._deck.offered(observation, resolved):
                 return self._deck
             self._deck = None
@@ -147,14 +173,16 @@ class DefaultFlow:
             return BattleRewardAuto()
         if adding_selection(observation) is not None:
             self._rewards.reward_auto_finished = True
-            self._deck = self._deck_factory(observation, None)
+            if self._deck is None:
+                self._deck = self._deck_factory(observation, None)
             return self._deck
         if state.screen is native.RunScreen.REWARDS:
             self._rewards.reward_auto_finished = True
         offer = next_card_reward(observation, resolved)
         if offer is None:
             return self._run
-        self._deck = self._deck_factory(observation, offer)
+        if self._deck is None:
+            self._deck = self._deck_factory(observation, offer)
         return self._deck
 
     async def run(self) -> RunEnded:
@@ -187,7 +215,7 @@ class DefaultFlow:
                         observation = None
                         continue
                     if self._initialized:
-                        self._run = self._new_run()
+                        self._reset_act_roles(observation)
                     try:
                         await self._run.enter_act(ActStart(observation))
                     except DecisionInterrupted as error:
@@ -209,22 +237,7 @@ class DefaultFlow:
                 self._finish_card(observation)
                 if observation.location.owner is native.DecisionOwner.COMBAT:
                     if self._pending is None or self._minimal:
-                        self._enter_role(native.DecisionOwner.COMBAT)
-                        role = self._combat(
-                            observation,
-                            NotesView() if self._minimal else self._notes.read(),
-                            reconcile_plan(
-                                self._run.route_plan, observation.state.progress.position
-                            ).plan,
-                        )
-                        result = await CombatTask(
-                            self._execution,
-                            role,
-                            observation,
-                            self._recovery,
-                            diagnostics=self._diagnostics,
-                            minimal=self._minimal,
-                        ).run()
+                        result = await self._run_combat(observation)
                         if isinstance(result, RunEnded):
                             return result
                         self._pending = self._latest_handoff = result

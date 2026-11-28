@@ -17,6 +17,7 @@ from sts2_harness.client import models as native
 from sts2_harness.config import ConfigurationError, load_configuration
 from sts2_harness.context import Context
 from sts2_harness.context.map_projection import MapUnavailable, replace_stretches, restore_stretches
+from sts2_harness.context.models import RunActInput
 from sts2_harness.decisions import (
     ActionProposal,
     ActTask,
@@ -27,7 +28,7 @@ from sts2_harness.decisions import (
     SelectStep,
 )
 from sts2_harness.deck import adding_selection, card_rewards, deck_context, deck_observation
-from sts2_harness.deck_role import deck_offered, validate_deck_choice
+from sts2_harness.deck_role import deck_offered, deck_offers, validate_deck_choice
 from sts2_harness.deck_stats import DeckStatistics, is_playable_deck_card
 from sts2_harness.entry_materials import EntryMaterials, MaterialContext, entry_materials
 from sts2_harness.execution import Execution
@@ -46,6 +47,7 @@ from sts2_harness.game import (
     Resumed,
     Settlement,
 )
+from sts2_harness.journal import DeckContextPolicy
 from sts2_harness.knowledge import (
     Documents,
     DocumentView,
@@ -69,7 +71,7 @@ from sts2_harness.llm.messages import (
     ToolCall,
     ToolDefinition,
 )
-from sts2_harness.note_values import NotesState
+from sts2_harness.note_values import NotesState, NotesView
 from sts2_harness.notes import Notes
 from sts2_harness.prompts import PackagedPrompts, PromptReader
 from sts2_harness.results import (
@@ -102,6 +104,7 @@ from sts2_harness_eval.decision_cases import (
     DecisionVariant,
     DecisionVerdict,
     HarnessState,
+    HistoryEvent,
     RecordedDecision,
     RequestSize,
     ResultEvent,
@@ -303,12 +306,35 @@ class DecisionRun(RunAgent):
     case: DecisionCase
     variant: DecisionVariant = DecisionVariant.RUN
     _resuming: bool = False
+    _delivered_notes: NotesView | None = None
+    _delivered_battle: CombatHandoff | None = None
 
     def _append_task(
         self, context: Context, task: DecisionTask, observation: native.Observation
     ) -> None:
         if self._resuming:
             self._resuming = False
+            return
+        if self.variant is DecisionVariant.DECK:
+            assert isinstance(task, ActTask)
+            current_notes = self._notes.read()
+            notes: NotesView | MISSING = (
+                current_notes
+                if not self._tools.minimal and current_notes != self._delivered_notes
+                else MISSING
+            )
+            previous = task.handoff or task.previous_battle
+            if (
+                previous is not None
+                and self._delivered_battle is not None
+                and previous.report == self._delivered_battle.report
+            ):
+                previous = self._delivered_battle
+            context.append_task(RunActInput(notes, None, previous), observation)
+            if not self._tools.minimal:
+                self._delivered_notes = current_notes
+            if previous is not None:
+                self._delivered_battle = previous
             return
         super()._append_task(context, task, observation)
 
@@ -360,8 +386,12 @@ class DecisionRun(RunAgent):
         documents: Documents | None,
     ) -> tuple[DecisionTask, native.Observation]:
         self.case = case
+        self._delivered_notes = None
+        self._delivered_battle = None
         first = next(event for event in case.events if isinstance(event, TaskEvent))
         self._notes.write(_notes_state(first.state), set(NotesState.model_fields))
+        if self.variant is DecisionVariant.DECK:
+            self._plan = _route_plan(first.state, first.observation.state.progress.position)
         opening = self.reward_observation(first.observation, first.declined_offers)
         selected = await self._materials(opening) if self._materials is not None else ()
         context = self._initial_context(selected, opening)
@@ -693,9 +723,17 @@ class RebuiltDecision:
     prepared: PreparedRequest
 
 
-def _deck_case(case: DecisionCase) -> DecisionCase:
-    event = next(event for event in reversed(case.events) if isinstance(event, TaskEvent))
-    observation = event.observation
+def _route_plan(state: HarnessState, position: str | None) -> RoutePlan | None:
+    route = state.route
+    if route is None:
+        return None
+    plan = RoutePlan(route.position, "", tuple(Edge(*edge) for edge in route.edges))
+    return reconcile_plan(plan, position).plan
+
+
+def _target_deck_offers(
+    case: DecisionCase, observation: native.Observation
+) -> tuple[native.Offer, ...]:
     state = observation.state
     if not isinstance(state, native.RunState):
         raise ExtractionError("The deck role requires a native Run reward.")
@@ -711,7 +749,63 @@ def _deck_case(case: DecisionCase) -> DecisionCase:
         refs != {None} or adding_selection(observation) is None
     ):
         raise ExtractionError("The source does not identify the native card reward groups.")
-    filtered = deck_observation(observation, offers)
+    return offers
+
+
+def _deck_case(case: DecisionCase) -> DecisionCase:
+    if case.deck_context_policy is DeckContextPolicy.ACT_LOCAL_V1:
+        task_indices = [
+            index for index, item in enumerate(case.events) if isinstance(item, TaskEvent)
+        ]
+        last_task_index = task_indices[-1]
+        rebuilt: list[HistoryEvent] = []
+        active_plan: RoutePlan | None = None
+        for index, item in enumerate(case.events):
+            if isinstance(item, TaskEvent):
+                observation = item.observation
+                state = observation.state
+                if not isinstance(state, native.RunState):
+                    raise ExtractionError("The deck role requires a native Run reward.")
+                active_plan = _route_plan(item.state, state.progress.position)
+                if index == last_task_index:
+                    offers = _target_deck_offers(case, observation)
+                elif adding_selection(observation) is not None:
+                    offers = ()
+                else:
+                    offers = deck_offers(observation, frozenset(item.declined_offers))
+                filtered = deck_observation(observation, offers, route_plan=active_plan)
+                rebuilt.append(
+                    item.model_copy(
+                        update={
+                            "observation": filtered,
+                            "previous_battle": item.previous_battle or item.handoff,
+                            "handoff": None,
+                            "handoff_only": False,
+                        }
+                    )
+                )
+            elif isinstance(item, ResultEvent) and item.observation is not None:
+                obs = item.observation
+                if isinstance(obs.state, native.RunState):
+                    plan = reconcile_plan(active_plan, obs.state.progress.position).plan
+                    offers = (
+                        ()
+                        if adding_selection(obs) is not None
+                        else deck_offers(obs, frozenset(item.declined_offers))
+                    )
+                    obs = deck_observation(obs, offers, route_plan=plan)
+                rebuilt.append(item.model_copy(update={"observation": obs}))
+            else:
+                rebuilt.append(item)
+        return case.model_copy(update={"events": tuple(rebuilt)})
+    event = next(event for event in reversed(case.events) if isinstance(event, TaskEvent))
+    observation = event.observation
+    offers = _target_deck_offers(case, observation)
+    filtered = deck_observation(
+        observation,
+        offers,
+        route_plan=_route_plan(event.state, observation.state.progress.position),
+    )
     previous = event.previous_battle or event.handoff
     if previous is None:
         previous = next(
@@ -778,12 +872,18 @@ async def rebuild_case(
     async def selected(observation: native.Observation) -> tuple[DocumentView, ...]:
         if documents is None or not case.entry_documents_enabled:
             return ()
+        active_plan = (
+            reconcile_plan(agent.route_plan, observation.state.progress.position).plan
+            if variant is DecisionVariant.DECK
+            else None
+        )
         return await entry_materials(
             execution,
             documents,
             MaterialRole.DECK if variant is DecisionVariant.DECK else MaterialRole.RUN,
             observation,
             case.configured_guidance,
+            route_plan=active_plan,
         )
 
     agent = DecisionRun(

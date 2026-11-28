@@ -25,10 +25,13 @@ from sts2_harness.context.run_models import RunObservation
 from sts2_harness.decisions import (
     CardRewardChoice,
     CardRewardPlan,
+    Decision,
+    DecisionTask,
     RerollCardRewardStep,
     SelectStep,
 )
 from sts2_harness.deck import CardChoiceKind, card_rewards, deck_observation
+from sts2_harness.deck_role import CardResolution, DeckRole
 from sts2_harness.execution.rewards import reward_steps
 from sts2_harness.fights import Fight, FightHistory
 from sts2_harness.game import Catalog, Cataloged, Inspect, Inspected, Pause, Settle, Settlement
@@ -68,13 +71,14 @@ from sts2_harness.results import (
     ActionCompleted,
     ActionToolResult,
     CardRewardBatchResult,
+    ExecutionResult,
     NotesText,
     NotesUpdated,
     PlanData,
     QueryToolResult,
     ReadCompleted,
 )
-from sts2_harness.route_plan import reconcile_plan
+from sts2_harness.route_plan import RoutePlan, reconcile_plan
 from sts2_harness.run import RunRole, run_observation
 from sts2_harness.session import RunSession, SessionDependencies
 from sts2_harness.tools import ToolName
@@ -120,12 +124,52 @@ class _Captured(Exception):
         self.tools = tools
 
 
+class _RecordingDeck:
+    def __init__(
+        self,
+        inner: DeckRole,
+        plans: dict[tuple[native.Location, native.Stamp], RoutePlan | None],
+    ) -> None:
+        self._inner = inner
+        self._plans = plans
+        self._plan: RoutePlan | None = None
+
+    def set_route_plan(self, plan: RoutePlan | None) -> None:
+        self._plan = plan
+        self._inner.set_route_plan(plan)
+
+    def offered(
+        self, observation: native.Observation, resolved: frozenset[str] = frozenset()
+    ) -> bool:
+        return self._inner.offered(observation, resolved)
+
+    def take_resolutions(self) -> tuple[CardResolution, ...]:
+        return self._inner.take_resolutions()
+
+    async def decide(self, task: DecisionTask, observation: native.Observation) -> Decision:
+        self._plans[(observation.location, observation.stamp)] = reconcile_plan(
+            self._plan, observation.state.progress.position
+        ).plan
+        return await self._inner.decide(task, observation)
+
+    async def accept(self, outcome: ExecutionResult) -> None:
+        if outcome.observation is not None:
+            self._plans[(outcome.observation.location, outcome.observation.stamp)] = reconcile_plan(
+                self._plan, outcome.observation.state.progress.position
+            ).plan
+        await self._inner.accept(outcome)
+
+
 class _SourceSession(RunSession):
     run_role: RunRole
+    deck_plans: dict[tuple[native.Location, native.Stamp], RoutePlan | None]
 
     def _new_run(self) -> RunRole:
         self.run_role = super()._new_run()
         return self.run_role
+
+    def _deck(self, opening: native.Observation, offer: native.Offer | None) -> DeckRole:
+        return _RecordingDeck(super()._deck(opening, offer), self.deck_plans)
 
 
 type SingleDecisionInput = (
@@ -494,20 +538,25 @@ def _state_from_observation(
 
 
 def _native_observation(
-    delivered: native.Observation, originals: tuple[native.Observation, ...]
+    delivered: native.Observation,
+    originals: tuple[native.Observation, ...],
+    route_plans: dict[tuple[native.Location, native.Stamp], RoutePlan | None] | None = None,
 ) -> tuple[native.Observation, tuple[str, ...]]:
     candidates = (
         raw
         for raw in reversed(originals)
         if raw.stamp == delivered.stamp and raw.location == delivered.location
     )
+    route_plan = route_plans.get((delivered.location, delivered.stamp)) if route_plans else None
     for raw in candidates:
         if raw == delivered:
             return raw, ()
         before, after = raw.state, delivered.state
         if not isinstance(before, native.RunState) or not isinstance(after, native.RunState):
             continue
-        if deck_observation(raw, after.offers) == delivered:
+        if deck_observation(raw, after.offers, route_plan=route_plan) == delivered or (
+            route_plan is not None and deck_observation(raw, after.offers) == delivered
+        ):
             offers, _ = card_rewards(raw)
             visible = {offer.ref for offer in after.offers}
             return raw, tuple(offer.ref for offer in offers if offer.ref not in visible)
@@ -518,7 +567,9 @@ def _native_observation(
 
 
 def _events(
-    input: ModelInput, originals: tuple[native.Observation, ...]
+    input: ModelInput,
+    originals: tuple[native.Observation, ...],
+    route_plans: dict[tuple[native.Location, native.Stamp], RoutePlan | None] | None = None,
 ) -> tuple[HistoryEvent, ...]:
     events: list[HistoryEvent] = []
     state = HarnessState()
@@ -549,7 +600,7 @@ def _events(
                 )
             if observation is None:
                 raise ExtractionError("A handoff-only source has no native observation.")
-            observation, declined = _native_observation(observation, originals)
+            observation, declined = _native_observation(observation, originals, route_plans)
             state = _state(message, state, observation, originals)
             handoff = task.handoff
             previous = task.previous_battle if isinstance(task, RunActInput) else None
@@ -584,7 +635,7 @@ def _events(
                 observation=source.observation,
             )
             if source.observation is not None:
-                raw, declined = _native_observation(source.observation, originals)
+                raw, declined = _native_observation(source.observation, originals, route_plans)
                 event = event.model_copy(update={"observation": raw, "declined_offers": declined})
             shown = message.content.observation
             if shown is not None and shown.notes is not MISSING:
@@ -635,7 +686,7 @@ def _events(
             events.append(event)
         elif isinstance(message, RunAutomaticMessage):
             raw, declined = (
-                _native_observation(message.source.observation, originals)
+                _native_observation(message.source.observation, originals, route_plans)
                 if message.source.observation is not None
                 else (None, ())
             )
@@ -930,6 +981,7 @@ async def extract_case(
         session = _SourceSession(
             journal.manifest, dependencies, user_input=UserInputQueue() if viewer else None
         )
+        session.deck_plans = {}
         try:
             async with session:
                 first = timeline.records[0]
@@ -950,21 +1002,33 @@ async def extract_case(
             if operation.reply is not None
             for observation in operation.reply.observations
         )
-        events = _events(captured_input, originals)
+        events = _events(captured_input, originals, session.deck_plans)
         last_task = next(event for event in reversed(events) if isinstance(event, TaskEvent))
         record = journal.request(source.model_sequence)
-        if record.stream.startswith(f"{ModelPurpose.DECK.value}:"):
-            plan = reconcile_plan(
-                session.run_role.route_plan, last_task.observation.state.progress.position
-            ).plan
-            if plan is not None:
-                route = RouteState(
-                    position=plan.position,
-                    edges=tuple((edge.source, edge.destination) for edge in plan.edges),
-                )
-                state = last_task.state.model_copy(update={"route": route})
-                task = last_task.model_copy(update={"state": state})
-                events = tuple(task if event is last_task else event for event in events)
+        is_deck_stream = record.stream.startswith(f"{ModelPurpose.DECK.value}:")
+        if is_deck_stream:
+            updated_events: list[HistoryEvent] = []
+            for event in events:
+                if isinstance(event, TaskEvent):
+                    recorded_plan = session.deck_plans.get(
+                        (event.observation.location, event.observation.stamp)
+                    )
+                    if recorded_plan is None and event is last_task:
+                        recorded_plan = session.run_role.route_plan
+                    plan = reconcile_plan(
+                        recorded_plan, event.observation.state.progress.position
+                    ).plan
+                    if plan is not None:
+                        route = RouteState(
+                            position=plan.position,
+                            edges=tuple((edge.source, edge.destination) for edge in plan.edges),
+                        )
+                        event = event.model_copy(
+                            update={"state": event.state.model_copy(update={"route": route})}
+                        )
+                updated_events.append(event)
+            events = tuple(updated_events)
+            last_task = next(event for event in reversed(events) if isinstance(event, TaskEvent))
         reply = record.attempts[-1].reply
         if reply is None:
             raise ExtractionError("The source decision has no recorded reply.")
@@ -1017,6 +1081,7 @@ async def extract_case(
             native_reads=tuple(reads),
             decision_tool=action.name,
             decision_offer=(groups[0].offer if len(groups) == 1 else None),
+            deck_context_policy=(journal.manifest.deck_context_policy if is_deck_stream else None),
             recorded_choices=choices_for(decision, last_task.observation),
             recorded_reason=(
                 "\n".join(group.reason for group in groups)

@@ -78,6 +78,11 @@ class BlobKind(StrEnum):
     NATIVE = "native"
 
 
+class DeckContextPolicy(StrEnum):
+    NODE_LOCAL_V1 = "node_local_v1"
+    ACT_LOCAL_V1 = "act_local_v1"
+
+
 @dataclass(frozen=True, slots=True)
 class BlobEncoding:
     write: Callable[[BlobKind, bytes], str]

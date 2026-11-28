@@ -38,6 +38,7 @@ from sts2_harness.headless import HeadlessError
 from sts2_harness.journal import (
     CURRENT_ARCHIVE_SCHEMA,
     ArchiveError,
+    DeckContextPolicy,
     HistoricalVariant,
     Journal,
     Manifest,
@@ -467,6 +468,7 @@ class _Takeover:
             )
             manifest = Manifest(
                 minimal=plan.manifest.minimal,
+                deck_context_policy=DeckContextPolicy.ACT_LOCAL_V1,
                 capacity_policy=self.model.capacity_policy,
                 recording_id=uuid4().hex,
                 game_instance_id=location.game_instance_id,

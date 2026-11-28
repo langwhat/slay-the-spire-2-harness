@@ -128,6 +128,7 @@ class RunSession:
                 diagnostics=self._diagnostics,
                 minimal=self._manifest.minimal,
                 deck=self._deck,
+                deck_context_policy=self._manifest.deck_context_policy,
             )
         )
         return self

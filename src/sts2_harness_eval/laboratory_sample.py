@@ -18,6 +18,7 @@ from sts2_harness.client.http import ControlResult
 from sts2_harness.game import GameReadError, LiveGame, SessionStopped
 from sts2_harness.journal import (
     ArchiveError,
+    DeckContextPolicy,
     Journal,
     Manifest,
     RecordedGame,
@@ -273,6 +274,7 @@ async def run_laboratory_sample(
         if opening.location != location:
             raise GameReadError("The laboratory opening moved to a different Combat.")
         manifest = Manifest(
+            deck_context_policy=DeckContextPolicy.ACT_LOCAL_V1,
             capacity_policy=model.capacity_policy,
             recording_id=uuid4().hex,
             game_instance_id=location.game_instance_id,

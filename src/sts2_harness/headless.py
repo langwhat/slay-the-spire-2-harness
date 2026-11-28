@@ -30,6 +30,7 @@ from sts2_harness.entry_materials import EntryMaterials, MaterialContext
 from sts2_harness.game import Endpoint, RunEnded, RunEndReason, SessionStopped
 from sts2_harness.headless_audio import configure_audio
 from sts2_harness.journal import (
+    DeckContextPolicy,
     HeadlessInitialConditions,
     Manifest,
     NativeStartReceipt,
@@ -668,6 +669,7 @@ async def run_headless(
             assert run_id is not None
             manifest = Manifest(
                 minimal=configuration.minimal,
+                deck_context_policy=DeckContextPolicy.ACT_LOCAL_V1,
                 capacity_policy=CapacityPolicy.for_configuration(model),
                 materials=materials.settings
                 if materials is not None
