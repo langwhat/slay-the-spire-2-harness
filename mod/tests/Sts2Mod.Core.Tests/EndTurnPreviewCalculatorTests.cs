@@ -309,4 +309,60 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(preview.Lethal, roundTripped.Lethal);
         Assert.Equal(preview.UncertainFactors.AsEnumerable(), roundTripped.UncertainFactors.AsEnumerable());
     }
+
+    [Fact]
+    public void Intangible_CapsBlockableSelfDamageBeforeBlockAbsorption()
+    {
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(10, 80, PlayerBlock: 2)
+        {
+            HasIntangible = true,
+            ConstrictDamage = 5, // capped to 1 before Block -> leaves 1 Block
+            EnemyAttacks = [new EnemyAttackHit(1, 1)], // absorbed by remaining 1 Block -> 0 HP loss
+        });
+
+        Assert.Equal(EndTurnCertainty.Exact, preview.Certainty);
+        Assert.Equal(1, preview.BlockBeforeEnemies);
+        Assert.Equal(0, preview.PlayerHpLoss);
+        Assert.Equal(10, preview.PlayerHpAfter);
+        Assert.Equal(false, preview.Lethal);
+    }
+
+    [Fact]
+    public void Stage3_EtherealExhaustBlockAndPreModifiedCloakClasp_ApplyBeforeHandSelfDamage()
+    {
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(5, 80, PlayerBlock: 0)
+        {
+            CloakClaspTotalBlock = 10, // e.g., 5 cards x 1 x 2 from ShadowmeldPower
+            EtherealExhaustBlock = 6, // FeelNoPainPower on exhausting Dazed
+            HandSelfDamages = [new HandTurnEndDamage(Amount: 2, Unblockable: false)],
+            EnemyAttacks = [new EnemyAttackHit(15, 1)],
+        });
+
+        Assert.Equal(EndTurnCertainty.Exact, preview.Certainty);
+        Assert.Equal(14, preview.BlockBeforeEnemies);
+        Assert.Equal(1, preview.PlayerHpLoss);
+        Assert.Equal(4, preview.PlayerHpAfter);
+        Assert.Equal(false, preview.Lethal);
+    }
+
+    [Fact]
+    public void Stage4_DeathStopsPostDeathDisintegrationOstyAndRetainedBlockMutations()
+    {
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(10, 80, PlayerBlock: 30)
+        {
+            OstyActive = true,
+            OstyHp = 15,
+            PlayerDoomAmount = 10, // kills player in Stage 4
+            DisintegrationDamage = 8, // must not apply after Doom death
+            EnemyAttacks = [new EnemyAttackHit(40, 1)], // must not damage Osty or alter retained block after death
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+        });
+
+        Assert.Equal(10, preview.OtherSelfDamage);
+        Assert.Equal(0, preview.OstyHpLoss);
+        Assert.Equal(10, preview.PlayerHpLoss);
+        Assert.Equal(0, preview.PlayerHpAfter);
+        Assert.Equal(0, preview.RetainedBlock);
+        Assert.Equal(true, preview.Lethal);
+    }
 }

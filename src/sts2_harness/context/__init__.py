@@ -502,8 +502,19 @@ class Context:
             raise TypeError("An act task requires a current observation.")
         self._game_language = observation.game_language
         if (last := self._last_entry()) is not None:
-            if isinstance(last, TaskMessage) and last.task == task and last.observation is not None:
-                if same_observation(self._role, last.observation, observation):
+            if isinstance(last, TaskMessage) and last.observation is not None:
+                same_task = last.task == task
+                if (
+                    not same_task
+                    and isinstance(last.task, RunActInput)
+                    and isinstance(task, RunActInput)
+                    and task.strategy_notes is MISSING
+                    and last.task.strategy_notes == self._run_delivery.notes
+                    and last.task.handoff == task.handoff
+                    and last.task.previous_battle == task.previous_battle
+                ):
+                    same_task = True
+                if same_task and same_observation(self._role, last.observation, observation):
                     return
         if isinstance(task, RunActInput) and task.strategy_notes is not MISSING:
             self.set_notes(task.strategy_notes)

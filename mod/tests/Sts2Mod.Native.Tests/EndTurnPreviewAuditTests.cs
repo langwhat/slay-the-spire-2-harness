@@ -65,6 +65,10 @@ public sealed class EndTurnPreviewAuditTests
             BindingFlags.Public | BindingFlags.Static));
 
         Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ModifyBlock),
+            BindingFlags.Public | BindingFlags.Static));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
             nameof(Hook.ModifyOrbPassiveTriggerCount),
             BindingFlags.Public | BindingFlags.Static));
 
@@ -144,6 +148,48 @@ public sealed class EndTurnPreviewAuditTests
         AssertCanonicalVar(typeof(Wither), "Damage", 3m);
         AssertCanonicalVar(typeof(BadLuck), "HpLoss", 13m);
         AssertCanonicalVar(typeof(Beckon), "HpLoss", 6m);
+    }
+
+    [Fact]
+    public void ModifyPreBlockDamageTarget_ReturnsNullWhenNoRedirectListenerIsActive()
+    {
+        var emptyCombat = EmptyCombatProxy.Create();
+        var redirected = Hook.ModifyPreBlockDamageTarget(
+            emptyCombat,
+            null!,
+            1m,
+            ValueProp.Move,
+            null);
+
+        Assert.Null(redirected);
+    }
+
+    [Fact]
+    public void EndTurnUncertainLabels_IncludeStableIds()
+    {
+        NativeTestBootstrap.EnsureModelDb();
+
+        Assert.Contains("ORB.LIGHTNING_ORB", NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Orbs.LightningOrb)));
+        Assert.Contains("ORB.GLASS_ORB", NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Orbs.GlassOrb)));
+        Assert.Contains("POWER.POISON_POWER", NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Powers.PoisonPower)));
+        Assert.Contains("POWER.FEEL_NO_PAIN_POWER", NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Powers.FeelNoPainPower)));
+        Assert.Contains("RELIC.CHARONS_ASHES", NativeRuleText.ModelLabel(typeof(CharonsAshes)));
+        Assert.Contains("RELIC.BURNING_STICKS", NativeRuleText.ModelLabel(typeof(BurningSticks)));
+    }
+
+    private class EmptyCombatProxy : DispatchProxy
+    {
+        public static ICombatState Create() => Create<ICombatState, EmptyCombatProxy>();
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == nameof(ICombatState.IterateHookListeners))
+                return Array.Empty<AbstractModel>();
+            var returnType = targetMethod?.ReturnType;
+            return returnType is not null && returnType.IsValueType && returnType != typeof(void)
+                ? Activator.CreateInstance(returnType)
+                : null;
+        }
     }
 
     private static void AssertCanonicalVar(Type modelType, string varName, decimal expectedBase)

@@ -1116,10 +1116,14 @@ def test_act_local_deck_battle_dedup_pause_resume_and_compaction(tmp_path: Path)
                 Executed,
             )
 
-            # Node 3 with NEW battle2 and UPDATED notes.
+            # Node 3 with NEW battle2 and UPDATED notes: fail once (pause) then resume without dup!
             notes.write(NotesState(plan="Plan 3"), {"plan"})
             current = node3
             r3 = native.RouteKey.model_validate(node3.location.model_dump())
+            fail_once = True
+            interrupted3 = await execution.run_unit(agent, ActTask(r3, previous_battle=battle2))
+            assert isinstance(interrupted3, Interrupted)
+            assert interrupted3.pause_required is True
             assert isinstance(
                 await execution.run_unit(agent, ActTask(r3, previous_battle=battle2)), Executed
             )
@@ -1134,18 +1138,22 @@ def test_act_local_deck_battle_dedup_pause_resume_and_compaction(tmp_path: Path)
             baseline = next(m for m in compacted if isinstance(m, BaselineMessage))
             assert "context_baseline" in baseline.content
 
-        # Request 2 (paused) and Request 3 (resumed) must have identical inputs (no dup task).
+        # Paused and resumed requests must have identical inputs (no duplicate TaskMessage),
+        # both when notes were unchanged (Node 2) and right after a notes update (Node 3).
         req1_in = recorded_inputs[0]["input"]
         req2_in = recorded_inputs[1]["input"]
         req3_in = recorded_inputs[2]["input"]
         req4_in = recorded_inputs[3]["input"]
+        req5_in = recorded_inputs[4]["input"]
         assert isinstance(req1_in, list) and isinstance(req2_in, list)
         assert isinstance(req3_in, list) and isinstance(req4_in, list)
+        assert isinstance(req5_in, list)
         assert req3_in == req2_in
+        assert req5_in == req4_in
 
         # Check user task payloads across Node 1, Node 2, Node 3.
         user_tasks: list[dict[str, JsonValue]] = []
-        for item in req4_in:
+        for item in req5_in:
             if not isinstance(item, dict) or item.get("role") != "user":
                 continue
             content = item.get("content")

@@ -8,6 +8,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Achievements;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Enchantments;
 using MegaCrit.Sts2.Core.Models.Monsters;
@@ -26,6 +27,7 @@ internal static class EndTurnHookRegistry
     internal static readonly ImmutableHashSet<string> AuditedHooks =
     [
         "AfterAutoPostPlayPhaseEntered",
+        "AfterCardExhausted",
         "BeforeSideTurnEndVeryEarly",
         "BeforeSideTurnEndEarly",
         "BeforeSideTurnEnd",
@@ -66,6 +68,8 @@ internal static class EndTurnHookRegistry
         // Powers
         typeof(PlatingPower),
         typeof(RegenPower),
+        typeof(FeelNoPainPower),
+        typeof(ShadowmeldPower),
         typeof(ConstrictPower),
         typeof(DisintegrationPower),
         typeof(DoomPower),
@@ -120,9 +124,12 @@ internal static class EndTurnHookRegistry
         typeof(InsatiableDominionPower),
         typeof(LagavulinMatriarchDominionPower),
         typeof(TenderPower),
-        // End-of-turn ethereal draw triggers
+        // End-of-turn ethereal exhaust triggers
         typeof(DarkEmbracePower),
         typeof(JossPaper),
+        typeof(CharonsAshes),
+        typeof(ForgottenSoul),
+        typeof(BurningSticks),
         // Random-target / AOE turn-end orbs
         typeof(LightningOrb),
         typeof(GlassOrb),
@@ -208,8 +215,11 @@ internal static class EndTurnHookRegistry
         typeof(RetainHandPower),
         typeof(RingingPower),
         typeof(RitualPower),
-        typeof(ShadowmeldPower),
         typeof(ShowOffPower),
+        // AfterCardExhausted listeners that do not affect end-of-turn combat HP/block/damage
+        typeof(DrumOfBattle),
+        typeof(Midnight),
+        typeof(SkillIronclad1Achievement),
         typeof(ShrinkPower),
         typeof(SicEmPower),
         typeof(SkittishPower),
@@ -313,11 +323,21 @@ internal static class EndTurnPreviewReader
         var cardsPlayedThisTurn = turnActivity?.CardsPlayed ?? 0;
         var attacksPlayedThisTurn = turnActivity?.AttacksPlayed ?? 0;
 
+        // Stage 5 (early read-only probe): ShouldTakeExtraTurn & PaelsEye hand-exhaust check.
+        var takesExtraTurn = Hook.ShouldTakeExtraTurn(combat, player, out var extraTurnSource);
+        if (takesExtraTurn && extraTurnSource is not null && extraTurnSource is not ExtraTurnPower and not PaelsEye)
+            uncertain.Add($"unmodeled extra-turn source: {FormatModel(extraTurnSource)}");
+
+        var paelsEyeArmed = (takesExtraTurn && extraTurnSource is PaelsEye)
+            || player.Relics.OfType<PaelsEye>().Any(relic => !relic.IsMelted && !IsPaelsEyeUsed(relic) && cardsPlayedThisTurn == 0);
+        if (paelsEyeArmed)
+            takesExtraTurn = true;
+
         // Stage 2 inputs: relics & powers on player.
-        var orichalcumBlock = 0;
-        var fakeOrichalcumBlock = 0;
+        var rawOrichalcumBlock = 0;
+        var rawFakeOrichalcumBlock = 0;
         var cloakClaspBlockPerCard = 0;
-        var rippleBasinBlock = 0;
+        var rawRippleBasinBlock = 0;
         var tungstenRodReduction = 0;
         var hasBeatingRemnant = false;
         var beatingRemnantCap = 20;
@@ -330,17 +350,17 @@ internal static class EndTurnPreviewReader
             switch (relic)
             {
                 case Orichalcum orichalcum:
-                    orichalcumBlock += ReadDynamicVarInt(orichalcum, "Block", 6);
+                    rawOrichalcumBlock += ReadDynamicVarInt(orichalcum, "Block", 6);
                     break;
                 case FakeOrichalcum fakeOrichalcum:
-                    fakeOrichalcumBlock += ReadDynamicVarInt(fakeOrichalcum, "Block", 3);
+                    rawFakeOrichalcumBlock += ReadDynamicVarInt(fakeOrichalcum, "Block", 3);
                     break;
                 case CloakClasp cloakClasp:
                     cloakClaspBlockPerCard += ReadDynamicVarInt(cloakClasp, "Block", 1);
                     break;
                 case RippleBasin rippleBasin:
                     if (attacksPlayedThisTurn == 0)
-                        rippleBasinBlock += ReadDynamicVarInt(rippleBasin, "Block", 4);
+                        rawRippleBasinBlock += ReadDynamicVarInt(rippleBasin, "Block", 4);
                     break;
                 case TungstenRod tungstenRod:
                     tungstenRodReduction += ReadDynamicVarInt(tungstenRod, "HpLossReduction", 1);
@@ -355,7 +375,8 @@ internal static class EndTurnPreviewReader
             }
         }
 
-        var platingBlock = 0;
+        var rawPlatingBlock = 0;
+        var feelNoPainPerCard = 0;
         var regenHeal = 0;
         var constrictDamage = 0;
         var disintegrationDamage = 0;
@@ -370,7 +391,10 @@ internal static class EndTurnPreviewReader
             switch (power)
             {
                 case PlatingPower when amount > 0:
-                    platingBlock += amount;
+                    rawPlatingBlock += amount;
+                    break;
+                case FeelNoPainPower when amount > 0:
+                    feelNoPainPerCard += amount;
                     break;
                 case RegenPower when amount > 0:
                     regenHeal += amount;
@@ -396,6 +420,11 @@ internal static class EndTurnPreviewReader
             }
         }
 
+        var orichalcumBlock = ModifyUnpoweredBlock(combat, actor, rawOrichalcumBlock);
+        var fakeOrichalcumBlock = ModifyUnpoweredBlock(combat, actor, rawFakeOrichalcumBlock);
+        var platingBlock = ModifyUnpoweredBlock(combat, actor, rawPlatingBlock);
+        var rippleBasinBlock = ModifyUnpoweredBlock(combat, actor, rawRippleBasinBlock);
+
         // Stage 3a: OrbQueue.BeforeTurnEnd (FrostOrb passive x ModifyOrbPassiveTriggerCount).
         var frostOrbTotalBlock = 0;
         var hasFrostOrb = false;
@@ -407,21 +436,24 @@ internal static class EndTurnPreviewReader
                 case FrostOrb:
                     hasFrostOrb = true;
                     if (triggerCount > 0)
-                        frostOrbTotalBlock += Math.Max(0, (int)decimal.Truncate(orb.PassiveVal)) * triggerCount;
+                    {
+                        var perTrigger = ModifyUnpoweredBlock(combat, actor, Math.Max(0, (int)decimal.Truncate(orb.PassiveVal)));
+                        frostOrbTotalBlock += perTrigger * triggerCount;
+                    }
                     break;
                 case LightningOrb:
                     if (triggerCount > 0 && livingEnemies.Count > 0)
-                        uncertain.Add("Lightning Orb random-target end-of-turn damage");
+                        uncertain.Add($"{FormatModel(orb)} random-target end-of-turn damage");
                     break;
                 case GlassOrb:
                     if (triggerCount > 0 && livingEnemies.Count > 0)
-                        uncertain.Add("Glass Orb end-of-turn AOE damage may kill an attacker");
+                        uncertain.Add($"{FormatModel(orb)} end-of-turn AOE damage may kill an attacker");
                     break;
                 case DarkOrb or PlasmaOrb:
                     break;
                 default:
                     if (EndTurnHookRegistry.OverridesAnyAuditedHook(orb.GetType()))
-                        uncertain.Add($"unmodeled end-of-turn orb: {orb.GetType().Name}");
+                        uncertain.Add($"unmodeled end-of-turn orb: {FormatModel(orb)}");
                     break;
             }
         }
@@ -429,76 +461,119 @@ internal static class EndTurnPreviewReader
         // Stage 3b: Hand ethereal exhaust & OnTurnEndInHand cards.
         var handCards = pcs.Hand.Cards;
         var handCountBeforeEthereal = handCards.Count;
-        var hasExhaustingEtherealCard = false;
+        var exhaustingCardCount = 0;
+        var hasExhaustingSkill = false;
         var handDamages = ImmutableArray.CreateBuilder<HandTurnEndDamage>();
-        foreach (var card in handCards)
-        {
-            var isEthereal = card.Keywords.Contains(CardKeyword.Ethereal);
-            var etherealTriggers = isEthereal && Hook.ShouldEtherealTrigger(combat, card);
-            if (etherealTriggers)
-                hasExhaustingEtherealCard = true;
 
-            switch (card)
+        if (paelsEyeArmed)
+        {
+            // PaelsEye.BeforeSideTurnEndEarly exhausts the entire hand before CloakClasp and OnTurnEndInHand.
+            exhaustingCardCount = handCountBeforeEthereal;
+            hasExhaustingSkill = handCards.Any(card => card.Type == CardType.Skill);
+        }
+        else
+        {
+            foreach (var card in handCards)
             {
-                case HowlFromBeyond or IAmInvincible:
-                    uncertain.Add($"{card.Id} auto-play at end of turn");
-                    break;
-                case Burn:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers));
-                    break;
-                case Decay:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers));
-                    break;
-                case Infection:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers));
-                    break;
-                case Toxic:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 5), Unblockable: false, isEthereal, etherealTriggers));
-                    break;
-                case Wither:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers));
-                    break;
-                case BadLuck:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 13), Unblockable: true, isEthereal, etherealTriggers));
-                    break;
-                case Beckon:
-                    handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 6), Unblockable: true, isEthereal, etherealTriggers));
-                    break;
-                case Regret:
-                    handDamages.Add(new HandTurnEndDamage(handCountBeforeEthereal, Unblockable: true, isEthereal, etherealTriggers));
-                    break;
-                case Debt or Doubt or Shame:
-                    break;
-                default:
-                    if (card.HasTurnEndInHandEffect || EndTurnHookRegistry.OverridesAnyAuditedHook(card.GetType()))
-                        uncertain.Add($"unmodeled turn-end hand card: {card.Id}");
-                    break;
+                var isEthereal = card.Keywords.Contains(CardKeyword.Ethereal);
+                var etherealTriggers = isEthereal && Hook.ShouldEtherealTrigger(combat, card);
+                if (etherealTriggers)
+                {
+                    exhaustingCardCount++;
+                    if (card.Type == CardType.Skill)
+                        hasExhaustingSkill = true;
+                }
+
+                switch (card)
+                {
+                    case HowlFromBeyond or IAmInvincible:
+                        // Auto-play checks Exhaust / Draw piles in ScanActiveModels, not Hand.
+                        break;
+                    case Burn:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers));
+                        break;
+                    case Decay:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers));
+                        break;
+                    case Infection:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers));
+                        break;
+                    case Toxic:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 5), Unblockable: false, isEthereal, etherealTriggers));
+                        break;
+                    case Wither:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers));
+                        break;
+                    case BadLuck:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 13), Unblockable: true, isEthereal, etherealTriggers));
+                        break;
+                    case Beckon:
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 6), Unblockable: true, isEthereal, etherealTriggers));
+                        break;
+                    case Regret:
+                        handDamages.Add(new HandTurnEndDamage(handCountBeforeEthereal, Unblockable: true, isEthereal, etherealTriggers));
+                        break;
+                    case Debt or Doubt or Shame:
+                        break;
+                    default:
+                        if (card.HasTurnEndInHandEffect || EndTurnHookRegistry.OverridesAnyAuditedHook(card.GetType()))
+                            uncertain.Add($"unmodeled turn-end hand card: {FormatModel(card)}");
+                        break;
+                }
             }
         }
 
-        // Stage 5: ShouldTakeExtraTurn.
-        var takesExtraTurn = Hook.ShouldTakeExtraTurn(combat, player, out var extraTurnSource);
-        if (takesExtraTurn && extraTurnSource is not null && extraTurnSource is not ExtraTurnPower)
-            uncertain.Add($"unmodeled extra-turn source: {extraTurnSource.GetType().Name}");
+        var cloakClaspTotalBlock = !paelsEyeArmed && cloakClaspBlockPerCard > 0 && handCountBeforeEthereal > 0
+            ? ModifyUnpoweredBlock(combat, actor, cloakClaspBlockPerCard * handCountBeforeEthereal)
+            : 0;
+        var etherealExhaustBlock = feelNoPainPerCard > 0 && exhaustingCardCount > 0
+            ? ModifyUnpoweredBlock(combat, actor, feelNoPainPerCard) * exhaustingCardCount
+            : 0;
 
         // Stage 6a: Pre-block & unblocked target redirection (Osty / Wuppy).
         var preBlockTarget = Hook.ModifyPreBlockDamageTarget(combat, actor, 1m, ValueProp.Move, dealer: null);
-        if (!ReferenceEquals(preBlockTarget, actor))
-            uncertain.Add("pre-block damage redirection is active");
+        if (preBlockTarget is not null && !ReferenceEquals(preBlockTarget, actor))
+            uncertain.Add($"pre-block damage redirection to {FormatCreature(preBlockTarget)} is active");
 
         var unblockedTarget = Hook.ModifyUnblockedDamageTarget(combat, actor, 1m, ValueProp.Move, dealer: null);
         var ostyActive = false;
         var ostyHp = 0;
-        if (!ReferenceEquals(unblockedTarget, actor))
+        if (unblockedTarget is not null && !ReferenceEquals(unblockedTarget, actor))
         {
             if (unblockedTarget.Monster is Osty && unblockedTarget.IsAlive)
             {
                 ostyActive = true;
                 ostyHp = Math.Max(0, unblockedTarget.CurrentHp);
+
+                _ = Hook.ModifyHpLost(
+                    run,
+                    combat,
+                    unblockedTarget,
+                    amount: 100m,
+                    ValueProp.Move,
+                    dealer: null,
+                    cardSource: null,
+                    HpLossHookPhase.All,
+                    out var ostyHpLostModifiers);
+                foreach (var modifier in ostyHpLostModifiers)
+                    uncertain.Add($"{FormatModel(modifier)} modifies {FormatCreature(unblockedTarget)} HP loss");
+
+                foreach (var ostyPower in unblockedTarget.Powers)
+                {
+                    if (ostyPower is DieForYouPower)
+                        continue;
+                    var ostyPowerType = ostyPower.GetType();
+                    if (ostyPower is HardToKillPower
+                        || (EndTurnHookRegistry.OverridesAnyAuditedHook(ostyPowerType)
+                            && !EndTurnHookRegistry.BenignModels.Contains(ostyPowerType)))
+                    {
+                        uncertain.Add($"{FormatModel(ostyPower)} on {FormatCreature(unblockedTarget)} affects end-of-turn resolution");
+                    }
+                }
             }
             else
             {
-                uncertain.Add($"unmodeled unblocked damage redirection to {unblockedTarget.ModelId}");
+                uncertain.Add($"unmodeled unblocked damage redirection to {FormatCreature(unblockedTarget)}");
             }
         }
 
@@ -516,7 +591,7 @@ internal static class EndTurnPreviewReader
         foreach (var modifier in hpLostModifiers)
         {
             if (!EndTurnHookRegistry.ModeledModels.Contains(modifier.GetType()))
-                uncertain.Add($"unmodeled HP-loss modifier: {modifier.GetType().Name}");
+                uncertain.Add($"unmodeled HP-loss modifier: {FormatModel(modifier)}");
         }
 
         // Stage 6b: Visible enemy intents in combat.Enemies order.
@@ -532,7 +607,7 @@ internal static class EndTurnPreviewReader
             var nextMove = enemy.Monster?.NextMove;
             if (nextMove is null)
             {
-                uncertain.Add($"{enemy.ModelId} next move unavailable");
+                uncertain.Add($"{FormatCreature(enemy)} next move unavailable");
                 continue;
             }
 
@@ -547,9 +622,8 @@ internal static class EndTurnPreviewReader
                 }
                 if (intent.IntentType == IntentType.DeathBlow)
                 {
-                    uncertain.Add("enemy DeathBlow intent");
+                    uncertain.Add($"{FormatCreature(enemy)} DeathBlow intent");
                     hasAttackOrUnknown = true;
-                    continue;
                 }
                 if (intent is AttackIntent attack)
                 {
@@ -563,7 +637,7 @@ internal static class EndTurnPreviewReader
                     }
                     catch (Exception)
                     {
-                        uncertain.Add($"failed to compute attack damage for {enemy.ModelId}");
+                        uncertain.Add($"failed to compute attack damage for {FormatCreature(enemy)}");
                     }
                     continue;
                 }
@@ -576,7 +650,7 @@ internal static class EndTurnPreviewReader
             }
 
             if (hasAttackOrUnknown && enemy.Powers.Any(p => p is PoisonPower && p.Amount > 0))
-                uncertain.Add("POWER.POISON_POWER may kill an attacking enemy before its turn");
+                uncertain.Add($"{FormatModelType(typeof(PoisonPower))} may kill an attacking enemy before its turn");
         }
 
         if (!takesExtraTurn && anyAttackIntent)
@@ -621,7 +695,7 @@ internal static class EndTurnPreviewReader
                 default:
                     blockRetention = EndTurnBlockRetentionKind.KeepAll;
                     if (preventer is not null)
-                        uncertain.Add($"unmodeled block-retention hook: {preventer.GetType().Name}");
+                        uncertain.Add($"unmodeled block-retention hook: {FormatModel(preventer)}");
                     break;
             }
         }
@@ -634,7 +708,8 @@ internal static class EndTurnPreviewReader
             livingEnemies.Count > 0,
             anyAttackIntent && !takesExtraTurn,
             hasFrostOrb,
-            hasExhaustingEtherealCard,
+            exhaustingCardCount > 0,
+            hasExhaustingSkill,
             hasPlayerSelfDamage,
             cardsPlayedThisTurn,
             uncertain);
@@ -647,10 +722,11 @@ internal static class EndTurnPreviewReader
             FakeOrichalcumBlock = fakeOrichalcumBlock,
             PlatingBlock = platingBlock,
             RegenHeal = regenHeal,
-            CloakClaspBlockPerCard = cloakClaspBlockPerCard,
+            CloakClaspTotalBlock = cloakClaspTotalBlock,
             HandCountBeforeEthereal = handCountBeforeEthereal,
             RippleBasinBlock = rippleBasinBlock,
             FrostOrbTotalBlock = frostOrbTotalBlock,
+            EtherealExhaustBlock = etherealExhaustBlock,
             HandSelfDamages = handDamages.ToImmutable(),
             ConstrictDamage = constrictDamage,
             PlayerDoomAmount = playerDoomAmount,
@@ -678,7 +754,8 @@ internal static class EndTurnPreviewReader
         bool hasLivingEnemies,
         bool enemiesAttacking,
         bool hasFrostOrb,
-        bool hasExhaustingEtherealCard,
+        bool hasExhaustingCards,
+        bool hasExhaustingSkill,
         bool hasPlayerSelfDamage,
         int cardsPlayedThisTurn,
         List<string> uncertain)
@@ -700,14 +777,15 @@ internal static class EndTurnPreviewReader
                     hasLivingEnemies,
                     enemiesAttacking,
                     hasFrostOrb,
-                    hasExhaustingEtherealCard,
+                    hasExhaustingCards,
+                    hasExhaustingSkill,
                     hasPlayerSelfDamage,
                     cardsPlayedThisTurn,
                     uncertain);
                 continue;
             }
 
-            uncertain.Add($"unmodeled end-of-turn/damage hook: {type.Name}");
+            uncertain.Add($"unmodeled end-of-turn/damage hook: {FormatModel(model)}");
         }
     }
 
@@ -718,96 +796,176 @@ internal static class EndTurnPreviewReader
         bool hasLivingEnemies,
         bool enemiesAttacking,
         bool hasFrostOrb,
-        bool hasExhaustingEtherealCard,
+        bool hasExhaustingCards,
+        bool hasExhaustingSkill,
         bool hasPlayerSelfDamage,
         int cardsPlayedThisTurn,
         List<string> uncertain)
     {
         switch (model)
         {
-            case HowlFromBeyond or IAmInvincible:
-                // Hand copies are already recorded in the hand loop; non-hand copies do not auto-play.
+            case HowlFromBeyond howl:
+                if (howl.Pile?.Type == PileType.Exhaust)
+                    uncertain.Add($"{FormatModel(howl)} auto-plays from exhaust pile at end of turn");
+                break;
+            case IAmInvincible invincible:
+                // Membership check only; never inspect draw-pile order.
+                if (invincible.Pile?.Type == PileType.Draw)
+                    uncertain.Add($"{FormatModel(invincible)} in draw pile may auto-play at end of turn");
                 break;
             case SimpletonPower or StampedePower:
-                uncertain.Add($"{model.Id} auto-play at end of turn");
+                uncertain.Add($"{FormatModel(model)} auto-play at end of turn");
                 break;
             case WuppysLoyaltyPower:
-                uncertain.Add($"{model.Id} pre-block damage redirection");
+                uncertain.Add($"{FormatModel(model)} pre-block damage redirection");
                 break;
             case PaelsEye paelsEye:
-                var paelsEyeUsed = PaelsEyeUsedProp?.GetValue(paelsEye) is bool used && used;
-                if (!paelsEyeUsed && cardsPlayedThisTurn == 0)
-                    uncertain.Add($"{paelsEye.Id} extra turn and end-of-turn trigger");
+                if (!IsPaelsEyeUsed(paelsEye) && cardsPlayedThisTurn == 0)
+                    uncertain.Add($"{FormatModel(paelsEye)} extra turn and hand exhaust at end of turn");
                 break;
             case HailstormPower:
                 if (hasFrostOrb && hasLivingEnemies)
-                    uncertain.Add($"{model.Id} end-of-turn AOE damage may kill an attacker");
+                    uncertain.Add($"{FormatModel(model)} end-of-turn AOE damage may kill an attacker");
                 break;
             case TheBombPower bomb:
                 if (bomb.Amount <= 1 && hasLivingEnemies)
-                    uncertain.Add($"{bomb.Id} detonates at end of turn");
+                    uncertain.Add($"{FormatModel(bomb)} detonates at end of turn");
                 break;
             case StoneCalendar calendar:
                 if (combat.RoundNumber == ReadDynamicVarInt(calendar, "DamageTurn", 7) && hasLivingEnemies)
-                    uncertain.Add($"{calendar.Id} deals end-of-turn AOE damage");
+                    uncertain.Add($"{FormatModel(calendar)} deals end-of-turn AOE damage");
                 break;
             case ObsidianVice or ScreamingFlagon:
                 if (hasLivingEnemies)
-                    uncertain.Add($"{model.Id} end-of-turn damage may kill an attacker");
+                    uncertain.Add($"{FormatModel(model)} end-of-turn damage may kill an attacker");
                 break;
             case ParryingShield:
                 if (hasLivingEnemies)
-                    uncertain.Add($"{model.Id} random-target end-of-turn damage");
+                    uncertain.Add($"{FormatModel(model)} random-target end-of-turn damage");
                 break;
             case ConsumingShadowPower:
-                uncertain.Add($"{model.Id} evokes last orb at end of turn");
+                uncertain.Add($"{FormatModel(model)} evokes last orb at end of turn");
                 break;
             case DarkEmbracePower or JossPaper:
-                if (hasExhaustingEtherealCard)
-                    uncertain.Add($"{model.Id} draws cards on ethereal exhaust");
+                if (hasExhaustingCards)
+                    uncertain.Add($"{FormatModel(model)} draws cards on end-of-turn exhaust");
+                break;
+            case CharonsAshes:
+                if (hasExhaustingCards && hasLivingEnemies)
+                    uncertain.Add($"{FormatModel(model)} end-of-turn exhaust AOE damage may kill an attacker");
+                break;
+            case ForgottenSoul:
+                if (hasExhaustingCards && hasLivingEnemies)
+                    uncertain.Add($"{FormatModel(model)} random-target exhaust damage may kill an attacker");
+                break;
+            case BurningSticks burningSticks:
+                if (!burningSticks.IsUsedUp && hasExhaustingSkill)
+                    uncertain.Add($"{FormatModel(burningSticks)} clones exhausted Skill into hand");
                 break;
             case ThornsPower thorns:
                 if (ReferenceEquals(thorns.Owner, playerCreature) && enemiesAttacking)
-                    uncertain.Add($"{thorns.Id} retaliation may kill an attacker mid-turn");
+                    uncertain.Add($"{FormatModel(thorns)} retaliation may kill an attacker mid-turn");
                 break;
             case FlameBarrierPower flameBarrier:
                 if (ReferenceEquals(flameBarrier.Owner, playerCreature) && enemiesAttacking)
-                    uncertain.Add($"{flameBarrier.Id} retaliation may kill an attacker mid-turn");
+                    uncertain.Add($"{FormatModel(flameBarrier)} retaliation may kill an attacker mid-turn");
                 break;
             case ReflectPower reflect:
                 if (ReferenceEquals(reflect.Owner, playerCreature) && enemiesAttacking)
-                    uncertain.Add($"{reflect.Id} reflected damage may kill an attacker");
+                    uncertain.Add($"{FormatModel(reflect)} reflected damage may kill an attacker");
                 break;
             case InfernoPower inferno:
                 if (ReferenceEquals(inferno.Owner, playerCreature) && hasPlayerSelfDamage && hasLivingEnemies)
-                    uncertain.Add($"{inferno.Id} may damage or kill enemies on self-damage");
+                    uncertain.Add($"{FormatModel(inferno)} may damage or kill enemies on self-damage");
                 break;
             case TheGambitPower gambit:
                 if (ReferenceEquals(gambit.Owner, playerCreature) && enemiesAttacking)
-                    uncertain.Add($"{gambit.Id} kills player on unblocked attack damage");
+                    uncertain.Add($"{FormatModel(gambit)} kills player on unblocked attack damage");
                 break;
             case CentennialPuzzle puzzle:
                 if (!puzzle.IsUsedUp && (hasPlayerSelfDamage || enemiesAttacking))
-                    uncertain.Add($"{puzzle.Id} may draw cards on HP loss");
+                    uncertain.Add($"{FormatModel(puzzle)} may draw cards on HP loss");
                 break;
             case DemonTongue:
                 if (hasPlayerSelfDamage)
-                    uncertain.Add($"{model.Id} may heal on player-turn HP loss");
+                    uncertain.Add($"{FormatModel(model)} may heal on player-turn HP loss");
                 break;
             case TenderPower tender:
                 if (!ReferenceEquals(tender.Owner, playerCreature) && enemiesAttacking)
-                    uncertain.Add($"{tender.Id} restores enemy Strength before enemy turn");
+                    uncertain.Add($"{FormatModel(tender)} restores enemy Strength before enemy turn");
                 break;
             case SandpitPower or Storyteller or DemisePower or MagicBombPower or InsatiableDominionPower or LagavulinMatriarchDominionPower:
-                uncertain.Add($"{model.Id} end-of-turn effect");
+                uncertain.Add($"{FormatModel(model)} end-of-turn effect");
                 break;
             case LightningOrb or GlassOrb:
                 // Handled in orb queue pass above.
                 break;
             default:
-                uncertain.Add($"{model.Id} end-of-turn/damage effect");
+                uncertain.Add($"{FormatModel(model)} end-of-turn/damage effect");
                 break;
         }
+    }
+
+    private static bool IsPaelsEyeUsed(PaelsEye relic)
+        => PaelsEyeUsedProp?.GetValue(relic) is bool used && used;
+
+    private static int ModifyUnpoweredBlock(CombatState combat, Creature actor, int rawBlock)
+    {
+        if (rawBlock <= 0)
+            return 0;
+        var modified = Hook.ModifyBlock(
+            combat,
+            actor,
+            rawBlock,
+            ValueProp.Unpowered,
+            cardSource: null,
+            cardPlay: null,
+            out _);
+        return Math.Max(0, (int)decimal.Truncate(modified));
+    }
+
+    private static string FormatModel(AbstractModel model)
+    {
+        try
+        {
+            return NativeRuleText.ModelLabel(model.GetType());
+        }
+        catch
+        {
+            return model.Id.ToString();
+        }
+    }
+
+    private static string FormatModelType(Type type)
+    {
+        try
+        {
+            return NativeRuleText.ModelLabel(type);
+        }
+        catch
+        {
+            return ModelDb.GetId(type).ToString();
+        }
+    }
+
+    private static string FormatCreature(Creature creature)
+    {
+        if (creature.Monster is { } monster)
+            return FormatModel(monster);
+        if (creature.Player is { } player)
+        {
+            try
+            {
+                var title = player.Character.Title.GetFormattedText();
+                if (!string.IsNullOrWhiteSpace(title))
+                    return $"{title} ({creature.ModelId})";
+            }
+            catch
+            {
+                // Fall back to stable ID when character localization is unavailable.
+            }
+        }
+        return creature.ModelId.ToString();
     }
 
     private static int ReadDynamicVarInt(AbstractModel model, string key, int fallback)

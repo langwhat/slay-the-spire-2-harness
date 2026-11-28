@@ -31,11 +31,13 @@ public sealed record EndTurnPreviewInput(
     public int PlatingBlock { get; init; }
     public int RegenHeal { get; init; }
     public int CloakClaspBlockPerCard { get; init; }
+    public int CloakClaspTotalBlock { get; init; }
     public int HandCountBeforeEthereal { get; init; }
     public int RippleBasinBlock { get; init; }
 
     // Stage 3: OrbQueue.BeforeTurnEnd -> Ethereal -> OnTurnEndInHand
     public int FrostOrbTotalBlock { get; init; }
+    public int EtherealExhaustBlock { get; init; }
     public ImmutableArray<HandTurnEndDamage> HandSelfDamages { get; init; } = [];
 
     // Stage 4: AfterSideTurnEnd & AfterSideTurnEndLate
@@ -117,7 +119,9 @@ public static class EndTurnPreviewCalculator
             if (input.FakeOrichalcumBlock > 0)
                 shadow.PlayerBlock += input.FakeOrichalcumBlock;
         }
-        if (input.CloakClaspBlockPerCard > 0 && input.HandCountBeforeEthereal > 0)
+        if (input.CloakClaspTotalBlock > 0)
+            shadow.PlayerBlock += input.CloakClaspTotalBlock;
+        else if (input.CloakClaspBlockPerCard > 0 && input.HandCountBeforeEthereal > 0)
             shadow.PlayerBlock += input.CloakClaspBlockPerCard * input.HandCountBeforeEthereal;
         if (input.RippleBasinBlock > 0)
             shadow.PlayerBlock += input.RippleBasinBlock;
@@ -125,6 +129,8 @@ public static class EndTurnPreviewCalculator
         // Stage 3: OrbQueue.BeforeTurnEnd (FrostOrb passive) -> Ethereal exhaust -> OnTurnEndInHand.
         if (input.FrostOrbTotalBlock > 0)
             shadow.PlayerBlock += input.FrostOrbTotalBlock;
+        if (input.EtherealExhaustBlock > 0)
+            shadow.PlayerBlock += input.EtherealExhaustBlock;
 
         if (!input.HandSelfDamages.IsDefaultOrEmpty)
         {
@@ -132,7 +138,7 @@ public static class EndTurnPreviewCalculator
             {
                 if (cardDamage.Ethereal && cardDamage.ShouldEtherealTrigger)
                     continue;
-                if (cardDamage.Amount <= 0)
+                if (cardDamage.Amount <= 0 || shadow.PlayerHp <= 0)
                     continue;
                 shadow.HandSelfDamage += cardDamage.Amount;
                 ApplyDamage(ref shadow, cardDamage.Amount, cardDamage.Unblockable, isPoweredAttack: false, input);
@@ -140,7 +146,7 @@ public static class EndTurnPreviewCalculator
         }
 
         // Stage 4: AfterSideTurnEnd (ConstrictPower, player DoomPower) & AfterSideTurnEndLate (DisintegrationPower).
-        if (input.ConstrictDamage > 0)
+        if (input.ConstrictDamage > 0 && shadow.PlayerHp > 0)
         {
             shadow.OtherSelfDamage += input.ConstrictDamage;
             ApplyDamage(ref shadow, input.ConstrictDamage, unblockable: false, isPoweredAttack: false, input);
@@ -153,7 +159,7 @@ public static class EndTurnPreviewCalculator
             shadow.PlayerHp = 0;
         }
 
-        if (input.DisintegrationDamage > 0)
+        if (input.DisintegrationDamage > 0 && shadow.PlayerHp > 0)
         {
             shadow.OtherSelfDamage += input.DisintegrationDamage;
             ApplyDamage(ref shadow, input.DisintegrationDamage, unblockable: false, isPoweredAttack: false, input);
@@ -179,12 +185,14 @@ public static class EndTurnPreviewCalculator
         }
 
         // Stage 7: Next-turn retained block.
-        var retainedBlock = input.BlockRetention switch
-        {
-            EndTurnBlockRetentionKind.KeepAll => shadow.PlayerBlock,
-            EndTurnBlockRetentionKind.LoseUpTo => Math.Max(0, shadow.PlayerBlock - Math.Max(0, input.BlockRetentionLoss)),
-            _ => 0,
-        };
+        var retainedBlock = shadow.PlayerHp <= 0
+            ? 0
+            : input.BlockRetention switch
+            {
+                EndTurnBlockRetentionKind.KeepAll => shadow.PlayerBlock,
+                EndTurnBlockRetentionKind.LoseUpTo => Math.Max(0, shadow.PlayerBlock - Math.Max(0, input.BlockRetentionLoss)),
+                _ => 0,
+            };
 
         var uncertainFactors = DeduplicateFactors(input.UncertainFactors);
         var certainty = uncertainFactors.IsEmpty ? EndTurnCertainty.Exact : EndTurnCertainty.Partial;
@@ -215,8 +223,12 @@ public static class EndTurnPreviewCalculator
         EndTurnPreviewInput input)
     {
         var remaining = amount;
-        if (remaining <= 0)
+        if (remaining <= 0 || shadow.PlayerHp <= 0)
             return;
+
+        // IntangiblePower.ModifyDamageCap caps blockable damage to 1 before Block absorption.
+        if (input.HasIntangible && remaining > 1)
+            remaining = 1;
 
         if (!unblockable && shadow.PlayerBlock > 0)
         {

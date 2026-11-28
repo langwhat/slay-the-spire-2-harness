@@ -186,7 +186,7 @@ or `None` for another kind of card addition.
 `DefaultFlow` handles Run, Deck, and Combat, as described in [architecture](architecture.md#how-a-run-flows):
 
 - It finishes pending battle handoffs before creating the next Combat.
-- It replaces the Run role when the native act changes. An unknown act number is not a transition, and Boss encounters or rewards do not end the Run role.
+- It replaces the Run and Deck roles when the native act changes. An unknown act number is not a transition, and Boss encounters or rewards do not end either role.
 - A terminal state ends the run with no review or further model call.
 - Strategy notes last the whole run and are copied to each Combat at its start.
 
