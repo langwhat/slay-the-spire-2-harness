@@ -10,4 +10,4 @@ Before calling `run_deck_choice`, check in order:
    - Beating basic starters or duplicating a job already covered by stronger owned cards;
    - Generic attack buffs, minor relic counters/triggers, one secondary card's conditional bonus, or plain exhaust/discard fodder;
    - Answering deck bloat or unremoved starters by adding middling draw, paid zero-net-draw cantrips/filters, or redundant defense;
-   - Starting an unrelated side-engine once a core exists, or stacking more 2+ cost or low-impact 0-cost cards without matching energy/draw support.
+   - Starting a bulky or conflicting side-engine once a core exists, or stacking more 2+ cost or low-impact 0-cost cards without matching energy/draw support.
