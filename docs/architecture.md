@@ -102,7 +102,7 @@ See [ADR 0004](adr/0004-role-agent-and-context-lifetimes.md) for why the lifetim
 [`DecisionSource`](../src/sts2_harness/decisions.py#L130) is the decision contract
 shared by all three roles. Combat uses it directly. Run and Deck also implement
 [`RunRole`](../src/sts2_harness/run.py#L171) and
-[`DeckRole`](../src/sts2_harness/deck_role.py#L70), respectively.
+[`DeckRole`](../src/sts2_harness/deck_role.py#L73), respectively.
 
 ```python
 class DecisionSource(Protocol):

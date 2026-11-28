@@ -91,11 +91,17 @@ public sealed class EndTurnPreviewAuditTests
         Assert.NotNull(beatingDamageProp);
         Assert.Equal(typeof(decimal), beatingDamageProp!.PropertyType);
 
-        var paelsUsedProp = typeof(PaelsEye).GetProperty(
-            "UsedThisCombat",
+        var burningSticksUsedProp = typeof(BurningSticks).GetProperty(
+            "WasUsedThisCombat",
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        Assert.NotNull(paelsUsedProp);
-        Assert.Equal(typeof(bool), paelsUsedProp!.PropertyType);
+        Assert.NotNull(burningSticksUsedProp);
+        Assert.Equal(typeof(bool), burningSticksUsedProp!.PropertyType);
+
+        var centennialPuzzleUsedProp = typeof(CentennialPuzzle).GetProperty(
+            nameof(CentennialPuzzle.UsedThisCombat),
+            BindingFlags.Public | BindingFlags.Instance);
+        Assert.NotNull(centennialPuzzleUsedProp);
+        Assert.Equal(typeof(bool), centennialPuzzleUsedProp!.PropertyType);
     }
 
     [Fact]
