@@ -214,7 +214,11 @@ class RunDelivery:
                         else {
                             "id": key,
                             "name": obj.name,
-                            "type": obj.kind,
+                            "type": (
+                                native.ObjectKind.RELIC
+                                if isinstance(obj, native.OptionEntry) and key.startswith("RELIC.")
+                                else obj.kind
+                            ),
                             "text": observation.descriptions.get(ref),
                         }
                     )

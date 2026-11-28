@@ -622,3 +622,164 @@ def test_entry_documents_keep_first_seen_order_within_each_tier(
             )
 
     asyncio.run(scenario())
+
+
+def test_run_guidance_matches_events_relics_potions_and_ancient_relic_options(
+    tmp_path: Path,
+) -> None:
+    def doc(
+        identity: str,
+        category: native.NativeCategory,
+        definition_id: str,
+        roles: tuple[MaterialRole, ...],
+    ) -> DocumentSource:
+        path = tmp_path / f"{identity}.md"
+        path.write_text(f"Guide for {definition_id}.", encoding="utf-8")
+        return DocumentSource(
+            identity,
+            identity,
+            "Guide",
+            path,
+            subjects=(SubjectId(category=category, definition_id=definition_id),),
+            auto_roles=roles,
+        )
+
+    documents = ObjectDocuments(
+        (
+            doc("event-darv", native.NativeCategory.EVENT, "EVENT.DARV", (MaterialRole.RUN,)),
+            doc(
+                "relic-owned",
+                native.NativeCategory.RELIC,
+                "RELIC.OWNED",
+                (MaterialRole.RUN, MaterialRole.DECK),
+            ),
+            doc(
+                "relic-ancient-offer",
+                native.NativeCategory.RELIC,
+                "RELIC.VELVET_CHOKER",
+                (MaterialRole.RUN, MaterialRole.DECK),
+            ),
+            doc(
+                "potion-owned",
+                native.NativeCategory.POTION,
+                "POTION.FIRE_POTION",
+                (MaterialRole.RUN,),
+            ),
+            doc(
+                "option-non-relic",
+                native.NativeCategory.EVENT,
+                "EVENT.IGNORED",
+                (MaterialRole.RUN,),
+            ),
+        )
+    )
+    run = native.Observation.model_validate_json(RUN)
+    assert isinstance(run.state, native.RunState)
+    obs = run.model_copy(
+        update={
+            "map": native.PublicMap(bosses=(), nodes=(), legal_destinations=None),
+            "objects": {
+                "event:1": native.EventEntry(
+                    kind=native.ObjectKind.EVENT,
+                    name="Darv",
+                    ancient=True,
+                    definition_id="EVENT.DARV",
+                ),
+                "relic:1": native.RelicEntry(
+                    kind=native.ObjectKind.RELIC,
+                    name="Owned Relic",
+                    definition_id="RELIC.OWNED",
+                ),
+                "potion:1": native.PotionEntry(
+                    kind=native.ObjectKind.POTION,
+                    name="Fire Potion",
+                    definition_id="POTION.FIRE_POTION",
+                    usable=False,
+                    needs_target=False,
+                    target_type=None,
+                    usage=None,
+                ),
+                "option:1": native.OptionEntry(
+                    kind=native.ObjectKind.OPTION,
+                    name="Velvet Choker",
+                    definition_id="RELIC.VELVET_CHOKER",
+                ),
+                "option:2": native.OptionEntry(
+                    kind=native.ObjectKind.OPTION,
+                    name="Plain Option",
+                ),
+            },
+            "state": run.state.model_copy(
+                update={
+                    "screen": native.RunScreen.EVENT,
+                    "relics": ("relic:1",),
+                    "potions": ("potion:1",),
+                    "event": native.EventState(
+                        ref="event:1",
+                        name="Darv",
+                        ancient=True,
+                        definition_id="EVENT.DARV",
+                    ),
+                }
+            ),
+        }
+    )
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Guidance identities are already in the observation.")
+
+    async def scenario() -> None:
+        async with ModClient("http://mod", transport=httpx.MockTransport(unexpected)) as client:
+            execution = Execution(
+                LiveGame(client, namespace="run-obj", game_instance_id="game", run_id="run"),
+                game_instance_id="game",
+                run_id="run",
+            )
+            found = await entry_materials(execution, documents, MaterialRole.RUN, obs, ())
+            # Owned relic & potion appear before current event and ancient relic option.
+            assert [doc.id for doc in found] == [
+                "relic-owned",
+                "potion-owned",
+                "event-darv",
+                "relic-ancient-offer",
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_run_projection_marks_ancient_relic_option_definition_as_relic() -> None:
+    from sts2_harness.context.run_projection import RunDelivery
+    from sts2_harness.context.view import visible_observation
+
+    run = native.Observation.model_validate_json(RUN)
+    assert isinstance(run.state, native.RunState)
+    obs = run.model_copy(
+        update={
+            "objects": {
+                "option:1": native.OptionEntry(
+                    kind=native.ObjectKind.OPTION,
+                    name="Velvet Choker",
+                    definition_id="RELIC.VELVET_CHOKER",
+                ),
+            },
+            "descriptions": {"option:1": "Gain 1 Energy. Play at most 6 cards per turn."},
+            "state": run.state.model_copy(
+                update={
+                    "screen": native.RunScreen.EVENT,
+                    "actions": (
+                        native.Action(
+                            ref="act:1",
+                            label="Velvet Choker",
+                            enabled=True,
+                            subject="option:1",
+                        ),
+                    ),
+                }
+            ),
+        }
+    )
+    delivery = RunDelivery()
+    projected = delivery.project(visible_observation(obs, native.DecisionOwner.RUN), obs)
+    assert projected.defs is not MISSING
+    choker = next(d for d in projected.defs if d.get("id") == "RELIC.VELVET_CHOKER")
+    assert choker["type"] == native.ObjectKind.RELIC

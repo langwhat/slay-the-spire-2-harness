@@ -1989,7 +1989,10 @@ internal sealed class GameObserver(
                 var optionRef = registry.GetRef(option);
                 var title = option.Title.GetFormattedText();
                 visibleOptions.Add((title, option));
-                _objects[optionRef] = new OptionEntry(title);
+                _objects[optionRef] = new OptionEntry(title)
+                {
+                    DefinitionId = option.Relic?.Id.ToString(),
+                };
                 _descriptions[optionRef] = option.Description.GetFormattedText();
                 AddHoverTipMaterial(optionRef, title, native.Id.ToString(), option.HoverTips);
                 AddInteraction(

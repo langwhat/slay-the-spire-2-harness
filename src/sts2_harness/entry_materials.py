@@ -146,13 +146,48 @@ async def entry_materials(
             )
             act_subjects = tuple(subjects)
             if role is MaterialRole.RUN:
-                subjects.extend(
-                    SubjectId(
-                        category=native.NativeCategory.CARD, definition_id=entry.definition_id
-                    )
-                    for entry in observation.objects.values()
-                    if isinstance(entry, native.CardEntry)
-                )
+                for entry in observation.objects.values():
+                    if isinstance(entry, native.CardEntry):
+                        subjects.append(
+                            SubjectId(
+                                category=native.NativeCategory.CARD,
+                                definition_id=entry.definition_id,
+                            )
+                        )
+                    elif isinstance(entry, native.RelicEntry):
+                        subjects.append(
+                            SubjectId(
+                                category=native.NativeCategory.RELIC,
+                                definition_id=entry.definition_id,
+                            )
+                        )
+                    elif isinstance(entry, native.PotionEntry):
+                        subjects.append(
+                            SubjectId(
+                                category=native.NativeCategory.POTION,
+                                definition_id=entry.definition_id,
+                            )
+                        )
+                    elif (
+                        isinstance(entry, native.EventEntry) and entry.definition_id is not MISSING
+                    ):
+                        subjects.append(
+                            SubjectId(
+                                category=native.NativeCategory.EVENT,
+                                definition_id=entry.definition_id,
+                            )
+                        )
+                    elif (
+                        isinstance(entry, native.OptionEntry)
+                        and entry.definition_id is not MISSING
+                        and entry.definition_id.startswith("RELIC.")
+                    ):
+                        subjects.append(
+                            SubjectId(
+                                category=native.NativeCategory.RELIC,
+                                definition_id=entry.definition_id,
+                            )
+                        )
             elif isinstance(observation.state, native.RunState):
                 state = observation.state
                 refs = [*state.deck, *state.relics, *state.potions]
