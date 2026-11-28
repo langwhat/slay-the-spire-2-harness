@@ -54,6 +54,9 @@ def test_current_deck_counts_are_independent_of_battle_history() -> None:
         "basic_cards": 0,
         "curses_and_statuses": 0,
         "unplayable": 0,
+        "upgraded": 0,
+        "upgradeable": 4,
+        "upgraded_pct": 0.0,
         "circulating": 4,
         "non_circulating": 0,
         "high_cost_circulating": 1,
@@ -467,3 +470,52 @@ def test_case_statistics_preserves_omitted_new_cards_when_battles_observed_recor
     legacy_stats, legacy_uses = CaseStatistics(legacy_state, obs).view(obs)
     assert legacy_stats["battles_observed"] == 1
     assert legacy_uses == {"CARD.0": 1, "CARD.1": 0, "CARD.2": 0}
+
+
+def test_upgrade_density_tracks_upgraded_upgradeable_and_pct_including_replay() -> None:
+    from sts2_harness_eval.decision_cases import HarnessState
+    from sts2_harness_eval.decision_replay import CaseStatistics
+
+    current = observation(1, 1, 2, None, 1)
+    objects = dict(current.objects)
+    for ref, updates in {
+        # Base card: unupgraded, upgradeable.
+        "c0": {"upgrades": 0, "is_upgradable": True},
+        # Standard +1 card: upgraded, no longer upgradeable.
+        "c1": {"upgrades": 1, "is_upgradable": False},
+        # Multi-upgrade card (e.g., Searing Blow+2): 1 upgraded copy and still upgradeable.
+        "c2": {"upgrades": 2, "is_upgradable": True},
+        # Curse: neither upgraded nor upgradeable.
+        "c3": {
+            "card_type": "curse",
+            "rarity": "curse",
+            "upgrades": 0,
+            "is_upgradable": False,
+            "keywords": ("unplayable",),
+        },
+        # Unknown native upgrade metadata: neither upgraded nor upgradeable.
+        "c4": {"upgrades": None, "is_upgradable": None},
+    }.items():
+        card = objects[ref]
+        assert isinstance(card, native.CardEntry)
+        objects[ref] = card.model_copy(update=updates)
+
+    mixed = current.model_copy(update={"objects": objects})
+    stats, _ = DeckStatistics().view(mixed)
+    assert stats["cards"] == 5
+    assert stats["upgraded"] == 2
+    assert stats["upgradeable"] == 2
+    assert stats["upgraded_pct"] == 40.0
+
+    # CaseStatistics inherits stateless upgrade density directly in replay.
+    replay_stats, _ = CaseStatistics(HarnessState(), mixed).view(mixed)
+    assert replay_stats["upgraded"] == 2
+    assert replay_stats["upgradeable"] == 2
+    assert replay_stats["upgraded_pct"] == 40.0
+
+    # Empty deck omits upgraded_pct.
+    empty = observation()
+    empty_stats, _ = DeckStatistics().view(empty)
+    assert empty_stats["upgraded"] == 0
+    assert empty_stats["upgradeable"] == 0
+    assert "upgraded_pct" not in empty_stats

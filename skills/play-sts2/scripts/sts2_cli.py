@@ -1435,8 +1435,12 @@ def render_reply(
         # Permanent deck (full on first sight or --full; delta when changed afterward)
         deck_refs = [_str(r) for r in _as_list(state.get("deck"))]
         grouped_deck: dict[str, list[tuple[str, JsonObj]]] = {}
+        upgraded_count = 0
         for ref in deck_refs:
             ce = _as_dict(objects.get(ref))
+            up = ce.get("upgrades")
+            if isinstance(up, int) and not isinstance(up, bool) and up > 0:
+                upgraded_count += 1
             grouped_deck.setdefault(_card_key(ce, descriptions.get(ref)), []).append((ref, ce))
         cur_deck_counts: JsonObj = {}
         for ckey, group in grouped_deck.items():
@@ -1474,7 +1478,7 @@ def render_reply(
             )
         )
         if full or not last_deck_counts:
-            lines.append(f"DECK ({len(deck_refs)}):")
+            lines.append(f"DECK ({len(deck_refs)}, {upgraded_count}/{len(deck_refs)} upgraded):")
             for _ckey, group in grouped_deck.items():
                 ref0, ce0 = group[0]
                 refs_s = ",".join(r for r, _ in group)
@@ -1493,9 +1497,14 @@ def render_reply(
                     )
                 )
         elif deck_same:
-            lines.append(f"DECK: unchanged ({len(deck_refs)} cards)")
+            lines.append(
+                f"DECK: unchanged ({len(deck_refs)} cards, "
+                f"{upgraded_count}/{len(deck_refs)} upgraded)"
+            )
         else:
-            lines.append(f"DECK ({len(deck_refs)} cards, delta):")
+            lines.append(
+                f"DECK ({len(deck_refs)} cards, {upgraded_count}/{len(deck_refs)} upgraded, delta):"
+            )
             for ckey in sorted(set(cur_deck_counts) | set(last_deck_counts)):
                 old_n = _deck_entry_count(last_deck_counts.get(ckey))
                 new_n = _deck_entry_count(cur_deck_counts.get(ckey))

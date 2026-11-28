@@ -143,3 +143,194 @@ def test_reachable_room_summary_counts_ahead_rooms_and_handles_post_boss() -> No
     )
     assert reachable_room_summary(public_map, post_boss) is MISSING
     assert reachable_room_summary(MISSING, progress) is MISSING
+
+
+def test_branch_summaries_dag_dp_handles_diamonds_no_elite_and_rest_before_elite() -> None:
+    # Branch graph from start map:0:0:
+    # - s2 (map:1:0, M) -> diamond fork:
+    #     - map:2:0 (R) -> map:3:0 (E) -> map:4:0 (R) -> map:5:0 (B):
+    #       elites=1, rests=2, shops=0, rest_before=True
+    #     - map:2:1 ($) -> map:3:0 (E) -> map:4:0 (R) -> map:5:0 (B):
+    #       elites=1, rests=1, shops=1, rest_before=False
+    #     - map:2:1 ($) -> map:3:1 (M) -> map:4:0 (R) -> map:5:0 (B):
+    #       elites=0, rests=1, shops=1
+    #   => s2: elites=[0,1], rests=[1,2], shops=[0,1], rest_before_first_elite=True
+    # - s3 (map:1:1, M) -> fork:
+    #     - map:2:2 (E) -> map:4:0 (R) -> map:5:0 (B):
+    #       elites=1, rests=1, shops=0, rest_before=False
+    #     - map:2:3 (R) -> map:4:0 (R) -> map:5:0 (B):
+    #       elites=0, rests=2, shops=0
+    #   => s3: elites=[0,1], rests=[1,2], shops=[0,0], rest_before_first_elite=False
+    #      (the rest path never reaches an elite; the only elite path hits E before any R)
+    # - s4 (map:1:2, $) -> map:2:3 (R) -> map:4:0 (R) -> map:5:0 (B)  [elites=0, rests=2, shops=1]
+    #   => s4: elites=[0,0], rests=[2,2], shops=[1,1], rest_before_first_elite=None
+    public_map = PublicMap.model_validate_json(
+        json.dumps(
+            {
+                "bosses": [{"name": "Boss", "definition_id": "ENCOUNTER.BOSS"}],
+                "nodes": [
+                    {
+                        "position": "map:0:0",
+                        "room_type": "ancient",
+                        "children": ["map:1:0", "map:1:1", "map:1:2"],
+                    },
+                    {
+                        "position": "map:1:0",
+                        "room_type": "monster",
+                        "children": ["map:2:0", "map:2:1"],
+                    },
+                    {
+                        "position": "map:1:1",
+                        "room_type": "monster",
+                        "children": ["map:2:2", "map:2:3"],
+                    },
+                    {"position": "map:1:2", "room_type": "shop", "children": ["map:2:3"]},
+                    {"position": "map:2:0", "room_type": "restsite", "children": ["map:3:0"]},
+                    {
+                        "position": "map:2:1",
+                        "room_type": "shop",
+                        "children": ["map:3:0", "map:3:1"],
+                    },
+                    {"position": "map:2:2", "room_type": "elite", "children": ["map:4:0"]},
+                    {"position": "map:2:3", "room_type": "restsite", "children": ["map:4:0"]},
+                    {"position": "map:3:0", "room_type": "elite", "children": ["map:4:0"]},
+                    {"position": "map:3:1", "room_type": "monster", "children": ["map:4:0"]},
+                    {"position": "map:4:0", "room_type": "restsite", "children": ["map:5:0"]},
+                    {"position": "map:5:0", "room_type": "boss", "children": []},
+                ],
+                "legal_destinations": ["map:1:0", "map:1:1", "map:1:2"],
+            }
+        )
+    )
+    progress = Progress(acts=3, act=1, floor=0, position="map:0:0", room_type="ancient")
+    projected = json.loads(project_map(public_map, progress, None).to_json())
+    assert projected["next"] == ["s2", "s3", "s4"]
+    assert projected["branch_summaries"] == {
+        "s2": {
+            "elites": [0, 1],
+            "rests": [1, 2],
+            "shops": [0, 1],
+            "rest_before_first_elite": True,
+        },
+        "s3": {
+            "elites": [0, 1],
+            "rests": [1, 2],
+            "shops": [0, 0],
+            "rest_before_first_elite": False,
+        },
+        "s4": {
+            "elites": [0, 0],
+            "rests": [2, 2],
+            "shops": [1, 1],
+            "rest_before_first_elite": None,
+        },
+    }
+
+    # With >= 2 legal destinations, branch_summaries stays emitted even when a plan is active.
+    plan = RoutePlan(
+        "map:0:0",
+        "safe",
+        (
+            Edge("map:0:0", "map:1:2"),
+            Edge("map:1:2", "map:2:3"),
+            Edge("map:2:3", "map:4:0"),
+            Edge("map:4:0", "map:5:0"),
+        ),
+    )
+    planned_view = json.loads(project_map(public_map, progress, plan).to_json())
+    assert planned_view["plan"] == ["s4", "s8", "s11"]
+    assert planned_view["branch_summaries"] == projected["branch_summaries"]
+
+
+def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None:
+    from test_mod_client import RUN
+
+    from sts2_harness.client.models import RunState
+    from sts2_harness.context import RunActInput
+
+    public_map = PublicMap.model_validate_json(
+        '{"bosses":[],"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"elite","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"restsite","children":["map:3:0"]},'
+        '{"position":"map:3:0","room_type":"elite","children":["map:4:0"]},'
+        '{"position":"map:4:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    progress = Progress(acts=3, act=1, floor=0, position="map:0:0", room_type="ancient")
+    active_plan = RoutePlan(
+        "map:0:0",
+        "straight",
+        (
+            Edge("map:0:0", "map:1:0"),
+            Edge("map:1:0", "map:2:0"),
+            Edge("map:2:0", "map:3:0"),
+            Edge("map:3:0", "map:4:0"),
+        ),
+    )
+
+    # Single destination with active plan: omitted.
+    with_plan = json.loads(project_map(public_map, progress, active_plan).to_json())
+    assert with_plan["plan"] == ["s1"]
+    assert "branch_summaries" not in with_plan
+
+    # Single destination with no plan: emitted (starts at map:1:0 Elite -> rest_before is False).
+    without_plan = json.loads(project_map(public_map, progress, None).to_json())
+    assert without_plan["branch_summaries"] == {
+        "s1": {
+            "elites": [2, 2],
+            "rests": [1, 1],
+            "shops": [0, 0],
+            "rest_before_first_elite": False,
+        }
+    }
+
+    # Special mid-stretch entry jumping over map:1:0 directly to map:2:0 (Rest -> Elite -> Boss):
+    # only counts rooms from map:2:0 onward, so elites=[1,1] and rest_before_first_elite=True.
+    flying = public_map.model_copy(update={"legal_destinations": ("map:2:0",)})
+    flying_view = json.loads(project_map(flying, progress, None).to_json())
+    assert flying_view["next"] == ["map:2:0"]
+    assert flying_view["branch_summaries"] == {
+        "map:2:0": {
+            "elites": [1, 1],
+            "rests": [1, 1],
+            "shops": [0, 0],
+            "rest_before_first_elite": True,
+        }
+    }
+
+    # Verify Run Context preserves null rest_before_first_elite and omits MISSING branch_summaries.
+    no_elite_map = PublicMap.model_validate_json(
+        '{"bosses":[],"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"shop","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    obs = Observation.model_validate_json(RUN)
+    assert isinstance(obs.state, RunState)
+    obs = obs.model_copy(
+        update={
+            "map": no_elite_map,
+            "state": obs.state.model_copy(update={"progress": progress}),
+        }
+    )
+    context = Context(DecisionOwner.RUN)
+    context.append_task(RunActInput(), obs)
+    rendered_map = json.loads(context.model_input()[-1].text)["observation"]["map"]
+    assert rendered_map["branch_summaries"] == {
+        "s1": {
+            "elites": [0, 0],
+            "rests": [0, 0],
+            "shops": [1, 1],
+            "rest_before_first_elite": None,
+        }
+    }
+
+    planned_context = Context(DecisionOwner.RUN)
+    planned_context.set_route_plan(
+        RoutePlan("map:0:0", "shop", (Edge("map:0:0", "map:1:0"), Edge("map:1:0", "map:2:0")))
+    )
+    planned_context.append_task(RunActInput(), obs)
+    planned_rendered = json.loads(planned_context.model_input()[-1].text)["observation"]["map"]
+    assert "branch_summaries" not in planned_rendered

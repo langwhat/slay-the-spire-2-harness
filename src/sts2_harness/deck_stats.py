@@ -127,6 +127,8 @@ class DeckStatistics:
             and isinstance(cost := card.cost.energy, int)
         ]
         curses_and_statuses = kinds[_CardType.CURSE] + kinds[_CardType.STATUS]
+        upgraded = sum(1 for card in cards if card.upgrades is not None and card.upgrades > 0)
+        upgradeable = sum(1 for card in cards if card.is_upgradable is True)
         run_added = sum(act_choices[True] for act_choices in self._choices.values())
         run_skipped = sum(act_choices[False] for act_choices in self._choices.values())
         stats: dict[str, JsonValue] = {
@@ -140,6 +142,8 @@ class DeckStatistics:
             ),
             "curses_and_statuses": curses_and_statuses,
             "unplayable": sum(_Keyword.UNPLAYABLE in words for words in keywords),
+            "upgraded": upgraded,
+            "upgradeable": upgradeable,
             "circulating": len(circulating),
             "non_circulating": len(cards) - len(circulating),
             "high_cost_circulating": sum(1 for cost in fixed_costs if cost >= 2),
@@ -149,6 +153,8 @@ class DeckStatistics:
             "run_skipped": run_skipped,
             "battles_observed": len(self._battles),
         }
+        if cards:
+            stats["upgraded_pct"] = round(100 * upgraded / len(cards), 1)
         if circulating:
             junk_circulating = sum(
                 (card.rarity is not None and card.rarity.casefold() == _CardRarity.BASIC)

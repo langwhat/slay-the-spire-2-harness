@@ -35,6 +35,14 @@ def test_run_input_shows_reachable_stretches_with_stable_ids() -> None:
         "boss": [],
         "at": {"node": "map:1:0", "stretch": "s2", "room": 1},
         "next": ["s2"],
+        "branch_summaries": {
+            "s2": {
+                "elites": [1, 1],
+                "rests": [1, 1],
+                "shops": [0, 0],
+                "rest_before_first_elite": False,
+            }
+        },
         "stretches": [
             {"id": "s2", "floors": "1-2", "rooms": "ME", "next": ["s4"]},
             {"id": "s4", "floors": "3-4", "rooms": "RB", "next": []},

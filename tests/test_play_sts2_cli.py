@@ -1111,3 +1111,43 @@ def test_cli_auto_rewards_match_builtin_auto_relic_guards(
 
     assert builtin_claims is expected_auto
     assert cli_claims is expected_auto
+
+
+def test_deck_header_surfaces_upgraded_count_on_full_unchanged_and_delta() -> None:
+    base = _base_run_payload(
+        objects={
+            "card-2": {
+                "kind": "card",
+                "definition_id": "CARD.BASH",
+                "name": "Bash",
+                "upgrades": 1,
+                "card_type": "attack",
+                "card_pool": "ironclad",
+                "rarity": "basic",
+                "is_upgradable": False,
+                "is_removable": True,
+                "keywords": [],
+                "should_retain_this_turn": False,
+                "exhaust_on_next_play": False,
+                "has_turn_end_in_hand_effect": False,
+                "enchantment": None,
+                "affliction": None,
+                "cost": {"energy": 2},
+            }
+        },
+        descriptions={"card-2": "Deal 10 damage. Apply 3 Vulnerable."},
+    )
+    state = cast(JsonObj, base["state"])
+    state["deck"] = ["card-1", "card-2"]
+
+    cache: JsonObj = {}
+    first = _render_reply(base, cache, full=True)
+    assert "DECK (2, 1/2 upgraded):" in first
+
+    second = _render_reply(base, cache, full=False)
+    assert "DECK: unchanged (2 cards, 1/2 upgraded)" in second
+
+    upgraded_strike = json.loads(json.dumps(base))
+    upgraded_strike["objects"]["card-1"]["upgrades"] = 1
+    third = _render_reply(upgraded_strike, cache, full=False)
+    assert "DECK (2 cards, 2/2 upgraded, delta):" in third

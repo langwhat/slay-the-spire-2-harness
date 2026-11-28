@@ -82,6 +82,12 @@ def test_minimal_assembled_system_prompts_have_no_dead_references_or_broken_seam
     assert "card_rarity_offset" not in combat_text
     assert "first_pass_turns" in run_text
     assert "first_pass_turns" in deck_text
+    assert "upgraded_pct" in run_text
+    assert "upgraded_pct" in deck_text
+    assert "upgraded_pct" not in combat_text
+    assert "branch_summaries" in run_text
+    assert "branch_summaries" not in deck_text
+    assert "branch_summaries" not in combat_text
     assert "needs_target" in combat_text
     assert "not complete fights" not in run_text
     assert "not complete fights" not in deck_text
@@ -103,10 +109,14 @@ def test_standard_assembled_system_prompts_preserve_full_role_instructions() -> 
     assert "handoff" in run_text
     assert "strategy notes" in run_text
     assert "`notes` shows the strategy notes." in run_text
+    assert "branch_summaries" in run_text
+    assert "upgraded_pct" in run_text
     assert "Combat review" in run_text
     assert "battle review" in run_text
 
     assert "strategy notes" in deck_text
+    assert "upgraded_pct" in deck_text
+    assert "branch_summaries" not in deck_text
     assert "Combat review" in deck_text
     assert "battle review" in deck_text
 

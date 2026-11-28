@@ -28,11 +28,19 @@ class ReachableSummary(SemanticValue):
     counts: dict[str, int]
 
 
+class BranchSummary(SemanticValue):
+    elites: tuple[int, int]
+    rests: tuple[int, int]
+    shops: tuple[int, int]
+    rest_before_first_elite: bool | None
+
+
 class MapView(SemanticValue):
     boss: tuple[native.NamedDefinition, ...]
     elite_pool: tuple[native.NamedDefinition, ...] | MISSING = MISSING
     at: MapPosition | None
     next: tuple[str, ...] | None
+    branch_summaries: dict[str, BranchSummary] | MISSING = MISSING
     stretches: tuple[StretchView, ...]
     unknown_odds: native.MapOdds | dict[str, dict[str, native.MapOdds | None]] | None
     plan: tuple[str, ...] | None
@@ -301,6 +309,117 @@ def planned_route(
     return tuple(groups)
 
 
+@dataclass(frozen=True, slots=True)
+class _BranchDp:
+    elites: tuple[int, int]
+    rests: tuple[int, int]
+    shops: tuple[int, int]
+    rest_before_first_elite: bool
+
+
+def _branch_summaries(
+    graph: StretchMap,
+    public_map: native.PublicMap,
+    position: str | None,
+    next_entries: tuple[str, ...] | None,
+    projected_plan: tuple[str, ...] | None,
+) -> dict[str, BranchSummary] | MISSING:
+    if (
+        public_map.legal_destinations is None
+        or not next_entries
+        or (len(next_entries) < 2 and projected_plan is not None)
+    ):
+        return MISSING
+    nodes = {node.position: node for node in public_map.nodes}
+    in_degree: dict[str, int] = {pos: 0 for pos in nodes}
+    for node in public_map.nodes:
+        for child in node.children:
+            in_degree[child] += 1
+    pending = [pos for pos, degree in in_degree.items() if degree == 0]
+    order: list[str] = []
+    while pending:
+        pos = pending.pop()
+        order.append(pos)
+        for child in nodes[pos].children:
+            in_degree[child] -= 1
+            if in_degree[child] == 0:
+                pending.append(child)
+    stats: dict[str, _BranchDp] = {}
+    for pos in reversed(order):
+        room = MapRoom(nodes[pos].room_type)
+        elite = 1 if room is MapRoom.ELITE else 0
+        rest = 1 if room is MapRoom.REST else 0
+        shop = 1 if room is MapRoom.SHOP else 0
+        children = nodes[pos].children
+        if not children:
+            stats[pos] = _BranchDp(
+                elites=(elite, elite),
+                rests=(rest, rest),
+                shops=(shop, shop),
+                rest_before_first_elite=False,
+            )
+            continue
+        child_stats = [stats[child] for child in children]
+        elites = (
+            elite + min(item.elites[0] for item in child_stats),
+            elite + max(item.elites[1] for item in child_stats),
+        )
+        rests = (
+            rest + min(item.rests[0] for item in child_stats),
+            rest + max(item.rests[1] for item in child_stats),
+        )
+        shops = (
+            shop + min(item.shops[0] for item in child_stats),
+            shop + max(item.shops[1] for item in child_stats),
+        )
+        if room is MapRoom.ELITE:
+            rest_before = False
+        elif room is MapRoom.REST:
+            rest_before = any(item.elites[1] > 0 for item in child_stats)
+        else:
+            rest_before = any(item.rest_before_first_elite for item in child_stats)
+        stats[pos] = _BranchDp(
+            elites=elites,
+            rests=rests,
+            shops=shops,
+            rest_before_first_elite=rest_before,
+        )
+    merged: dict[str, _BranchDp] = {}
+    for destination in public_map.legal_destinations:
+        entry = _entry(graph, position, destination)
+        node_stat = stats[destination]
+        existing = merged.get(entry)
+        if existing is None:
+            merged[entry] = node_stat
+        else:
+            merged[entry] = _BranchDp(
+                elites=(
+                    min(existing.elites[0], node_stat.elites[0]),
+                    max(existing.elites[1], node_stat.elites[1]),
+                ),
+                rests=(
+                    min(existing.rests[0], node_stat.rests[0]),
+                    max(existing.rests[1], node_stat.rests[1]),
+                ),
+                shops=(
+                    min(existing.shops[0], node_stat.shops[0]),
+                    max(existing.shops[1], node_stat.shops[1]),
+                ),
+                rest_before_first_elite=(
+                    existing.rest_before_first_elite or node_stat.rest_before_first_elite
+                ),
+            )
+    return {
+        entry: BranchSummary(
+            elites=item.elites,
+            rests=item.rests,
+            shops=item.shops,
+            rest_before_first_elite=None if item.elites[1] == 0 else item.rest_before_first_elite,
+        )
+        for entry, item in merged.items()
+    }
+
+
 def project_map(
     public_map: native.PublicMap, progress: native.Progress, plan: RoutePlan | None
 ) -> MapView:
@@ -359,14 +478,19 @@ def project_map(
         if all_odds and all(value == all_odds[0] for value in all_odds)
         else odds or None
     )
+    next_entries = (
+        tuple(_entry(graph, position, node) for node in public_map.legal_destinations)
+        if public_map.legal_destinations is not None
+        else None
+    )
+    projected_plan = planned_stretches(graph, position, plan)
     return MapView(
         boss=public_map.bosses,
         elite_pool=public_map.elite_pool,
         at=at,
-        next=(
-            tuple(_entry(graph, position, node) for node in public_map.legal_destinations)
-            if public_map.legal_destinations is not None
-            else None
+        next=next_entries,
+        branch_summaries=_branch_summaries(
+            graph, public_map, position, next_entries, projected_plan
         ),
         stretches=tuple(
             StretchView(
@@ -383,7 +507,7 @@ def project_map(
             for stretch in visible
         ),
         unknown_odds=summary,
-        plan=planned_stretches(graph, position, plan),
+        plan=projected_plan,
     )
 
 
