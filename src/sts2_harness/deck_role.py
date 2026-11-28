@@ -1,6 +1,5 @@
 """Joint card reward decisions, with per-group native completion evidence."""
 
-import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -499,19 +498,16 @@ class DeckAgent(Agent):
         self._preview_pending = None
         self._previewed_offer_ref = None
         view = self._reward_view(observation, resolved)
-        cancelled = False
+        completed = False
         try:
-            return await super().decide(task, view)
-        except asyncio.CancelledError:
-            cancelled = True
-            raise
+            decision = await super().decide(task, view)
+            completed = True
+            return decision
         finally:
             if self._reward_preview is not None:
-                if cancelled:
-                    await self._reward_preview.cancel_open_card_reward()
-                else:
+                if completed:
                     await self._settle_preview()
-                    await self._reward_preview.cancel_open_card_reward()
+                await self._reward_preview.cancel_open_card_reward()
             self._preview_target = None
             self._preview_pending = None
             self._previewed_offer_ref = None

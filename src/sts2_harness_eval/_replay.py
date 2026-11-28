@@ -305,6 +305,7 @@ class Timeline:
 class ReplayGame:
     def __init__(self, timeline: Timeline) -> None:
         self._timeline = timeline
+        self._pending_open: tuple[native.RouteKey, str] | None = None
 
     def _reply[T: GameSuccess](self, request: GameRequest, success: type[T]) -> GameReply[T]:
         record = self._timeline.take(request.kind)
@@ -375,12 +376,21 @@ class ReplayGame:
         )
 
     def pending_card_reward_open(self) -> tuple[native.RouteKey, str] | None:
-        return None
+        return self._pending_open
 
     def start_open_card_reward(self, route: native.RouteKey, offer: str) -> None:
-        return None
+        self._pending_open = (route, offer)
 
     async def cancel_open_card_reward(self) -> None:
+        pending = self._pending_open
+        self._pending_open = None
+        if pending is None or self._timeline.index >= len(self._timeline.records):
+            return None
+        route, offer = pending
+        expected = OpenCardReward(route=route, offer=offer)
+        next_record = self._timeline.records[self._timeline.index]
+        if isinstance(next_record, Record) and next_record.request == expected:
+            self._reply(expected, CardRewardOpened)
         return None
 
     async def admit(self) -> GameReply[Admitted]:
@@ -403,6 +413,7 @@ class ReplayGame:
     async def open_card_reward(
         self, route: native.RouteKey, offer: str
     ) -> GameReply[CardRewardOpened]:
+        self._pending_open = None
         return self._reply(OpenCardReward(route=route, offer=offer), CardRewardOpened)
 
     async def close_card_reward(

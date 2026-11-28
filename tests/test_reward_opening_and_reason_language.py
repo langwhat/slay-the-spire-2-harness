@@ -3245,3 +3245,279 @@ def test_cancelling_in_flight_prefetched_reward_open_completes_native_and_journa
             assert live_direct.pending_card_reward_open() is None
 
     asyncio.run(scenario())
+
+
+def test_deck_agent_exception_cancels_preview_without_settling(tmp_path: Path) -> None:
+    class SyntheticCapture(Exception):
+        pass
+
+    async def scenario() -> None:
+        obs = _multi_group_reward_observation()
+        route = native.RouteKey.model_validate(obs.location.model_dump())
+
+        async def observe() -> native.Observation:
+            return obs
+
+        async def unused_inspect(query: native.InspectQuery) -> native.InspectReply:
+            raise AssertionError(query)
+
+        async def unused_catalog(request: native.CatalogRequest) -> native.CatalogReply:
+            raise AssertionError(request)
+
+        class RecordingPreview:
+            def __init__(self) -> None:
+                self.started: list[str] = []
+                self.opened: list[str] = []
+                self.cancelled = 0
+
+            @property
+            def card_reward_preview_enabled(self) -> bool:
+                return True
+
+            def start_open_card_reward(self, route: native.RouteKey, offer: str) -> None:
+                self.started.append(offer)
+
+            async def cancel_open_card_reward(self) -> None:
+                self.cancelled += 1
+
+            async def open_card_reward(
+                self, route: native.RouteKey, offer: str
+            ) -> native.RewardOpenReply:
+                self.opened.append(offer)
+                return native.RewardOpenReply(status=native.RewardOpenStatus.OPENED)
+
+            async def close_card_reward(
+                self, route: native.RouteKey, offer: str
+            ) -> native.RewardCloseReply:
+                return native.RewardCloseReply(status=native.RewardCloseStatus.CLOSED)
+
+        for exc_kind in ("model_failure", "captured"):
+            preview = RecordingPreview()
+
+            def failing_model(request: httpx.Request, kind: str = exc_kind) -> httpx.Response:
+                if kind == "captured":
+                    raise SyntheticCapture("captured")
+                return httpx.Response(400, json={"error": {"message": "bad request"}})
+
+            async with Llm(
+                configuration(tmp_path), transport=httpx.MockTransport(failing_model)
+            ) as model:
+                tools = ToolCatalog(
+                    native.DecisionOwner.RUN,
+                    observe=observe,
+                    inspect=unused_inspect,
+                    catalog=unused_catalog,
+                    notes=Notes(""),
+                    focused_deck=True,
+                )
+                agent = DeckAgent(
+                    lambda: model,
+                    tools,
+                    ToolRecoveryBudget(),
+                    reward_preview=preview,
+                )
+                expected: type[BaseException] = (
+                    SyntheticCapture if exc_kind == "captured" else DecisionInterrupted
+                )
+                with pytest.raises(expected):
+                    await agent.decide(ActTask(route), obs)
+            assert preview.started == ["reward-a"]
+            assert preview.opened == []
+            assert preview.cancelled == 1
+
+    asyncio.run(scenario())
+
+
+def test_extract_case_succeeds_for_deck_decision_after_earlier_open_card_reward(
+    tmp_path: Path,
+) -> None:
+    from sts2_harness.game import OpenCardReward
+
+    async def scenario() -> None:
+        first_node = _multi_group_reward_observation()
+        assert isinstance(first_node.state, native.RunState)
+        single_offer = first_node.state.offers[0]
+        single_actions = tuple(
+            action
+            for action in first_node.state.actions
+            if action.ref in single_offer.actions
+            or action.operation is native.ActionOperation.PROCEED
+        )
+        node1 = first_node.model_copy(
+            update={
+                "location": first_node.location.model_copy(update={"node_id": "node-1"}),
+                "state": first_node.state.model_copy(
+                    update={"offers": (single_offer,), "actions": single_actions}
+                ),
+            }
+        )
+        node2 = node1.model_copy(
+            update={
+                "stamp": node1.stamp.model_copy(update={"observation_sequence": 20}),
+                "location": node1.location.model_copy(update={"node_id": "node-2"}),
+                "state": node1.state.model_copy(
+                    update={"progress": node1.state.progress.model_copy(update={"floor": 2})}
+                ),
+            }
+        )
+        current = node1
+        opened_offers: list[tuple[str | None, str]] = []
+
+        def mod(request: httpx.Request) -> httpx.Response:
+            nonlocal current
+            if request.url.path == "/status":
+                return httpx.Response(
+                    200,
+                    json={
+                        "location": current.location.model_dump(mode="json"),
+                        "presentation": None,
+                        "control_intent": "running",
+                        "receipt": None,
+                        "input_readiness": current.input_readiness.value,
+                    },
+                )
+            if request.url.path == "/state":
+                return httpx.Response(
+                    200,
+                    content=native.StateCompleted(
+                        status=native.ResultStatus.COMPLETED, observation=current
+                    ).to_json(),
+                )
+            if request.url.path == "/rewards/open":
+                body = json.loads(request.content)
+                opened_offers.append((current.location.node_id, body["offer"]))
+                current = _open_reward_overlay(current, single_offer.ref).model_copy(
+                    update={
+                        "stamp": current.stamp.model_copy(
+                            update={"observation_sequence": current.stamp.observation_sequence + 1}
+                        )
+                    }
+                )
+                return httpx.Response(200, json={"status": "opened"})
+            if request.url.path == "/action":
+                step_req = native.StepRequest.model_validate_json(request.content)
+                assert isinstance(current.state, native.RunState)
+                if isinstance(step_req.step, native.Select):
+                    current = current.model_copy(
+                        update={
+                            "stamp": current.stamp.model_copy(
+                                update={
+                                    "observation_sequence": current.stamp.observation_sequence + 1
+                                }
+                            ),
+                            "input_readiness": native.InputReadiness.READY,
+                            "state": current.state.model_copy(
+                                update={
+                                    "deck": (*current.state.deck, *step_req.step.refs),
+                                    "offers": (),
+                                    "selection": None,
+                                    "actions": tuple(
+                                        a.model_copy(update={"enabled": True})
+                                        for a in current.state.actions
+                                        if a.operation is native.ActionOperation.PROCEED
+                                    ),
+                                }
+                            ),
+                        }
+                    )
+                    return httpx.Response(
+                        200,
+                        json={
+                            "operation_id": step_req.operation_id,
+                            "status": "completed",
+                            "boundary": "ready",
+                        },
+                    )
+                if isinstance(step_req.step, native.Interact):
+                    if current.location.node_id == "node-1":
+                        current = node2
+                        boundary = "ready"
+                    else:
+                        current = terminal(current)
+                        boundary = "terminal"
+                    return httpx.Response(
+                        200,
+                        json={
+                            "operation_id": step_req.operation_id,
+                            "status": "completed",
+                            "boundary": boundary,
+                        },
+                    )
+            raise AssertionError(f"Unexpected mod path: {request.url.path}")
+
+        turn = 0
+
+        def model(request: httpx.Request) -> httpx.Response:
+            nonlocal turn
+            turn += 1
+            return httpx.Response(
+                200,
+                content=reply(
+                    (
+                        f"take-{turn}",
+                        "run_deck_choice",
+                        json.dumps(
+                            {
+                                "choices": [
+                                    {
+                                        "offer": single_offer.ref,
+                                        "choice": "take",
+                                        "card": single_offer.contents[0],
+                                        "reason": f"Take card on node {turn}.",
+                                    }
+                                ]
+                            }
+                        ),
+                    )
+                ),
+                headers={"Content-Type": "text/event-stream"},
+            )
+
+        archive = tmp_path / "preview-extract.sqlite"
+        async with live_session(
+            ModClient("http://mod", transport=httpx.MockTransport(mod)),
+            Manifest(
+                materials=SessionMaterials(
+                    entry_documents_enabled=False, act_guidance={}, battle_guidance=()
+                ),
+                recording_id="preview-extract",
+                core_version="test",
+                game_instance_id=node1.location.game_instance_id,
+                run_id=node1.location.run_id or "run",
+                initial_notes=NotesState(),
+                minimal=True,
+            ),
+            archive,
+            model=Llm(configuration(tmp_path), transport=httpx.MockTransport(model)),
+            present_card_rewards=True,
+        ) as session:
+            assert (await session.run()).reason is RunEndReason.TERMINAL
+
+        assert opened_offers == [("node-1", single_offer.ref), ("node-2", single_offer.ref)]
+        with closing(Journal.open(archive)) as journal:
+            deck_requests = [
+                record for record in journal.requests() if record.stream.startswith("deck:")
+            ]
+            assert len(deck_requests) == 2
+            second_request = deck_requests[1]
+            earlier_opens = [
+                op
+                for op in journal.operations(stop=second_request.sequence)
+                if isinstance(op.request, OpenCardReward)
+            ]
+            assert len(earlier_opens) == 1
+
+        extracted = await extract_case(
+            DecisionSource(
+                round="fixture",
+                seed="seed",
+                floor=2,
+                model_sequence=second_request.sequence,
+                archive=archive,
+            ),
+            DecisionLabels(comment="fixture", good=("CARD.ALPHA",)),
+        )
+        assert extracted.decision_tool == ToolName.RUN_DECK_CHOICE.value
+        assert extracted.recorded_choices == ("CARD.ALPHA",)
+
+    asyncio.run(scenario())
