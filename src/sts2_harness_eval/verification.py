@@ -103,6 +103,8 @@ _REF_FIELDS = frozenset(
         "targets",
         "owner",
         "impaled_target_ref",
+        "offer_ref",
+        "parent_offer_ref",
     )
 )
 

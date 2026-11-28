@@ -463,5 +463,76 @@ def test_counter_bounds_come_from_relic_identities() -> None:
         }
     )
     assert counter_bounds(unknown) == {}
+
+
+def test_ranked_refs_translate_selection_offer_ref_and_parent_offer_ref() -> None:
+    def reward_selection(offer_ord: int, card_ord: int) -> native.Observation:
+        base = with_actions(run_state(1, "node"))
+        state = base.state
+        assert isinstance(state, native.RunState)
+        offer_ref = f"offer:3:{offer_ord}"
+        parent_ref = f"offer:3:{offer_ord - 1}"
+        card_ref = f"card:3:{card_ord}"
+        card = native.CardEntry.model_validate(
+            {
+                "kind": native.ObjectKind.CARD,
+                "definition_id": "CARD.STRIKE_IRONCLAD",
+                "name": "Strike",
+                "upgrades": 0,
+                "card_type": "attack",
+                "card_pool": "ironclad",
+                "rarity": "basic",
+                "is_upgradable": True,
+                "is_removable": True,
+                "keywords": (),
+                "should_retain_this_turn": False,
+                "exhaust_on_next_play": False,
+                "has_turn_end_in_hand_effect": False,
+                "enchantment": None,
+                "affliction": None,
+                "cost": {"energy": 1},
+            }
+        )
+        parent = native.Offer(
+            ref=parent_ref,
+            kind=native.OfferKind.CARD,
+            contents=(),
+            actions=(),
+            requires_selection=False,
+        )
+        offer = native.Offer(
+            ref=offer_ref,
+            kind=native.OfferKind.CARD,
+            contents=(card_ref,),
+            actions=(),
+            requires_selection=True,
+            parent_offer_ref=parent_ref,
+        )
+        selection = native.Selection(
+            prompt="Choose a card",
+            source=None,
+            min=0,
+            max=1,
+            candidates=(card_ref,),
+            selected=(),
+            offer_ref=offer_ref,
+        )
+        return base.model_copy(
+            update={
+                "objects": {card_ref: card},
+                "state": state.model_copy(
+                    update={"offers": (parent, offer), "selection": selection}
+                ),
+            }
+        )
+
+    refs = SourceCorrespondence(rank_refs=True).compare(
+        reward_selection(293, 294), reward_selection(301, 302), 1
+    )
+    assert refs == {
+        "offer:3:292": "offer:3:300",
+        "offer:3:293": "offer:3:301",
+        "card:3:294": "card:3:302",
+    }
     assert is_relic_counter("objects.relic:1:9.counter")
     assert not is_relic_counter("objects.card:1:9.counter")
