@@ -212,9 +212,14 @@ public sealed class ShopAndRestSiteLifecycleTests
             nameof(EventSynchronizer.ResumeEvents),
             BindingFlags.Instance | BindingFlags.Public));
 
-        // NRewardsScreen proceeding guard inspects both IsComplete and _disableProceedForever.
+        // Completing the reward set leaves Proceed available; only the native lock is a transition.
         var rewards = (MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen)RuntimeHelpers.GetUninitializedObject(
             typeof(MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen));
+        Assert.False(GameObserver.IsRewardsScreenProceeding(rewards));
+        var completeProperty = typeof(MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen).GetProperty(nameof(rewards.IsComplete));
+        Assert.NotNull(completeProperty);
+        completeProperty.SetValue(rewards, true);
+        Assert.True(rewards.IsComplete);
         Assert.False(GameObserver.IsRewardsScreenProceeding(rewards));
         var disableField = typeof(MegaCrit.Sts2.Core.Nodes.Screens.NRewardsScreen).GetField(
             "_disableProceedForever",

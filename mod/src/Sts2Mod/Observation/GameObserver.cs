@@ -1540,9 +1540,10 @@ internal sealed class GameObserver(
     private static readonly FieldInfo? RewardsDisableProceedForeverField =
         typeof(NRewardsScreen).GetField("_disableProceedForever", BindingFlags.Instance | BindingFlags.NonPublic);
 
+    // IsComplete means the rewards set is exhausted, not that Proceed was pressed.
+    // The native Proceed control can be enabled on a complete rewards screen.
     internal static bool IsRewardsScreenProceeding(NRewardsScreen screen) =>
-        screen.IsComplete
-        || (RewardsDisableProceedForeverField?.GetValue(screen) is true);
+        RewardsDisableProceedForeverField?.GetValue(screen) is true;
 
     private bool IsEventSurfaceActive() =>
         !RunManager.Instance.IsChangingRooms
