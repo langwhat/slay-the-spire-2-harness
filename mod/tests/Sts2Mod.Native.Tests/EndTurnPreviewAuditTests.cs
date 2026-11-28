@@ -1,0 +1,176 @@
+using System.Reflection;
+using System.Reflection.Emit;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Hooks;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Cards;
+using MegaCrit.Sts2.Core.Models.Relics;
+using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.ValueProps;
+using Sts2Mod.Observation;
+using Xunit;
+
+namespace Sts2Mod.Native.Tests;
+
+public sealed class EndTurnPreviewAuditTests
+{
+    [Fact]
+    public void AllNonMockModelsOverridingAuditedEndTurnHooks_AreExplicitlyClassified()
+    {
+        var modeled = EndTurnHookRegistry.ModeledModels;
+        var uncertain = EndTurnHookRegistry.UncertainModels;
+        var benign = EndTurnHookRegistry.BenignModels;
+
+        Assert.Empty(modeled.Intersect(uncertain));
+        Assert.Empty(modeled.Intersect(benign));
+        Assert.Empty(uncertain.Intersect(benign));
+
+        var gameAssembly = typeof(AbstractModel).Assembly;
+        var unclassified = new List<string>();
+
+        foreach (var type in gameAssembly.GetTypes().OrderBy(t => t.FullName, StringComparer.Ordinal))
+        {
+            if (type.IsAbstract || !typeof(AbstractModel).IsAssignableFrom(type))
+                continue;
+            if (type.Namespace is not null && type.Namespace.Contains("Mock", StringComparison.Ordinal))
+                continue;
+            if (!EndTurnHookRegistry.OverridesAnyAuditedHook(type))
+                continue;
+
+            if (!modeled.Contains(type) && !uncertain.Contains(type) && !benign.Contains(type))
+                unclassified.Add(type.FullName ?? type.Name);
+        }
+
+        Assert.Empty(unclassified);
+    }
+
+    [Fact]
+    public void PureReadOnlyNativeHooks_ExistWithExpectedSignatures()
+    {
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ModifyPreBlockDamageTarget),
+            BindingFlags.Public | BindingFlags.Static,
+            [typeof(ICombatState), typeof(Creature), typeof(decimal), typeof(ValueProp), typeof(Creature)]));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ModifyUnblockedDamageTarget),
+            BindingFlags.Public | BindingFlags.Static,
+            [typeof(ICombatState), typeof(Creature), typeof(decimal), typeof(ValueProp), typeof(Creature)]));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ModifyHpLost),
+            BindingFlags.Public | BindingFlags.Static));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ModifyOrbPassiveTriggerCount),
+            BindingFlags.Public | BindingFlags.Static));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ShouldClearBlock),
+            BindingFlags.Public | BindingFlags.Static));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ShouldEtherealTrigger),
+            BindingFlags.Public | BindingFlags.Static,
+            [typeof(ICombatState), typeof(CardModel)]));
+
+        Assert.NotNull(typeof(Hook).GetMethod(
+            nameof(Hook.ShouldTakeExtraTurn),
+            BindingFlags.Public | BindingFlags.Static));
+
+        var beatingDamageProp = typeof(BeatingRemnant).GetProperty(
+            "DamageReceivedThisTurn",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(beatingDamageProp);
+        Assert.Equal(typeof(decimal), beatingDamageProp!.PropertyType);
+
+        var paelsUsedProp = typeof(PaelsEye).GetProperty(
+            "UsedThisCombat",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(paelsUsedProp);
+        Assert.Equal(typeof(bool), paelsUsedProp!.PropertyType);
+    }
+
+    [Fact]
+    public void EndTurnPreviewReader_NeverCallsMutatingDamageCommandsOrAfterModifyingHooks()
+    {
+        var readerType = typeof(EndTurnPreviewReader);
+        var forbiddenMethods = new List<string>();
+
+        foreach (var method in readerType.GetMethods(
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+        {
+            if (method.GetMethodBody() is null)
+                continue;
+
+            var labels = new DynamicMethod("AuditLabels", typeof(void), Type.EmptyTypes).GetILGenerator();
+            foreach (var instruction in NativeRuleBody.ReadOriginalInstructions(method, labels))
+            {
+                if ((instruction.opcode == OpCodes.Call || instruction.opcode == OpCodes.Callvirt)
+                    && instruction.operand is MethodBase called)
+                {
+                    var declaring = called.DeclaringType;
+                    if (declaring == typeof(CreatureCmd) || declaring == typeof(PowerCmd) || declaring == typeof(CardPileCmd))
+                        forbiddenMethods.Add($"{method.Name} -> {declaring.Name}.{called.Name}");
+                    if (declaring == typeof(Hook) && called.Name.StartsWith("AfterModifying", StringComparison.Ordinal))
+                        forbiddenMethods.Add($"{method.Name} -> Hook.{called.Name}");
+                }
+            }
+        }
+
+        Assert.Empty(forbiddenMethods);
+    }
+
+    [Fact]
+    public void ModeledCardsAndRelics_ExposeExpectedCanonicalVars()
+    {
+        NativeTestBootstrap.EnsureModelDb();
+
+        AssertCanonicalVar(typeof(Orichalcum), "Block", 6m);
+        AssertCanonicalVar(typeof(FakeOrichalcum), "Block", 3m);
+        AssertCanonicalVar(typeof(CloakClasp), "Block", 1m);
+        AssertCanonicalVar(typeof(RippleBasin), "Block", 4m);
+        AssertCanonicalVar(typeof(TungstenRod), "HpLossReduction", 1m);
+        AssertCanonicalVar(typeof(BeatingRemnant), "MaxHpLoss", 20m);
+        AssertCanonicalVar(typeof(SturdyClamp), "Block", 10m);
+        AssertCanonicalVar(typeof(StoneCalendar), "DamageTurn", 7m);
+        AssertCanonicalVar(typeof(Burn), "Damage", 2m);
+        AssertCanonicalVar(typeof(Decay), "Damage", 2m);
+        AssertCanonicalVar(typeof(Infection), "Damage", 3m);
+        AssertCanonicalVar(typeof(Toxic), "Damage", 5m);
+        AssertCanonicalVar(typeof(Wither), "Damage", 3m);
+        AssertCanonicalVar(typeof(BadLuck), "HpLoss", 13m);
+        AssertCanonicalVar(typeof(Beckon), "HpLoss", 6m);
+    }
+
+    private static void AssertCanonicalVar(Type modelType, string varName, decimal expectedBase)
+    {
+        var modelId = ModelDb.GetId(modelType);
+        AbstractModel instance = typeof(RelicModel).IsAssignableFrom(modelType)
+            ? ModelDb.GetById<RelicModel>(modelId)
+            : ModelDb.GetById<CardModel>(modelId);
+        var canonicalVarsProp = modelType.GetProperty(
+            "CanonicalVars",
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+        Assert.NotNull(canonicalVarsProp);
+
+        var vars = canonicalVarsProp!.GetValue(instance) as System.Collections.IEnumerable;
+        Assert.NotNull(vars);
+
+        decimal? found = null;
+        foreach (var item in vars!)
+        {
+            var name = item.GetType().GetProperty("Name")?.GetValue(item) as string;
+            if (string.Equals(name, varName, StringComparison.Ordinal))
+            {
+                found = item.GetType().GetProperty("BaseValue")?.GetValue(item) as decimal?;
+                break;
+            }
+        }
+
+        Assert.Equal(expectedBase, found);
+    }
+}

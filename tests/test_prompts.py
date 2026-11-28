@@ -89,6 +89,9 @@ def test_minimal_assembled_system_prompts_have_no_dead_references_or_broken_seam
     assert "branch_summaries" not in deck_text
     assert "branch_summaries" not in combat_text
     assert "needs_target" in combat_text
+    assert "`end_turn_preview`" in combat_text
+    assert "RELIC.LIZARD_TAIL" in combat_text
+    assert "POTION.FAIRY_IN_A_BOTTLE" in combat_text
     assert "not complete fights" not in run_text
     assert "not complete fights" not in deck_text
     assert "not complete fights" not in combat_text

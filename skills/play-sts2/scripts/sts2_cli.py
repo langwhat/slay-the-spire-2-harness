@@ -393,6 +393,35 @@ def _fmt_hp(obj: JsonObj) -> str:
     return f"{hpd}"
 
 
+def _fmt_end_turn_preview(preview: JsonObj) -> str:
+    certainty = _str(preview.get("certainty")) or "unknown"
+    bits = [
+        certainty,
+        f"incoming={preview.get('incoming_attack_damage')}",
+        f"block={preview.get('block_before_enemies')}",
+    ]
+    for key, label in (
+        ("hand_self_damage", "hand_self"),
+        ("other_self_damage", "other_self"),
+        ("osty_hp_loss", "osty_loss"),
+    ):
+        val = preview.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            bits.append(f"{label}={val}")
+    bits.append(f"hp_loss={preview.get('player_hp_loss')}")
+    bits.append(f"hp_after={preview.get('player_hp_after')}")
+    retained = preview.get("retained_block")
+    if isinstance(retained, int) and not isinstance(retained, bool) and retained > 0:
+        bits.append(f"retained_block={retained}")
+    lethal = preview.get("lethal")
+    if isinstance(lethal, bool):
+        bits.append(f"lethal={'true' if lethal else 'false'}")
+    factors = [_one_line(f) for f in _as_list(preview.get("uncertain_factors")) if _one_line(f)]
+    if factors:
+        bits.append("uncertain=[" + "; ".join(factors) + "]")
+    return " ".join(bits)
+
+
 def _fmt_enemy_line(en: JsonObj) -> str:
     epow = _fmt_powers(en.get("powers"))
     ep_s = f" powers=[{epow}]" if epow else ""
@@ -1055,6 +1084,9 @@ def render_reply(
         last_map_topo_hash = ""
         last_melodies_shown = False
         last_turn_activity_shown = False
+        last_end_turn_hash = ""
+        last_end_turn_shown = False
+        last_combat_turn: object = None
     else:
         seen_defs = dict(_as_dict(cache.get("defs")))
         seen_mechs = set(_str(x) for x in _as_list(cache.get("mechs")))
@@ -1067,11 +1099,17 @@ def render_reply(
         last_map_topo_hash = _str(cache.get("map_topo_hash"))
         last_melodies_shown = bool(cache.get("melodies_shown"))
         last_turn_activity_shown = bool(cache.get("turn_activity_shown"))
+        last_end_turn_hash = _str(cache.get("end_turn_hash"))
+        last_end_turn_shown = bool(cache.get("end_turn_shown"))
+        last_combat_turn = cache.get("combat_turn")
 
     if last_piles_node != nkey:
         last_piles_hash = {}
         last_melodies_shown = False
         last_turn_activity_shown = False
+        last_end_turn_hash = ""
+        last_end_turn_shown = False
+        last_combat_turn = None
 
     phase = _str(state.get("phase"))
     control = _str(state.get("control"))
@@ -1275,6 +1313,24 @@ def render_reply(
         elif not full and last_turn_activity_shown:
             lines.append("TURN_ACTIVITY: none")
             last_turn_activity_shown = False
+        cur_turn = state.get("turn")
+        if cur_turn != last_combat_turn:
+            last_end_turn_hash = ""
+            last_end_turn_shown = False
+        last_combat_turn = cur_turn
+        end_turn = _as_dict(state.get("end_turn_preview"))
+        if end_turn:
+            et_sig = _hash(end_turn)
+            if not full and et_sig == last_end_turn_hash:
+                lines.append("END_TURN: unchanged")
+            else:
+                lines.append("END_TURN: " + _fmt_end_turn_preview(end_turn))
+            last_end_turn_hash = et_sig
+            last_end_turn_shown = True
+        elif not full and last_end_turn_shown:
+            lines.append("END_TURN: none")
+            last_end_turn_hash = ""
+            last_end_turn_shown = False
         allies = _as_list(state.get("allies"))
         if allies:
             lines.append("ALLIES:")
@@ -1715,6 +1771,11 @@ def render_reply(
     if data is not None and not (isinstance(data, dict) and set(data_dict.keys()) == {"map"}):
         lines.append("DATA: " + json.dumps(data, ensure_ascii=False))
 
+    if phase != "combat":
+        last_end_turn_hash = ""
+        last_end_turn_shown = False
+        last_combat_turn = None
+
     cache["defs"] = seen_defs
     cache["mechs"] = sorted(seen_mechs)
     cache["gen"] = sorted(seen_gen)
@@ -1726,6 +1787,9 @@ def render_reply(
     cache["map_topo_hash"] = last_map_topo_hash
     cache["melodies_shown"] = last_melodies_shown
     cache["turn_activity_shown"] = last_turn_activity_shown
+    cache["end_turn_hash"] = last_end_turn_hash
+    cache["end_turn_shown"] = last_end_turn_shown
+    cache["combat_turn"] = last_combat_turn
     return "\n".join(lines)
 
 

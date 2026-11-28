@@ -37,6 +37,7 @@ class RunObservation(SemanticValue):
     arrow_slots: tuple[ArrowSlot, ...] | None | MISSING = MISSING
     melodies: DistinctMelodies | None | MISSING = MISSING
     turn_activity: dict[str, JsonValue] | None | MISSING = MISSING
+    end_turn_preview: dict[str, JsonValue] | None | MISSING = MISSING
     active_relics: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
     encounter: dict[str, JsonValue] | None | MISSING = MISSING
     mechanisms: tuple[dict[str, JsonValue], ...] | MISSING = MISSING

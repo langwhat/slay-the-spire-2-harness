@@ -1151,3 +1151,91 @@ def test_deck_header_surfaces_upgraded_count_on_full_unchanged_and_delta() -> No
     upgraded_strike["objects"]["card-1"]["upgrades"] = 1
     third = _render_reply(upgraded_strike, cache, full=False)
     assert "DECK (2 cards, 2/2 upgraded, delta):" in third
+
+
+def test_combat_end_turn_preview_renders_diffs_resets_and_clears() -> None:
+    cache: JsonObj = {}
+    payload = _combat_payload()
+    state = cast(JsonObj, payload["state"])
+    state["end_turn_preview"] = {
+        "certainty": "exact",
+        "incoming_attack_damage": 12,
+        "block_before_enemies": 5,
+        "hand_self_damage": 0,
+        "other_self_damage": 0,
+        "osty_hp_loss": 0,
+        "player_hp_loss": 7,
+        "player_hp_after": 58,
+        "retained_block": 0,
+        "lethal": False,
+        "uncertain_factors": [],
+    }
+
+    first = _render_reply(payload, cache)
+    assert "END_TURN: exact incoming=12 block=5 hp_loss=7 hp_after=58 lethal=false" in first
+
+    # Same turn & unchanged preview -> compact unchanged marker.
+    second = _render_reply(payload, cache)
+    assert "END_TURN: unchanged" in second
+
+    # Updated preview on same turn prints new summary with optional fields and factors.
+    state["end_turn_preview"] = {
+        "certainty": "partial",
+        "incoming_attack_damage": 24,
+        "block_before_enemies": 10,
+        "hand_self_damage": 2,
+        "other_self_damage": 3,
+        "osty_hp_loss": 4,
+        "player_hp_loss": 10,
+        "player_hp_after": 55,
+        "retained_block": 0,
+        "lethal": None,
+        "uncertain_factors": ["hidden or unknown enemy intent"],
+    }
+    third = _render_reply(payload, cache)
+    assert (
+        "END_TURN: partial incoming=24 block=10 hand_self=2 other_self=3 osty_loss=4 "
+        "hp_loss=10 hp_after=55 uncertain=[hidden or unknown enemy intent]"
+    ) in third
+    assert "lethal=" not in [line for line in third.splitlines() if line.startswith("END_TURN:")][0]
+
+    # Same preview on a new turn -> resets delta and prints full line again.
+    state["turn"] = 2
+    fourth = _render_reply(payload, cache)
+    assert "END_TURN: partial incoming=24" in fourth
+    assert "END_TURN: unchanged" not in fourth
+
+    # --full always prints the full line even on same turn.
+    fifth = _render_reply(payload, cache, full=True)
+    assert "END_TURN: partial incoming=24" in fifth
+    assert "END_TURN: unchanged" not in fifth
+
+    # Clearing end_turn_preview on same turn prints END_TURN: none once, then stays silent.
+    del state["end_turn_preview"]
+    sixth = _render_reply(payload, cache)
+    assert "END_TURN: none" in sixth
+    seventh = _render_reply(payload, cache)
+    assert "END_TURN:" not in seventh
+
+    # Node change resets tracking so entering a new combat node prints fresh preview.
+    state["end_turn_preview"] = {
+        "certainty": "exact",
+        "incoming_attack_damage": 10,
+        "block_before_enemies": 15,
+        "hand_self_damage": 0,
+        "other_self_damage": 0,
+        "osty_hp_loss": 0,
+        "player_hp_loss": 0,
+        "player_hp_after": 65,
+        "retained_block": 5,
+        "lethal": False,
+        "uncertain_factors": [],
+    }
+    _render_reply(payload, cache)
+    location = cast(JsonObj, payload["location"])
+    location["node_id"] = "node-3"
+    new_node = _render_reply(payload, cache)
+    assert (
+        "END_TURN: exact incoming=10 block=15 hp_loss=0 hp_after=65 retained_block=5 lethal=false"
+        in new_node
+    )

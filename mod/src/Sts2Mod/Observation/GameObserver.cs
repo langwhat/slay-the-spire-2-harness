@@ -533,6 +533,7 @@ internal sealed class GameObserver(
                 ? NativeInputReadiness.Ready
                 : NativeInputReadiness.Busy;
 
+        var turnActivity = CaptureTurnActivity(player, combat);
         var state = new CombatStateView(
             readiness == NativeInputReadiness.Busy ? PublicInputControl.Busy : PublicInputControl.Ready,
             ObserveProgress(),
@@ -573,7 +574,8 @@ internal sealed class GameObserver(
             Orbs = ObserveOrbs(pcs.OrbQueue.Capacity, pcs.OrbQueue.Orbs, actor),
             ArrowSlots = ObserveArrowSlots(pcs.Arrows, combat, actor),
             Melodies = ObserveMelodies(player, actor),
-            TurnActivity = CaptureTurnActivity(player, combat),
+            TurnActivity = turnActivity,
+            EndTurnPreview = EndTurnPreviewReader.TryCapture(run, combat, player, turnActivity),
         };
 
         FlushPowerMechanisms();

@@ -27,6 +27,22 @@ from sts2_harness.route_plan import RoutePlan
 _JSON_OBJECT = TypeAdapter(dict[str, JsonValue])
 
 
+_OPTIONAL_ZERO_END_TURN_FIELDS = (
+    "hand_self_damage",
+    "other_self_damage",
+    "osty_hp_loss",
+    "retained_block",
+)
+
+
+def _project_end_turn_preview(preview: native.EndTurnPreview) -> dict[str, JsonValue]:
+    row = _json(preview)
+    for field_name in _OPTIONAL_ZERO_END_TURN_FIELDS:
+        if row.get(field_name) == 0:
+            row.pop(field_name, None)
+    return row
+
+
 def _json(value: native.WireModel) -> dict[str, JsonValue]:
     return _JSON_OBJECT.validate_json(value.to_json())
 
@@ -412,6 +428,8 @@ class RunDelivery:
                 sections["melodies"] = list(state.melodies)
             if state.turn_activity is not MISSING:
                 sections["turn_activity"] = _json(state.turn_activity)
+            if state.end_turn_preview is not MISSING:
+                sections["end_turn_preview"] = _project_end_turn_preview(state.end_turn_preview)
             active_relics: list[JsonValue] = []
             for ref in state.relics:
                 entry = observation.objects.get(ref)

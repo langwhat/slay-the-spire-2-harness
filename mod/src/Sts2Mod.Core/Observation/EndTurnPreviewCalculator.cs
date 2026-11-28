@@ -1,0 +1,296 @@
+using System.Collections.Immutable;
+
+namespace Sts2Mod.Core.Observation;
+
+public enum EndTurnBlockRetentionKind
+{
+    Clear,
+    KeepAll,
+    LoseUpTo,
+}
+
+public readonly record struct HandTurnEndDamage(
+    int Amount,
+    bool Unblockable,
+    bool Ethereal = false,
+    bool ShouldEtherealTrigger = true);
+
+public readonly record struct EnemyAttackHit(int DamagePerHit, int Repeats);
+
+public sealed record EndTurnPreviewInput(
+    int PlayerHp,
+    int PlayerMaxHp,
+    int PlayerBlock)
+{
+    public bool OstyActive { get; init; }
+    public int OstyHp { get; init; }
+
+    // Stage 2: BeforeSideTurnEnd
+    public int OrichalcumBlock { get; init; }
+    public int FakeOrichalcumBlock { get; init; }
+    public int PlatingBlock { get; init; }
+    public int RegenHeal { get; init; }
+    public int CloakClaspBlockPerCard { get; init; }
+    public int HandCountBeforeEthereal { get; init; }
+    public int RippleBasinBlock { get; init; }
+
+    // Stage 3: OrbQueue.BeforeTurnEnd -> Ethereal -> OnTurnEndInHand
+    public int FrostOrbTotalBlock { get; init; }
+    public ImmutableArray<HandTurnEndDamage> HandSelfDamages { get; init; } = [];
+
+    // Stage 4: AfterSideTurnEnd & AfterSideTurnEndLate
+    public int ConstrictDamage { get; init; }
+    public int PlayerDoomAmount { get; init; }
+    public int DisintegrationDamage { get; init; }
+
+    // Stage 5: ShouldTakeExtraTurn
+    public bool TakesExtraTurn { get; init; }
+
+    // Stage 6: Visible enemy attacks & player HP-loss modifiers
+    public ImmutableArray<EnemyAttackHit> EnemyAttacks { get; init; } = [];
+    public bool HasIntangible { get; init; }
+    public int SlipperyStacks { get; init; }
+    public int TungstenRodReduction { get; init; }
+    public bool HasBeatingRemnant { get; init; }
+    public int BeatingRemnantCap { get; init; } = 20;
+    public int BeatingRemnantDamageReceivedThisTurn { get; init; }
+    public int BufferStacks { get; init; }
+
+    // Stage 7: Next-turn block retention
+    public EndTurnBlockRetentionKind BlockRetention { get; init; } = EndTurnBlockRetentionKind.Clear;
+    public int BlockRetentionLoss { get; init; }
+
+    // Uncertainty factors collected across all stages
+    public ImmutableArray<string> UncertainFactors { get; init; } = [];
+}
+
+/// <summary>
+/// Pure, zero-side-effect value-type calculator for CombatManager's 6-stage end-of-turn
+/// resolution pipeline and next-turn block retention.
+/// </summary>
+public static class EndTurnPreviewCalculator
+{
+    private struct ShadowState
+    {
+        public int PlayerHp;
+        public int PlayerMaxHp;
+        public int PlayerBlock;
+        public bool OstyActive;
+        public int OstyHp;
+        public int SlipperyStacks;
+        public int BufferStacks;
+        public int BeatingRemnantDamageThisTurn;
+        public int HandSelfDamage;
+        public int OtherSelfDamage;
+        public int OstyHpLoss;
+        public int PlayerHpLoss;
+    }
+
+    public static EndTurnPreview Calculate(EndTurnPreviewInput input)
+    {
+        var shadow = new ShadowState
+        {
+            PlayerHp = Math.Max(0, input.PlayerHp),
+            PlayerMaxHp = Math.Max(0, input.PlayerMaxHp),
+            PlayerBlock = Math.Max(0, input.PlayerBlock),
+            OstyActive = input.OstyActive && input.OstyHp > 0,
+            OstyHp = Math.Max(0, input.OstyHp),
+            SlipperyStacks = Math.Max(0, input.SlipperyStacks),
+            BufferStacks = Math.Max(0, input.BufferStacks),
+            BeatingRemnantDamageThisTurn = Math.Max(0, input.BeatingRemnantDamageReceivedThisTurn),
+        };
+
+        // Stage 2a (BeforeSideTurnEndVeryEarly): Orichalcum/FakeOrichalcum check block == 0 before PlatingPower.
+        var orichalcumTriggers = shadow.PlayerBlock == 0;
+
+        // Stage 2b (BeforeSideTurnEndEarly): PlatingPower (+unpowered block) and RegenPower (+heal).
+        if (input.PlatingBlock > 0)
+            shadow.PlayerBlock += input.PlatingBlock;
+        if (input.RegenHeal > 0 && shadow.PlayerHp > 0)
+            shadow.PlayerHp = Math.Min(shadow.PlayerMaxHp, shadow.PlayerHp + input.RegenHeal);
+
+        // Stage 2c (BeforeSideTurnEnd): Orichalcum/FakeOrichalcum, CloakClasp, RippleBasin.
+        if (orichalcumTriggers)
+        {
+            if (input.OrichalcumBlock > 0)
+                shadow.PlayerBlock += input.OrichalcumBlock;
+            if (input.FakeOrichalcumBlock > 0)
+                shadow.PlayerBlock += input.FakeOrichalcumBlock;
+        }
+        if (input.CloakClaspBlockPerCard > 0 && input.HandCountBeforeEthereal > 0)
+            shadow.PlayerBlock += input.CloakClaspBlockPerCard * input.HandCountBeforeEthereal;
+        if (input.RippleBasinBlock > 0)
+            shadow.PlayerBlock += input.RippleBasinBlock;
+
+        // Stage 3: OrbQueue.BeforeTurnEnd (FrostOrb passive) -> Ethereal exhaust -> OnTurnEndInHand.
+        if (input.FrostOrbTotalBlock > 0)
+            shadow.PlayerBlock += input.FrostOrbTotalBlock;
+
+        if (!input.HandSelfDamages.IsDefaultOrEmpty)
+        {
+            foreach (var cardDamage in input.HandSelfDamages)
+            {
+                if (cardDamage.Ethereal && cardDamage.ShouldEtherealTrigger)
+                    continue;
+                if (cardDamage.Amount <= 0)
+                    continue;
+                shadow.HandSelfDamage += cardDamage.Amount;
+                ApplyDamage(ref shadow, cardDamage.Amount, cardDamage.Unblockable, isPoweredAttack: false, input);
+            }
+        }
+
+        // Stage 4: AfterSideTurnEnd (ConstrictPower, player DoomPower) & AfterSideTurnEndLate (DisintegrationPower).
+        if (input.ConstrictDamage > 0)
+        {
+            shadow.OtherSelfDamage += input.ConstrictDamage;
+            ApplyDamage(ref shadow, input.ConstrictDamage, unblockable: false, isPoweredAttack: false, input);
+        }
+
+        if (input.PlayerDoomAmount > 0 && shadow.PlayerHp > 0 && input.PlayerDoomAmount >= shadow.PlayerHp)
+        {
+            shadow.OtherSelfDamage += shadow.PlayerHp;
+            shadow.PlayerHpLoss += shadow.PlayerHp;
+            shadow.PlayerHp = 0;
+        }
+
+        if (input.DisintegrationDamage > 0)
+        {
+            shadow.OtherSelfDamage += input.DisintegrationDamage;
+            ApplyDamage(ref shadow, input.DisintegrationDamage, unblockable: false, isPoweredAttack: false, input);
+        }
+
+        var blockBeforeEnemies = shadow.PlayerBlock;
+
+        // Stage 5 & 6: Extra turn skips enemy turn; otherwise resolve visible enemy AttackIntents in order.
+        var incomingAttackDamage = 0;
+        if (!input.TakesExtraTurn && !input.EnemyAttacks.IsDefaultOrEmpty)
+        {
+            foreach (var attack in input.EnemyAttacks)
+            {
+                var damagePerHit = Math.Max(0, attack.DamagePerHit);
+                var repeats = Math.Max(0, attack.Repeats);
+                if (damagePerHit == 0 || repeats == 0)
+                    continue;
+
+                incomingAttackDamage += damagePerHit * repeats;
+                for (var hit = 0; hit < repeats; hit++)
+                    ApplyDamage(ref shadow, damagePerHit, unblockable: false, isPoweredAttack: true, input);
+            }
+        }
+
+        // Stage 7: Next-turn retained block.
+        var retainedBlock = input.BlockRetention switch
+        {
+            EndTurnBlockRetentionKind.KeepAll => shadow.PlayerBlock,
+            EndTurnBlockRetentionKind.LoseUpTo => Math.Max(0, shadow.PlayerBlock - Math.Max(0, input.BlockRetentionLoss)),
+            _ => 0,
+        };
+
+        var uncertainFactors = DeduplicateFactors(input.UncertainFactors);
+        var certainty = uncertainFactors.IsEmpty ? EndTurnCertainty.Exact : EndTurnCertainty.Partial;
+        var baselineLethal = shadow.PlayerHp <= 0;
+        bool? lethal = certainty == EndTurnCertainty.Exact
+            ? baselineLethal
+            : (baselineLethal ? true : null);
+
+        return new EndTurnPreview(
+            Certainty: certainty,
+            IncomingAttackDamage: incomingAttackDamage,
+            BlockBeforeEnemies: blockBeforeEnemies,
+            HandSelfDamage: shadow.HandSelfDamage,
+            OtherSelfDamage: shadow.OtherSelfDamage,
+            OstyHpLoss: shadow.OstyHpLoss,
+            PlayerHpLoss: shadow.PlayerHpLoss,
+            PlayerHpAfter: shadow.PlayerHp,
+            RetainedBlock: retainedBlock,
+            Lethal: lethal,
+            UncertainFactors: uncertainFactors);
+    }
+
+    private static void ApplyDamage(
+        ref ShadowState shadow,
+        int amount,
+        bool unblockable,
+        bool isPoweredAttack,
+        EndTurnPreviewInput input)
+    {
+        var remaining = amount;
+        if (remaining <= 0)
+            return;
+
+        if (!unblockable && shadow.PlayerBlock > 0)
+        {
+            var blocked = Math.Min(shadow.PlayerBlock, remaining);
+            shadow.PlayerBlock -= blocked;
+            remaining -= blocked;
+        }
+
+        if (remaining <= 0)
+            return;
+
+        if (isPoweredAttack && shadow.OstyActive && shadow.OstyHp > 0)
+        {
+            var ostyAbsorbed = Math.Min(shadow.OstyHp, remaining);
+            shadow.OstyHp -= ostyAbsorbed;
+            shadow.OstyHpLoss += ostyAbsorbed;
+            remaining -= ostyAbsorbed;
+            if (shadow.OstyHp <= 0)
+                shadow.OstyActive = false;
+        }
+
+        if (remaining <= 0 || shadow.PlayerHp <= 0)
+            return;
+
+        // ModifyHpLostAfterOsty: IntangiblePower -> SlipperyPower -> TungstenRod -> BeatingRemnant.
+        var hpLoss = remaining;
+        if (input.HasIntangible && hpLoss > 1)
+            hpLoss = 1;
+
+        var slipperyActive = shadow.SlipperyStacks > 0;
+        if (slipperyActive && hpLoss > 1)
+            hpLoss = 1;
+
+        if (input.TungstenRodReduction > 0)
+            hpLoss = Math.Max(0, hpLoss - input.TungstenRodReduction);
+
+        if (input.HasBeatingRemnant)
+        {
+            var remainingCap = Math.Max(0, input.BeatingRemnantCap - shadow.BeatingRemnantDamageThisTurn);
+            hpLoss = Math.Min(hpLoss, remainingCap);
+        }
+
+        // ModifyHpLostAfterOstyLate: BufferPower prevents one hit with post-modifier HP loss > 0.
+        if (hpLoss > 0 && shadow.BufferStacks > 0)
+        {
+            shadow.BufferStacks--;
+            hpLoss = 0;
+        }
+
+        if (hpLoss <= 0)
+            return;
+
+        var actualLoss = Math.Min(shadow.PlayerHp, hpLoss);
+        shadow.PlayerHp -= actualLoss;
+        shadow.PlayerHpLoss += actualLoss;
+
+        if (input.HasBeatingRemnant)
+            shadow.BeatingRemnantDamageThisTurn += hpLoss;
+        if (slipperyActive)
+            shadow.SlipperyStacks--;
+    }
+
+    private static ImmutableArray<string> DeduplicateFactors(ImmutableArray<string> factors)
+    {
+        if (factors.IsDefaultOrEmpty)
+            return [];
+
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var builder = ImmutableArray.CreateBuilder<string>(factors.Length);
+        foreach (var factor in factors)
+        {
+            if (!string.IsNullOrWhiteSpace(factor) && seen.Add(factor))
+                builder.Add(factor);
+        }
+        return builder.ToImmutable();
+    }
+}

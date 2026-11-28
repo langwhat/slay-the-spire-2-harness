@@ -480,6 +480,25 @@ class EventState(WireModel):
     definition_id: Nonempty | MISSING = MISSING
 
 
+class EndTurnCertainty(StrEnum):
+    EXACT = "exact"
+    PARTIAL = "partial"
+
+
+class EndTurnPreview(WireModel):
+    certainty: EndTurnCertainty
+    incoming_attack_damage: Annotated[int, Field(ge=0)]
+    block_before_enemies: Annotated[int, Field(ge=0)]
+    hand_self_damage: Annotated[int, Field(ge=0)]
+    other_self_damage: Annotated[int, Field(ge=0)]
+    osty_hp_loss: Annotated[int, Field(ge=0)]
+    player_hp_loss: Annotated[int, Field(ge=0)]
+    player_hp_after: Annotated[int, Field(ge=0)]
+    retained_block: Annotated[int, Field(ge=0)]
+    lethal: bool | None
+    uncertain_factors: tuple[Nonempty, ...]
+
+
 class TurnActivity(WireModel):
     cards_played: Annotated[int, Field(ge=0)]
     attacks_played: Annotated[int, Field(ge=0)]
@@ -527,6 +546,7 @@ class CombatState(WireModel):
     arrow_slots: Annotated[tuple[ArrowSlot, ...], Field(min_length=1)] | MISSING = MISSING
     melodies: DistinctMelodies | MISSING = MISSING
     turn_activity: TurnActivity | MISSING = MISSING
+    end_turn_preview: EndTurnPreview | MISSING = MISSING
 
 
 class Piles(WireModel):

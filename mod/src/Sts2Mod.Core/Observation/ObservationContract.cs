@@ -383,6 +383,25 @@ public sealed record RunStateView(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<NamedDefinition>? BattleCardsPlayed { get; init; }
 }
 
+public enum EndTurnCertainty
+{
+    Exact,
+    Partial,
+}
+
+public sealed record EndTurnPreview(
+    EndTurnCertainty Certainty,
+    int IncomingAttackDamage,
+    int BlockBeforeEnemies,
+    int HandSelfDamage,
+    int OtherSelfDamage,
+    int OstyHpLoss,
+    int PlayerHpLoss,
+    int PlayerHpAfter,
+    int RetainedBlock,
+    bool? Lethal,
+    ImmutableArray<string> UncertainFactors);
+
 public sealed record TurnActivity(
     int CardsPlayed,
     int AttacksPlayed,
@@ -414,6 +433,7 @@ public sealed record CombatStateView(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<MelodyTag>? Melodies { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<AllyView>? Allies { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public TurnActivity? TurnActivity { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public EndTurnPreview? EndTurnPreview { get; init; }
 }
 
 public sealed record CardModifier(string DefinitionId, string Name, int? Amount)
