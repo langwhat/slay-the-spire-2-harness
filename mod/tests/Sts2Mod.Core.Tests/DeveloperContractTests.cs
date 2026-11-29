@@ -158,7 +158,7 @@ public sealed class DeveloperContractTests
             [],
             new RunRules(0, []))))
         {
-            CheckpointIdentities = new CheckpointIdentityFacts([], [], [], [], []),
+            CheckpointIdentities = new CheckpointIdentityFacts([], [], [], [], [], []),
         };
         using var identityDoc = JsonDocument.Parse(CheckpointIdentityReader.ReadJson(identityPub));
         Assert.Equal(

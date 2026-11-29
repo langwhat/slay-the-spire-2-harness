@@ -103,7 +103,7 @@ public sealed class ObservationTests
             InspectionUpgrades = ImmutableDictionary<string, UpgradePreview>.Empty
                 .Add("card:1:1", new AvailableUpgradePreview(upgraded))
                 .Add("card:1:2", new NotUpgradablePreview()),
-            CheckpointIdentities = new CheckpointIdentityFacts([], [], [], [], []),
+            CheckpointIdentities = new CheckpointIdentityFacts([], [], [], [], [], []),
         };
     }
 

@@ -216,6 +216,8 @@ public sealed record CheckpointRelicIdentity(
     int? CounterThreshold = null,
     int? CounterReset = null);
 
+public sealed record CheckpointPotionIdentity(string Ref, ulong OwnerNetId, int Slot);
+
 public enum CheckpointRewardBindingKind
 {
     RewardObject,
@@ -242,7 +244,8 @@ public sealed record CheckpointIdentityFacts(
     ImmutableArray<CheckpointCreatureIdentity> Creatures,
     ImmutableArray<CheckpointMapIdentity> MapTravel,
     ImmutableArray<CheckpointRelicIdentity> Relics,
-    ImmutableArray<CheckpointRewardIdentity> RewardBindings);
+    ImmutableArray<CheckpointRewardIdentity> RewardBindings,
+    ImmutableArray<CheckpointPotionIdentity> Potions);
 
 [JsonDerivedType(typeof(CompletedCheckpointIdentityRead))]
 [JsonDerivedType(typeof(FailedCheckpointIdentityRead))]

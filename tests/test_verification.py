@@ -11,6 +11,7 @@ from sts2_harness_eval.checkpoints import (
     IdentityFacts,
     IdentityRead,
     MapIdentity,
+    PotionIdentity,
     PotionSlotKey,
     RelicIdentity,
     SelectionCandidateKey,
@@ -429,13 +430,13 @@ def with_relic(counter: int, gold: int = 99) -> native.Observation:
     )
 
 
-def test_a_counter_at_threshold_equals_its_reset_value_and_nothing_else_differs() -> None:
+def test_a_counter_at_threshold_equals_its_settled_counter_and_nothing_else_differs() -> None:
     bounds = {"RELIC.HAPPY_FLOWER": (3, 0)}
-    for recorded, live in ((3, 0), (0, 3)):
+    for recorded, live in ((3, 0), (0, 3), (3, 1), (1, 3)):
         SourceCorrespondence().compare(
             with_relic(recorded), with_relic(live), 1, counter_bounds=bounds
         )
-    for recorded, live, known in ((3, 1, bounds), (2, 0, bounds), (3, 0, {})):
+    for recorded, live, known in ((2, 0, bounds), (3, 4, bounds), (3, -1, bounds), (3, 0, {})):
         with pytest.raises(VerificationFailure) as refused:
             SourceCorrespondence().compare(
                 with_relic(recorded), with_relic(live), 1, counter_bounds=known
@@ -652,3 +653,107 @@ def test_transient_combat_selection_candidates_bind_by_slot_and_verify_strictly(
         bind(1, orphan.observation, orphan, {ref: ref for ref in _refs(_value(orphan.observation))})
     assert rejected.value.unsupported is True
     assert rejected.value.field_path == "identities.card:7:30"
+
+
+def test_native_potion_slot_identities_stay_stable_after_an_earlier_slot_is_emptied() -> None:
+    base = with_actions(run_state(1, "node"))
+    before_obs = base.model_copy(
+        update={"state": base.state.model_copy(update={"potions": ("potion:1:7", "potion:1:8")})}
+    )
+    before = IdentityRead(
+        status=native.ResultStatus.COMPLETED,
+        observation=before_obs,
+        identities=IdentityFacts(
+            cards=(),
+            creatures=(),
+            map_travel=(),
+            relics=(),
+            potions=(
+                PotionIdentity(ref="potion:1:7", owner_net_id=1, slot=0),
+                PotionIdentity(ref="potion:1:8", owner_net_id=1, slot=1),
+            ),
+        ),
+    )
+    after_obs = base.model_copy(
+        update={"state": base.state.model_copy(update={"potions": ("potion:1:8",)})}
+    )
+    after = IdentityRead(
+        status=native.ResultStatus.COMPLETED,
+        observation=after_obs,
+        identities=IdentityFacts(
+            cards=(),
+            creatures=(),
+            map_travel=(),
+            relics=(),
+            potions=(PotionIdentity(ref="potion:1:8", owner_net_id=1, slot=1),),
+        ),
+    )
+    keyed = bind(1, before_obs, before, {ref: ref for ref in _refs(_value(before_obs))})
+    step = native.UsePotion(kind=native.StepKind.USE_POTION, potion="potion:1:8")
+    assert loaded_refs(keyed, after, step) == {"potion:1:8": "potion:1:8"}
+
+
+def test_unloaded_room_map_load_allows_only_active_to_normal_relic_status() -> None:
+    def map_read(room_type: str | None, status: native.RelicStatus) -> IdentityRead:
+        base = with_relic(0)
+        relic = base.objects["relic:1:9"]
+        assert isinstance(relic, native.RelicEntry)
+        state = base.state
+        assert isinstance(state, native.RunState)
+        observation = base.model_copy(
+            update={
+                "objects": {
+                    **base.objects,
+                    "relic:1:9": relic.model_copy(update={"status": status}),
+                },
+                "state": state.model_copy(
+                    update={
+                        "screen": native.RunScreen.MAP,
+                        "progress": state.progress.model_copy(update={"room_type": room_type}),
+                    }
+                ),
+            }
+        )
+        return IdentityRead(
+            status=native.ResultStatus.COMPLETED,
+            observation=observation,
+            identities=IdentityFacts(
+                cards=(),
+                creatures=(),
+                map_travel=(MapIdentity(ref="interaction:1:1", act=1, row=0, col=0),),
+                relics=(RelicIdentity(ref="relic:1:9", owner_net_id=1, slot=0),),
+            ),
+        )
+
+    before = map_read("restsite", native.RelicStatus.ACTIVE)
+    reference = Publication(source_sequence=1, source_stamp=before.observation.stamp, read=before)
+    unloaded = map_read(None, native.RelicStatus.NORMAL)
+    assert LoadedCorrespondence().compare(reference, unloaded, allow_unloaded_room=True) is not None
+
+    with pytest.raises(VerificationFailure) as disabled:
+        LoadedCorrespondence().compare(
+            reference,
+            map_read(None, native.RelicStatus.DISABLED),
+            allow_unloaded_room=True,
+        )
+    assert disabled.value.field_path == "objects.relic:1:9.status"
+
+    with pytest.raises(VerificationFailure) as same_room:
+        LoadedCorrespondence().compare(
+            reference,
+            map_read("restsite", native.RelicStatus.NORMAL),
+            allow_unloaded_room=False,
+        )
+    assert same_room.value.field_path == "objects.relic:1:9.status"
+
+    normal_before = map_read("restsite", native.RelicStatus.NORMAL)
+    normal_ref = Publication(
+        source_sequence=1, source_stamp=normal_before.observation.stamp, read=normal_before
+    )
+    with pytest.raises(VerificationFailure) as reverse:
+        LoadedCorrespondence().compare(
+            normal_ref,
+            map_read(None, native.RelicStatus.ACTIVE),
+            allow_unloaded_room=True,
+        )
+    assert reverse.value.field_path == "objects.relic:1:9.status"

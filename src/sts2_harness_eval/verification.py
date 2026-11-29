@@ -273,11 +273,11 @@ def counter_bounds(read: IdentityRead) -> dict[str, tuple[int, int]]:
 
 
 def _pending_resets(expected: JsonValue, observed: JsonValue, bounds: CounterBounds) -> JsonValue:
-    """Treat a relic counter at its trigger threshold as equal to its reset value.
+    """Treat a relic counter at its trigger threshold as equal to its settled post-trigger counter.
 
-    A relic shows its threshold while its trigger visuals play and its reset value afterwards,
-    so one read can catch the visuals that another has finished. Only that exact pair of
-    counters is accepted; the effect already granted and every other field stay compared.
+    A relic shows its threshold while its trigger visuals play and its settled counter (reset
+    value or modulo remainder in [reset, threshold)) afterwards, so one read can catch the
+    visuals that another has finished. Every other field stays compared strictly.
     """
     if not bounds or not isinstance(expected, dict) or not isinstance(observed, dict):
         return expected
@@ -298,9 +298,37 @@ def _pending_resets(expected: JsonValue, observed: JsonValue, bounds: CounterBou
             and isinstance(recorded, int)
             and isinstance(current, int)
             and recorded != current
-            and {recorded, current} == set(pair)
         ):
-            settled[ref] = {**entry, "counter": current}
+            threshold, reset = pair
+            if (recorded == threshold and reset <= current < threshold) or (
+                current == threshold and reset <= recorded < threshold
+            ):
+                settled[ref] = {**entry, "counter": current}
+    return {**expected, "objects": settled}
+
+
+def _unloaded_room_relic_status(expected: JsonValue, observed: JsonValue) -> JsonValue:
+    """Accept cosmetic relic status ACTIVE -> NORMAL when reloading an unloaded room's map.
+
+    STS2 does not serialize RelicModel.Status in run saves and does not re-fire AfterRoomEntered
+    when loading a map checkpoint with room_type=None (for example Regal Pillow at a Rest Site).
+    """
+    if not isinstance(expected, dict) or not isinstance(observed, dict):
+        return expected
+    before, after = expected.get("objects"), observed.get("objects")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return expected
+    settled = dict(before)
+    for ref, entry in before.items():
+        live = after.get(ref)
+        if (
+            isinstance(entry, dict)
+            and isinstance(live, dict)
+            and entry.get("kind") == "relic"
+            and entry.get("status") == native.RelicStatus.ACTIVE.value
+            and live.get("status") == native.RelicStatus.NORMAL.value
+        ):
+            settled[ref] = {**entry, "status": native.RelicStatus.NORMAL.value}
     return {**expected, "objects": settled}
 
 
@@ -553,9 +581,13 @@ def native_refs(read: IdentityRead, relation: Relation) -> dict[str, NativeKey]:
             add(creature.ref, CreatureKey(combat_id=creature.combat_id))
     for relic in read.identities.relics:
         add(relic.ref, RelicSlotKey(owner_net_id=relic.owner_net_id, slot=relic.slot))
-    # Only list order identifies a potion; correspondence already compares that list strictly.
-    for slot, potion in enumerate(read.observation.state.potions):
-        add(potion, PotionSlotKey(slot=slot))
+    if read.identities.potions:
+        for potion in read.identities.potions:
+            add(potion.ref, PotionSlotKey(slot=potion.slot))
+    else:
+        # Fallback when native potion slot identities are omitted in synthetic reads.
+        for slot, potion in enumerate(read.observation.state.potions):
+            add(potion, PotionSlotKey(slot=slot))
     for point in read.identities.map_travel:
         add(point.ref, MapPointKey(act=point.act, row=point.row, col=point.col))
     for reward in read.identities.reward_bindings:
@@ -650,6 +682,8 @@ def _compare_loaded(
     observed = _comparable(_value(actual.observation))
     bounds = counter_bounds(expected) | counter_bounds(actual)
     recorded = _pending_resets(_comparable(_translated(_value(before), refs)), observed, bounds)
+    if allowed is not None:
+        recorded = _unloaded_room_relic_status(recorded, observed)
     if next_step is not None:
         control = next_step.action if isinstance(next_step, native.Interact) else None
         recorded, observed = _action_surface(recorded, control), _action_surface(observed, control)

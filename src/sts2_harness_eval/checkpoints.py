@@ -106,7 +106,7 @@ class RelicSlotKey(native.WireModel):
 
 
 class PotionSlotKey(native.WireModel):
-    """A potion's position in the player's potion list; the native read carries no potion ids."""
+    """A potion's fixed slot index in the player's potion slots."""
 
     kind: Literal[KeyKind.POTION] = KeyKind.POTION
     slot: Nonnegative
@@ -165,6 +165,12 @@ class RelicIdentity(native.WireModel):
     counter_reset: int | None = None
 
 
+class PotionIdentity(native.WireModel):
+    ref: native.Nonempty
+    owner_net_id: Nonnegative
+    slot: Nonnegative
+
+
 class RewardIdentity(native.WireModel):
     ref: native.Nonempty
     binding: RewardAddress
@@ -176,6 +182,7 @@ class IdentityFacts(native.WireModel):
     map_travel: tuple[MapIdentity, ...]
     relics: tuple[RelicIdentity, ...]
     reward_bindings: tuple[RewardIdentity, ...] = ()
+    potions: tuple[PotionIdentity, ...] = ()
 
 
 class IdentityRead(native.WireModel):

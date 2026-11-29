@@ -22,7 +22,7 @@ using Sts2Mod.Observation;
 namespace Sts2Mod.Developer;
 
 /// <summary>
-/// Captures native card, creature, relic, map, and reward bindings for <c>/operator/checkpoint/identity</c>.
+/// Captures native card, creature, relic, potion, map, and reward bindings for <c>/operator/checkpoint/identity</c>.
 /// </summary>
 internal static class CheckpointIdentities
 {
@@ -34,6 +34,7 @@ internal static class CheckpointIdentities
         var creatures = ImmutableArray.CreateBuilder<CheckpointCreatureIdentity>();
         var map = ImmutableArray.CreateBuilder<CheckpointMapIdentity>();
         var relics = ImmutableArray.CreateBuilder<CheckpointRelicIdentity>();
+        var potions = ImmutableArray.CreateBuilder<CheckpointPotionIdentity>();
 
         foreach (var (reference, entry) in observation.Objects)
         {
@@ -51,6 +52,9 @@ internal static class CheckpointIdentities
 
         foreach (var reference in observation.State.Relics)
             relics.Add(RelicSlot(reference, Resolve<RelicModel>(registry, reference)));
+
+        foreach (var reference in observation.State.Potions)
+            potions.Add(PotionSlot(reference, Resolve<PotionModel>(registry, reference)));
 
         if (observation.State is RunStateView { Screen: RunScreen.Map } run)
         {
@@ -75,7 +79,8 @@ internal static class CheckpointIdentities
             creatures.ToImmutable(),
             map.ToImmutable(),
             relics.ToImmutable(),
-            RewardCheckpointIdentities.Capture(observation, registry, anchoredObjects));
+            RewardCheckpointIdentities.Capture(observation, registry, anchoredObjects),
+            potions.ToImmutable());
     }
 
     private static uint? CombatCardId(CardModel card)
@@ -119,6 +124,23 @@ internal static class CheckpointIdentities
             throw new InvalidOperationException("A published relic is absent from its native owner's relics.");
         var (threshold, reset) = CounterBounds(relic);
         return new(reference, owner.NetId, slot, threshold, reset);
+    }
+
+    private static CheckpointPotionIdentity PotionSlot(string reference, PotionModel potion)
+    {
+        var owner = potion.Owner ?? throw new InvalidOperationException("A published potion has no native owner.");
+        var slot = -1;
+        for (var index = 0; index < owner.PotionSlots.Count; index++)
+        {
+            if (!ReferenceEquals(owner.PotionSlots[index], potion))
+                continue;
+            if (slot >= 0)
+                throw new InvalidOperationException("A published potion is not a unique member of its native owner's potion slots.");
+            slot = index;
+        }
+        if (slot < 0)
+            throw new InvalidOperationException("A published potion is absent from its native owner's potion slots.");
+        return new(reference, owner.NetId, slot);
     }
 
     /// <summary>
