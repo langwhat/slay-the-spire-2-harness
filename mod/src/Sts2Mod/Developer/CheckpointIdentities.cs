@@ -6,7 +6,6 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Models;
-using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Rewards;
@@ -123,12 +122,12 @@ internal static class CheckpointIdentities
     }
 
     /// <summary>
-    /// Only relics whose activation clears the counter have a fixed threshold and reset pair.
-    /// Other displays can keep a remainder or change their threshold during the run.
+    /// Dynamically probes any relic whose <c>IsActivating</c> visual flash temporarily overrides
+    /// <c>DisplayAmount</c> with its trigger threshold before settling back to its reset counter.
     /// </summary>
     private static (int? Threshold, int? Reset) CounterBounds(RelicModel relic)
     {
-        if (relic.IsMock || relic is not (HappyFlower or FakeHappyFlower or OrnamentalFan or LastingCandy or LetterOpener))
+        if (relic.IsMock)
             return (null, null);
 
         var type = relic.GetType();
@@ -154,7 +153,7 @@ internal static class CheckpointIdentities
             var reset = probe.DisplayAmount;
             activating.SetValue(probe, true);
             var threshold = probe.DisplayAmount;
-            return threshold == reset ? (null, null) : (threshold, reset);
+            return reset >= 0 && threshold > reset ? (threshold, reset) : (null, null);
         }
         catch (Exception error) when (error is InvalidOperationException or TargetInvocationException or NullReferenceException)
         {

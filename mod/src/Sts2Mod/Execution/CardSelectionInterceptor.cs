@@ -30,6 +30,8 @@ public sealed class CardSelectionInterceptor : ICardSelector
     private const ulong SingleCardSelectionInputDelayMsec = 350;
     private static readonly AccessTools.FieldRef<NChooseACardSelectionScreen, ulong> SingleCardOpenedAt =
         AccessTools.FieldRefAccess<NChooseACardSelectionScreen, ulong>("_openedTicks");
+    private static readonly AccessTools.FieldRef<NChooseACardSelectionScreen, bool> SingleCardCompleted =
+        AccessTools.FieldRefAccess<NChooseACardSelectionScreen, bool>("_screenComplete");
     private static readonly CardSelectionInterceptor Instance = new();
     private static readonly object SelectionLock = new();
     private static IDisposable? _scope;
@@ -79,12 +81,29 @@ public sealed class CardSelectionInterceptor : ICardSelector
     internal static NChooseACardSelectionScreen? VisibleSingleCardSelection =>
         _visibleSelection as NChooseACardSelectionScreen;
 
-    // The native holder ignores clicks during the first 350 ms after the overlay opens.
-    internal static bool IsSelectionReady(PendingCardSelection? pending) =>
-        pending?.CanSkip is null
-        || (VisibleSingleCardSelection is { } screen
-            && ReferenceEquals(NOverlayStack.Instance?.Peek(), screen)
-            && Time.GetTicksMsec() - SingleCardOpenedAt(screen) > SingleCardSelectionInputDelayMsec);
+    // The native holder ignores clicks during the first 350 ms after any NChooseACardSelectionScreen opens.
+    internal static bool IsSelectionReady(PendingCardSelection? pending)
+    {
+        var topOverlay = NOverlayStack.Instance?.Peek();
+        if (pending?.CanSkip is not null)
+        {
+            return VisibleSingleCardSelection is { } screen
+                && ReferenceEquals(topOverlay, screen)
+                && IsSingleCardOverlayReady(screen);
+        }
+
+        return topOverlay is not NChooseACardSelectionScreen singleCard
+            || IsSingleCardOverlayReady(singleCard);
+    }
+
+    private static bool IsSingleCardOverlayReady(NChooseACardSelectionScreen screen)
+    {
+        if (SingleCardCompleted(screen))
+            return false;
+        var opened = SingleCardOpenedAt(screen);
+        return opened != 0
+            && Time.GetTicksMsec() - opened > SingleCardSelectionInputDelayMsec;
+    }
 
     public static string SubjectId(PendingCardSelection request, int index) =>
         $"agent-choice:{request.ChoiceId}:{index}:{request.Options[index].Id}";

@@ -17,6 +17,7 @@ from sts2_harness_eval.checkpoints import (
     PotionSlotKey,
     RelicSlotKey,
     RewardKey,
+    SelectionCandidateKey,
 )
 
 
@@ -537,9 +538,15 @@ def native_refs(read: IdentityRead, relation: Relation) -> dict[str, NativeKey]:
         refs[ref] = key
         keys.add(key)
 
+    unidentified_cards: set[str] = set()
     for card in read.identities.cards:
         if card.combat_card_id is None and card.deck_card is None:
+            if card.ref in unidentified_cards or card.ref in refs:
+                raise VerificationFailure(relation, "identities.duplicate", unsupported=True)
+            unidentified_cards.add(card.ref)
             continue
+        if card.ref in unidentified_cards:
+            raise VerificationFailure(relation, "identities.duplicate", unsupported=True)
         add(card.ref, CardKey(combat_id=card.combat_card_id, deck=card.deck_card))
     for creature in read.identities.creatures:
         if creature.combat_id is not None:
@@ -553,6 +560,13 @@ def native_refs(read: IdentityRead, relation: Relation) -> dict[str, NativeKey]:
         add(point.ref, MapPointKey(act=point.act, row=point.row, col=point.col))
     for reward in read.identities.reward_bindings:
         add(reward.ref, RewardKey(binding=reward.binding))
+    selection = read.observation.state.selection
+    if isinstance(read.observation.state, native.CombatState) and selection is not None:
+        # Transient in-combat choices (e.g. potion/card generators) carry no combat_card_id
+        # or deck_card; correspondence already compares selection.candidates strictly.
+        for slot, candidate in enumerate(selection.candidates):
+            if candidate in unidentified_cards:
+                add(candidate, SelectionCandidateKey(slot=slot))
     return refs
 
 

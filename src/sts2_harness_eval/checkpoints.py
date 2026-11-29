@@ -39,6 +39,7 @@ class KeyKind(StrEnum):
     POTION = "potion"
     MAP = "map"
     REWARD = "reward"
+    SELECTION_CANDIDATE = "selection_candidate"
 
 
 class RewardBindingKind(StrEnum):
@@ -111,6 +112,13 @@ class PotionSlotKey(native.WireModel):
     slot: Nonnegative
 
 
+class SelectionCandidateKey(native.WireModel):
+    """A transient combat selection card's position when the native read carries no card id."""
+
+    kind: Literal[KeyKind.SELECTION_CANDIDATE] = KeyKind.SELECTION_CANDIDATE
+    slot: Nonnegative
+
+
 class MapPointKey(native.WireModel):
     kind: Literal[KeyKind.MAP] = KeyKind.MAP
     act: Annotated[int, Field(ge=1)]
@@ -119,7 +127,13 @@ class MapPointKey(native.WireModel):
 
 
 type NativeKey = Annotated[
-    CardKey | CreatureKey | RelicSlotKey | PotionSlotKey | MapPointKey | RewardKey,
+    CardKey
+    | CreatureKey
+    | RelicSlotKey
+    | PotionSlotKey
+    | SelectionCandidateKey
+    | MapPointKey
+    | RewardKey,
     Field(discriminator="kind"),
 ]
 

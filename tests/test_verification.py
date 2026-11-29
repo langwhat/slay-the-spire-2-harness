@@ -13,8 +13,10 @@ from sts2_harness_eval.checkpoints import (
     MapIdentity,
     PotionSlotKey,
     RelicIdentity,
+    SelectionCandidateKey,
 )
 from sts2_harness_eval.verification import (
+    KeyedRefs,
     LoadedCorrespondence,
     Publication,
     Relation,
@@ -23,9 +25,11 @@ from sts2_harness_eval.verification import (
     _refs,  # pyright: ignore[reportPrivateUsage]
     _translate,  # pyright: ignore[reportPrivateUsage]
     _value,  # pyright: ignore[reportPrivateUsage]
+    bind,
     check_control,
     counter_bounds,
     is_relic_counter,
+    loaded_refs,
     native_refs,
 )
 
@@ -536,3 +540,115 @@ def test_ranked_refs_translate_selection_offer_ref_and_parent_offer_ref() -> Non
     }
     assert is_relic_counter("objects.relic:1:9.counter")
     assert not is_relic_counter("objects.card:1:9.counter")
+
+
+def test_transient_combat_selection_candidates_bind_by_slot_and_verify_strictly() -> None:
+    def choice_read(
+        epoch: int, first: int, second_definition: str = "CARD.DEFEND_IRONCLAD"
+    ) -> IdentityRead:
+        base = armed_battle(epoch, first)
+        cand0 = f"card:{epoch}:{first + 10}"
+        cand1 = f"card:{epoch}:{first + 11}"
+        sample_card = next(
+            entry
+            for entry in base.observation.objects.values()
+            if isinstance(entry, native.CardEntry)
+        )
+        c0 = sample_card.model_copy(update={"definition_id": "CARD.STRIKE_IRONCLAD", "name": "A"})
+        c1 = sample_card.model_copy(update={"definition_id": second_definition, "name": "B"})
+        selection = native.Selection(
+            prompt="Choose a card",
+            source=native.NamedDefinition(name="Power Potion", definition_id="POTION.POWER_POTION"),
+            min=0,
+            max=1,
+            candidates=(cand0, cand1),
+            selected=(),
+        )
+        observation = base.observation.model_copy(
+            update={
+                "input_readiness": native.InputReadiness.SELECTION,
+                "objects": {**base.observation.objects, cand0: c0, cand1: c1},
+                "state": base.observation.state.model_copy(
+                    update={"screen": native.CombatScreen.CARD_SELECTION, "selection": selection}
+                ),
+            }
+        )
+        identities = base.identities.model_copy(
+            update={
+                "cards": (
+                    *base.identities.cards,
+                    CardIdentity(ref=cand0, combat_card_id=None, deck_card=None),
+                    CardIdentity(ref=cand1, combat_card_id=None, deck_card=None),
+                )
+            }
+        )
+        return IdentityRead(
+            status=native.ResultStatus.COMPLETED,
+            observation=observation,
+            identities=identities,
+        )
+
+    recorded = choice_read(4, 10)
+    replayed = choice_read(7, 20)
+    loaded = choice_read(9, 40)
+
+    refs = SourceCorrespondence(rank_refs=True).compare(
+        recorded.observation, replayed.observation, 1
+    )
+    keyed = bind(1, recorded.observation, replayed, refs)
+    assert KeyedRefs.model_validate_json(keyed.model_dump_json()) == keyed
+    assert native_refs(replayed, Relation.SOURCE_REPLAY)["card:7:30"] == SelectionCandidateKey(
+        slot=0
+    )
+    assert native_refs(replayed, Relation.SOURCE_REPLAY)["card:7:31"] == SelectionCandidateKey(
+        slot=1
+    )
+
+    step = native.Select(kind=native.StepKind.SELECT, refs=("card:4:21",))
+    assert loaded_refs(keyed, loaded, step) == {"card:4:21": "card:9:51"}
+
+    reference = Publication(
+        source_sequence=1, source_stamp=replayed.observation.stamp, read=replayed
+    )
+    assert LoadedCorrespondence().compare(reference, loaded) is None
+
+    different = choice_read(9, 40, second_definition="CARD.BASH")
+    with pytest.raises(VerificationFailure) as changed:
+        LoadedCorrespondence().compare(reference, different)
+    assert changed.value.field_path == "objects.card:9:51.definition_id"
+
+    # Mixed identified + unidentified candidates keep CardKey for identified cards.
+    identified_ref = replayed.identities.cards[0].ref
+    assert replayed.observation.state.selection is not None
+    mixed = replayed.model_copy(
+        update={
+            "observation": replayed.observation.model_copy(
+                update={
+                    "state": replayed.observation.state.model_copy(
+                        update={
+                            "selection": replayed.observation.state.selection.model_copy(
+                                update={"candidates": (identified_ref, "card:7:31")}
+                            )
+                        }
+                    )
+                }
+            )
+        }
+    )
+    mixed_refs = native_refs(mixed, Relation.SOURCE_REPLAY)
+    assert mixed_refs[identified_ref] != SelectionCandidateKey(slot=0)
+    assert mixed_refs["card:7:31"] == SelectionCandidateKey(slot=1)
+    assert "card:7:30" not in mixed_refs
+
+    # Unidentified cards outside selection.candidates remain strictly rejected by bind().
+    orphan = replayed.model_copy(
+        update={
+            "observation": replayed.observation.model_copy(
+                update={"state": replayed.observation.state.model_copy(update={"selection": None})}
+            )
+        }
+    )
+    with pytest.raises(VerificationFailure) as rejected:
+        bind(1, orphan.observation, orphan, {ref: ref for ref in _refs(_value(orphan.observation))})
+    assert rejected.value.unsupported is True
+    assert rejected.value.field_path == "identities.card:7:30"
