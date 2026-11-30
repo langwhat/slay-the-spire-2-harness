@@ -14,27 +14,27 @@
 
 ## Results
 
-**All-6-character rotation, Ascension 10, 36 consecutive runs (6 per character): 21 wins, 15 losses (58.3%; Wilson 95% interval 42%–73%), best streak 9 wins.**
+**Six-character rotation, Ascension 10, 72 livestream runs (12 per character), 46 wins and 26 losses (63.9% win rate), with a best streak of 9 wins.**
 
-All 36 runs used the standalone core (**no external strategy documents or knowledge base, no viewer input**) in the default minimal mode, played from start to the game's own victory or defeat.
+All 72 runs used the default minimal mode and played from start to the game's own victory or defeat.
 
 | Item | Configuration |
 | --- | --- |
 | Game | Slay the Spire 2 v0.114.0 (Standard, Ascension 10) |
 | Model | `gpt-6.2-astra`, Responses protocol, reasoning effort `xhigh` |
-| Mode | Minimal mode (default), no external knowledge base, no viewer input |
+| Mode | Minimal mode (default) |
 
 | Character | Record | Win rate |
 | --- | --- | ---: |
-| Defect | 5W – 1L | 83.3% |
-| Silent | 4W – 2L | 66.7% |
-| Regent | 4W – 2L | 66.7% |
-| Necrobinder | 4W – 2L | 66.7% |
-| Ironclad | 3W – 3L | 50.0% |
-| Fool | 1W – 5L | 16.7% |
+| Defect | 11W – 1L | 91.7% |
+| Silent | 8W – 4L | 66.7% |
+| Regent | 8W – 4L | 66.7% |
+| Necrobinder | 8W – 4L | 66.7% |
+| Ironclad | 8W – 4L | 66.7% |
+| Fool | 3W – 9L | 25.0% |
 
-- **Median time and usage:** Across all 36 runs, **50.0 minutes**, 6.16M input tokens (5.26M cached; 86.0% overall cache hit rate), and 43.1K output tokens. Across the 21 wins, **56.3 minutes**, 7.17M input tokens (6.15M cached), and 45.3K output tokens.
-- **Full records and verification:** Per-run seeds, final floors, defeating encounters, token counts, and version details are in [docs/results.md](docs/results.md). Complete SQLite archives and native `.run` histories for all 36 runs are published in [sts2-harness-runs](https://github.com/langwhat/sts2-harness-runs/tree/main/2026-11-26-rotation-a10).
+- **Median time and usage** across all 72 runs were **49.6 minutes**, 6.52M input tokens (5.73M cached), and 41.8K output tokens. The overall input cache hit rate was 87.4%. Across the 46 wins, the medians were **52.4 minutes**, 6.96M input tokens (6.08M cached), and 43.7K output tokens.
+- **Full records and verification** include per-run seeds, final floors, defeating encounters, token counts, version details, and archive links. See [docs/results.md](docs/results.md).
 
 ## Quick start (recommended: model API + default minimal mode)
 
@@ -64,7 +64,7 @@ The backend attaches in Pause; **click your character portrait in the top bar** 
 
 ### Minimal mode (default) vs full mode
 
-Built-in driving **defaults to minimal mode**, cutting pauses between turns for a faster, smoother watching experience while keeping core decision quality intact (the 36-run Ascension 10 rotation above ran in minimal mode). **Full mode** adds post-battle reviews and cross-node strategy notes, which **may improve win rate** at the cost of extra model calls, longer waits between fights, and slower pacing:
+Built-in driving **defaults to minimal mode**, cutting pauses between turns for a faster, smoother watching experience while keeping core decision quality intact (the 72-run Ascension 10 rotation above ran in minimal mode). **Full mode** adds post-battle reviews and cross-node strategy notes, which **may improve win rate** at the cost of extra model calls, longer waits between fights, and slower pacing:
 
 | Capability | Minimal mode (default, `STS2_MINIMAL=true`) | Full mode (`STS2_MINIMAL=false`) |
 | --- | --- | --- |
@@ -127,7 +127,7 @@ With `sts2_harness_eval`, you can run software-only offline replays, frozen deci
 
 ## Documentation
 
-- [Results](docs/results.md): 36-run rotation breakdown, setup, version history, and archive index.
+- [Results](docs/results.md): 72-run rotation breakdown, setup, version history, and archive index.
 - [Custom knowledge guide](docs/custom-knowledge.md): authoring your own strategy guides to strengthen gameplay.
 - [Architecture](docs/architecture.md): modules, three roles, context projection, and tool protocol.
 - [Glossary](GLOSSARY.md): domain terms.
