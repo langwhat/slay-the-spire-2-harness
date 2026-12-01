@@ -171,4 +171,5 @@ Runs are listed in chronological order. Token totals sum provider-reported usage
 
 ### Evidence
 
-The [public run records](https://github.com/langwhat/sts2-harness-runs/tree/main/2026-11-29-rotation-a10-short-guides) contain native `.run` histories and `eval-source.json` provenance for all 36 runs. The SQLite journals used to compute model usage contain the private guides and are kept with the original recordings.
+- All 36 original SQLite journals (schema 22), native `.run` histories, and `eval-source.json` provenance files are public. The journals contain the short-guide text used in play. [Public run records](https://github.com/langwhat/sts2-harness-runs/tree/main/2026-11-29-rotation-a10-short-guides)
+- To inspect a journal, use Harness revision `3e4b2f0` and run `uv run sts2 journal --archive <run>/archive.sqlite`.
