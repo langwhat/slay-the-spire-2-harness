@@ -555,7 +555,7 @@
                   "potion": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Potion ref."
+                    "description": "Copy the current bottle reference from potions[].ref."
                   },
                   "target": {
                     "type": "string",
@@ -577,7 +577,7 @@
                   "potion": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Potion ref."
+                    "description": "Copy the current bottle reference from potions[].ref."
                   }
                 },
                 "required": [
