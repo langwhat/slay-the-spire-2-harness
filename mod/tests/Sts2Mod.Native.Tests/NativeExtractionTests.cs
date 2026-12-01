@@ -360,6 +360,7 @@ public sealed class NativeExtractionTests
         var (perfectFitText, perfectFitGaps) = ModifierMechanismReader.DescribeEnchantmentWithGaps(typeof(PerfectFit));
         Assert.Empty(perfectFitGaps);
         Assert.Contains("non-initial shuffles", perfectFitText!, StringComparison.Ordinal);
+        Assert.Contains("among the cards being shuffled", perfectFitText!, StringComparison.Ordinal);
 
         var (emberText, emberGaps) = ModifierMechanismReader.DescribeEnchantmentWithGaps(typeof(TezcatarasEmber));
         Assert.Empty(emberGaps);

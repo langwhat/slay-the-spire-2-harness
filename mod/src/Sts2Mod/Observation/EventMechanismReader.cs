@@ -143,6 +143,18 @@ internal static class EventMechanismReader
         bool isFakeMerchant)
         => ReadEventWithCompleteness(activeEvent, visibleOptions, isFakeMerchant).Text;
 
+    public static bool ChosenOptionOffersEnchantment(EventModel activeEvent, EnchantmentModel enchantment)
+    {
+        var chosen = activeEvent.CurrentOptions
+            .Where(option => option.WasChosen && option.Relic is null)
+            .Select(option => (option.Title.GetFormattedText(), option))
+            .ToArray();
+        var matches = false;
+        ReadEventWithCompleteness(activeEvent, chosen, false,
+            (_, offered) => matches |= offered.Id == enchantment.Id);
+        return matches;
+    }
+
     public static (string? Text, MechanismCompleteness Completeness) ReadEventWithCompleteness(
         EventModel activeEvent,
         IReadOnlyList<(string Title, EventOption Option)> visibleOptions,
@@ -524,8 +536,11 @@ internal static class EventMechanismReader
                 var hasFilter = HasSelectionFilterPredicate(call);
                 var hasNonNullFilter = false;
                 var redundantEnchantFilter = false;
+                var enchantmentType = name == nameof(CardSelectCmd.FromDeckForEnchantment)
+                    ? SelectorEnchantmentType(call, bindings)
+                    : null;
                 var filterDesc = hasFilter
-                    ? DescribeGenericDeckFilter(call, body, bindings, name == nameof(CardSelectCmd.FromDeckForEnchantment), out hasNonNullFilter, out redundantEnchantFilter)
+                    ? DescribeGenericDeckFilter(call, body, bindings, enchantmentType, out hasNonNullFilter, out redundantEnchantFilter)
                     : null;
                 if (filterDesc is null && hasNonNullFilter && !redundantEnchantFilter)
                     return (null, "unresolved-selection-filter");
@@ -564,9 +579,8 @@ internal static class EventMechanismReader
                 }
                 if (name == nameof(CardSelectCmd.FromDeckForEnchantment))
                 {
-                    if (call.Arguments.ElementAtOrDefault(1) is not { } argument
-                        || ExtractEnchantmentType(SubstituteBinding(argument, bindings)) is not { } type
-                        || ModelDb.GetByIdOrNull<EnchantmentModel>(ModelDb.GetId(type)) is not { } enchantment)
+                    if (enchantmentType is null
+                        || ModelDb.GetByIdOrNull<EnchantmentModel>(ModelDb.GetId(enchantmentType)) is not { } enchantment)
                         return (null, "unresolved-selection-enchantment");
                     enchantments?.Add(enchantment);
                     steps.Add(DescribeEnchantSelection(activeEvent, call, enchantment, countText, filterDesc, bindings));
@@ -1269,7 +1283,7 @@ internal static class EventMechanismReader
         Call call,
         NativeRuleBody callerBody,
         IReadOnlyDictionary<string, Value>? bindings,
-        bool isEnchantmentSelection,
+        Type? enchantmentType,
         out bool hasNonNullFilter,
         out bool redundantEnchantFilter)
     {
@@ -1284,13 +1298,13 @@ internal static class EventMechanismReader
         if (call.Arguments[filterParam.Position] is not Call { Method: ConstructorInfo, Arguments: [var closureReceiver, Constant { Data: MethodInfo predMethod }] })
             return null;
 
-        if (isEnchantmentSelection && IsRedundantEnchantmentCanEnchantFilter(call, predMethod))
+        var closureFields = ExtractClosureFields(callerBody, closureReceiver, predMethod.DeclaringType, bindings);
+        if (enchantmentType is not null && IsRedundantEnchantmentCanEnchantFilter(enchantmentType, predMethod, closureFields))
         {
             redundantEnchantFilter = true;
             return null;
         }
 
-        var closureFields = ExtractClosureFields(callerBody, closureReceiver, predMethod.DeclaringType, bindings);
         return DescribeCardFilterPredicate(predMethod, boundTag: null, depth: 0, closureFields);
     }
 
@@ -1342,24 +1356,26 @@ internal static class EventMechanismReader
             ? bound
             : value;
 
-    private static bool IsRedundantEnchantmentCanEnchantFilter(Call selectCall, MethodInfo predMethod)
+    private static Type? SelectorEnchantmentType(Call selectCall, IReadOnlyDictionary<string, Value>? bindings)
     {
         var enchParam = selectCall.Method.GetParameters().FirstOrDefault(p => typeof(EnchantmentModel).IsAssignableFrom(p.ParameterType));
-        if (enchParam is null || enchParam.Position >= selectCall.Arguments.Length)
-            return false;
-        var targetEnchantment = ExtractEnchantmentType(selectCall.Arguments[enchParam.Position]);
-        if (targetEnchantment is null)
-            return false;
+        return enchParam is not null && enchParam.Position < selectCall.Arguments.Length
+            ? ExtractEnchantmentType(SubstituteBinding(selectCall.Arguments[enchParam.Position], bindings))
+            : null;
+    }
 
+    private static bool IsRedundantEnchantmentCanEnchantFilter(
+        Type targetEnchantment, MethodInfo predMethod, IReadOnlyDictionary<FieldInfo, Value>? closureFields)
+    {
         var candidateParam = predMethod.GetParameters().FirstOrDefault(p => typeof(CardModel).IsAssignableFrom(p.ParameterType));
         if (candidateParam?.Name is not { } candidateName)
             return false;
 
         var body = ReadBody(predMethod);
-        if (body.Incomplete || body.Returns is not [{ Conditions.Length: 0, Value: Call { Method.Name: "CanEnchant", Receiver: var rec, Arguments: [Input { Name: var argName }] } }]
+        if (body.Incomplete || body.Returns is not [{ Conditions.Length: 0, Value: Call { Method.Name: "CanEnchant", Receiver: { } rec, Arguments: [Input { Name: var argName }] } }]
             || argName != candidateName)
             return false;
-        return ExtractEnchantmentType(rec) == targetEnchantment;
+        return ExtractEnchantmentType(ResolveClosureField(rec, closureFields)) == targetEnchantment;
     }
 
     private static Type? ExtractEnchantmentType(Value? value) => value switch

@@ -584,10 +584,15 @@ internal static class ModifierMechanismReader
         var initialChecks = insertStep.Conditions
             .Where(c => c.Value is Input { Name: "isInitialShuffle" })
             .ToArray();
+        var membership = insertStep.Conditions.Any(c => c is
+            { Expected: true, Value: Call { Method.Name: "Contains", Receiver: Input { Name: "cards" },
+                Arguments: [Call { Method.Name: "get_Card", Receiver: Input { Name: "this" } }] } })
+            ? " if this card is among the cards being shuffled"
+            : "";
         if (initialChecks.Any(c => !c.Expected))
-            return "Places this card at the top of the draw pile on non-initial shuffles (not the opening combat shuffle).";
+            return $"Places this card at the top of the draw pile on non-initial shuffles{membership} (not the opening combat shuffle).";
         if (initialChecks.Length == 0)
-            return "Places this card at the top of the draw pile whenever the draw pile is shuffled.";
+            return $"Places this card at the top of the draw pile whenever the draw pile is shuffled{membership}.";
         return null;
     }
 

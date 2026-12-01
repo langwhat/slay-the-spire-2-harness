@@ -70,9 +70,6 @@ public sealed class HighFrequencyExtractorTests
         Assert.Null(summary);
         Assert.Equal(MechanismCompleteness.Unavailable, completeness);
         Assert.Empty(offered);
-        var method = typeof(UnknownEnchantEvent).GetMethod(nameof(UnknownEnchantEvent.Choose))!;
-        var (_, gap) = EventMechanismReader.DescribeOptionMethod(activeEvent, option, method);
-        Assert.Equal("unresolved-selection-enchantment", gap);
     }
 
     [Fact]

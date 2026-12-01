@@ -1655,13 +1655,16 @@ internal sealed class GameObserver(
             return selection;
         }
 
+        if (!EventMechanismReader.ChosenOptionOffersEnchantment(RunManager.Instance.EventSynchronizer.GetLocalEvent(), enchantment))
+            return selection;
+
         var source = new NamedDefinition(enchantment.Title.GetFormattedText(), enchantment.Id.ToString());
-        // The screen has already formatted its description with the actual offered amount.
-        if (screen.GetNodeOrNull<RichTextLabel>("%EnchantmentDescription")?.Text is { Length: > 0 } description)
-            _mechanisms.Add(new MechanismView(MechanismKind.Enchantment, source.DefinitionId,
-                source.Name, description, eventRef));
+        // The screen formats this offer's description with its current amount.
+        var prompt = screen.GetNodeOrNull<RichTextLabel>("%EnchantmentDescription")?.GetParsedText() is { Length: > 0 } description
+            ? $"{selection.Prompt}\n{description}"
+            : selection.Prompt;
         AddEnchantmentMechanism(eventRef, enchantment);
-        return selection with { Source = source };
+        return selection with { Prompt = prompt, Source = source };
     }
 
     private void ObserveRestSite(NRestSiteRoom rest)
