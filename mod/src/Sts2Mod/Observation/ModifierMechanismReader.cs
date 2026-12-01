@@ -1482,8 +1482,9 @@ internal static class ModifierMechanismReader
                     {
                         var decayText = FormatDecimal(decayAmount);
                         var floorText = FormatDecimal(decayFloor);
+                        var focusNote = passiveScales || evokeScales ? "; Focus still modifies Passive and Evoke" : "";
                         effectClause = passiveRequiresPositive
-                            ? $"Deals unpowered orb damage to all hittable enemies; when effective Passive value is > 0, triggers and decreases passive base value by {decayText} (minimum base {floorText}; Focus still modifies Passive and Evoke; if effective Passive value is ≤ 0, neither damages nor decreases base value).{evokeGuardNote}"
+                            ? $"Deals unpowered orb damage to all hittable enemies; when effective Passive value is > 0, triggers and decreases passive base value by {decayText} (minimum base {floorText}{focusNote}; if effective Passive value is ≤ 0, neither damages nor decreases base value).{evokeGuardNote}"
                             : $"Deals unpowered orb damage to all hittable enemies; each passive trigger decreases passive base value by {decayText} (minimum base {floorText}).{evokeGuardNote}";
                     }
                     else

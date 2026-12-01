@@ -237,7 +237,7 @@ public sealed class EventEnchantFacingTests
         Assert.Contains("CARD.SHAME", acceptText!, StringComparison.Ordinal);
         Assert.Contains("CARD.DOUBT", acceptText!, StringComparison.Ordinal);
         Assert.Contains("gain 300 Gold", acceptText!, StringComparison.Ordinal);
-        Assert.Contains("obtain a random relic directly", acceptText!, StringComparison.Ordinal);
+        Assert.Contains("obtain 2 random relics directly", acceptText!, StringComparison.Ordinal);
         Assert.Contains("2 card rewards", acceptText!, StringComparison.Ordinal);
 
         var (rejectText, rejectGap) = EventMechanismReader.DescribeOptionMethod(trial, null, typeof(Trial).GetMethod("Reject", NonPublicInstance)!);
@@ -320,7 +320,7 @@ public sealed class EventEnchantFacingTests
         Assert.NotNull(clamText);
         Assert.Contains("lose 40 Gold", clamText!, StringComparison.Ordinal);
         Assert.Contains("heal 10 HP", clamText!, StringComparison.Ordinal);
-        Assert.Contains("unknown dish", clamText!, StringComparison.Ordinal);
+        Assert.Contains("unknown offering", clamText!, StringComparison.Ordinal);
 
         // Free dish exception: GOLDEN_FYSH skips 40 Gold cost and gains 75 Gold.
         SetLiveDish("GOLDEN_FYSH", "GoldenFysh");
@@ -329,7 +329,7 @@ public sealed class EventEnchantFacingTests
         Assert.NotNull(fyshText);
         Assert.Contains("free (GOLDEN_FYSH skips the 40 Gold cost)", fyshText!, StringComparison.Ordinal);
         Assert.Contains("gain 75 Gold", fyshText!, StringComparison.Ordinal);
-        Assert.Contains("unknown dish", fyshText!, StringComparison.Ordinal);
+        Assert.Contains("unknown offering", fyshText!, StringComparison.Ordinal);
 
         // Remaining dishes all resolve cleanly on live instances.
         foreach (var (id, methodName, expected) in new[]

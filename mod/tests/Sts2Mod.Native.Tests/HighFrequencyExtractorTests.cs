@@ -80,7 +80,7 @@ public sealed class HighFrequencyExtractorTests
         Assert.NotNull(ranwidText);
         Assert.Contains("GiveGold: lose 100 Gold, then obtain a random relic directly", ranwidText!, StringComparison.Ordinal);
         Assert.Contains("GivePotion: discard the chosen potion without triggering its on-use effect, then obtain a random relic directly", ranwidText!, StringComparison.Ordinal);
-        Assert.Contains("GiveRelic: lose/remove a relic, then obtain a random relic directly", ranwidText!, StringComparison.Ordinal);
+        Assert.Contains("GiveRelic: lose/remove a relic, then obtain 2 random relics directly", ranwidText!, StringComparison.Ordinal);
         Assert.DoesNotContain("random outcome:", ranwidText!, StringComparison.OrdinalIgnoreCase);
 
         var (thisOrThatText, thisOrThatGaps) = EventMechanismReader.DescribeEventTypeForProbe(typeof(ThisOrThat));

@@ -1779,7 +1779,7 @@ internal sealed class GameObserver(
     {
         try
         {
-            var mutable = enchantment.IsCanonical ? enchantment.ToMutable() : enchantment;
+            var mutable = enchantment.CanonicalInstance.ToMutable();
             mutable.Amount = amount;
             mutable.RecalculateValues();
             var formatted = mutable.DynamicDescription.GetFormattedText();

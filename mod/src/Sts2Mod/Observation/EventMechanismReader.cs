@@ -327,8 +327,13 @@ internal static class EventMechanismReader
         bool inheritedSelection = false,
         HashSet<EnchantmentModel>? enchantments = null,
         object? closureTarget = null,
-        IReadOnlyDictionary<string, int>? propertyEnumBindings = null)
+        IReadOnlyDictionary<string, int>? propertyEnumBindings = null,
+        HashSet<MethodInfo>? visited = null)
     {
+        visited ??= new HashSet<MethodInfo>();
+        if (!visited.Add(method))
+            return (null, "cyclic-event-state");
+
         var body = ReadBody(method);
         if (body.Incomplete)
             return (null, "incomplete");
@@ -336,7 +341,7 @@ internal static class EventMechanismReader
         // On live (mutable) event instances only, resolve a dynamic current-item delegate option
         // (such as EndlessConveyor.GrabSomethingOffTheBelt) while keeping canonical probes fail-closed.
         if (activeEvent.IsMutable
-            && TryDescribeLiveFieldDelegateOption(activeEvent, option, body, depth, enchantments, out var liveSummary, out var liveGap))
+            && TryDescribeLiveFieldDelegateOption(activeEvent, option, body, depth, enchantments, visited, out var liveSummary, out var liveGap))
         {
             return (liveSummary, liveGap);
         }
@@ -578,7 +583,11 @@ internal static class EventMechanismReader
                     try
                     {
                         if (activeEvent.DynamicVars.TryGetValue("Heal", out var hv) && hv.BaseValue > 0m)
-                            healText = hv.BaseValue.ToString("0.########", CultureInfo.InvariantCulture);
+                        {
+                            var truncated = (int)decimal.Truncate(hv.BaseValue);
+                            if (truncated > 0)
+                                healText = truncated.ToString(CultureInfo.InvariantCulture);
+                        }
                     }
                     catch
                     {
@@ -586,7 +595,7 @@ internal static class EventMechanismReader
                     }
                     steps.Add(healText is not null
                         ? $"heal {healText} HP (Rest Site heal)"
-                        : "heal as at a Rest Site (30% of Max HP, including Rest Site heal modifiers)");
+                        : "heal as at a Rest Site (including Rest Site heal modifiers)");
                     continue;
                 }
                 return (null, $"unresolved-cmd:PlayerCmd.{name}");
@@ -803,27 +812,36 @@ internal static class EventMechanismReader
             {
                 if (name == nameof(RelicCmd.Obtain))
                 {
+                    var relicCount = enclosingLoop?.Count is Constant { Data: int rc } && rc > 1 ? rc : 1;
                     var relicArg = call.Arguments.FirstOrDefault();
                     if (generic is not null && typeof(RelicModel).IsAssignableFrom(generic))
                     {
-                        steps.Add($"obtain {NativeRuleText.ModelLabel(generic)} directly");
+                        steps.Add(relicCount > 1
+                            ? $"obtain {relicCount} copies of {NativeRuleText.ModelLabel(generic)} directly"
+                            : $"obtain {NativeRuleText.ModelLabel(generic)} directly");
                     }
                     else if (TryResolveLiveBoundRelic(activeEvent, relicArg, bindings, closureTarget) is { } liveRelicType)
                     {
-                        steps.Add($"obtain {NativeRuleText.ModelLabel(liveRelicType)} directly");
+                        steps.Add(relicCount > 1
+                            ? $"obtain {relicCount} copies of {NativeRuleText.ModelLabel(liveRelicType)} directly"
+                            : $"obtain {NativeRuleText.ModelLabel(liveRelicType)} directly");
                     }
                     else if (TryResolveStaticRelicPool(activeEvent.GetType(), relicArg, bindings, out var poolRelics))
                     {
                         var labels = string.Join(", ", poolRelics.Select(NativeRuleText.ModelLabel));
-                        steps.Add($"obtain 1 random relic from [{labels}] directly");
+                        steps.Add($"obtain {relicCount} random {(relicCount == 1 ? "relic" : "relics")} from [{labels}] directly");
                     }
                     else if (MentionsRelicFactoryPull(relicArg))
                     {
-                        steps.Add("obtain a random relic directly");
+                        steps.Add(relicCount > 1
+                            ? $"obtain {relicCount} random relics directly"
+                            : "obtain a random relic directly");
                     }
                     else
                     {
-                        steps.Add("obtain a relic directly");
+                        steps.Add(relicCount > 1
+                            ? $"obtain {relicCount} relics directly"
+                            : "obtain a relic directly");
                     }
                     continue;
                 }
@@ -909,7 +927,7 @@ internal static class EventMechanismReader
             // Pattern D: Pure zero-side-effect multi-option / multi-branch staging (e.g. Trial.Accept, Trial.Reject,
             // TinkerTime.ChooseCardType). Keeps ColossalFlower.ReachDeeper fail-closed (has steps + state mutations).
             else if (depth == 0 && steps.Count == 0 && !hasStateMutation
-                && TryDescribeMultiOptionStagingState(activeEvent, option, method, body, depth, enchantments, out var multiSummary))
+                && TryDescribeMultiOptionStagingState(activeEvent, option, method, body, depth, enchantments, visited, out var multiSummary))
             {
                 return (multiSummary, null);
             }
@@ -2489,6 +2507,7 @@ internal static class EventMechanismReader
         NativeRuleBody body,
         int depth,
         HashSet<EnchantmentModel>? enchantments,
+        HashSet<MethodInfo> visited,
         out string summary)
     {
         summary = "";
@@ -2550,13 +2569,15 @@ internal static class EventMechanismReader
             var describedOptions = new List<string>(targets.Count);
             foreach (var target in targets)
             {
-                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments);
+                var branchVisited = new HashSet<MethodInfo>(visited);
+                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments, visited: branchVisited);
                 if (optGap is not null)
                 {
                     // Avoid infinite/deep recursion on staging loops (e.g. Reject -> Accept where Accept is depth 1 multi-branch);
-                    // if a branch target itself is another staging page, label it cleanly if it resolves at depth 0.
+                    // if a branch target itself is another staging page, label it cleanly if it resolves at depth 0 (cycle-guarded by visited).
+                    var rootVisited = new HashSet<MethodInfo>(visited);
                     var (rootText, rootGap) = depth == 0 && optGap == "multi-stage-event-state"
-                        ? DescribeOptionMethod(activeEvent, option, target, 0, enchantments: enchantments)
+                        ? DescribeOptionMethod(activeEvent, option, target, 0, enchantments: enchantments, visited: rootVisited)
                         : (null, optGap);
                     if (rootGap is not null || string.IsNullOrWhiteSpace(rootText))
                         return false;
@@ -2585,7 +2606,8 @@ internal static class EventMechanismReader
             var branchParts = new List<string>(groups[i].Targets.Count);
             foreach (var target in groups[i].Targets)
             {
-                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments);
+                var branchVisited = new HashSet<MethodInfo>(visited);
+                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments, visited: branchVisited);
                 if (optGap is not null || string.IsNullOrWhiteSpace(optText))
                     return false;
                 branchParts.Add($"{target.Name}: {optText}");
@@ -2603,6 +2625,7 @@ internal static class EventMechanismReader
         NativeRuleBody body,
         int depth,
         HashSet<EnchantmentModel>? enchantments,
+        HashSet<MethodInfo> visited,
         out string? summary,
         out string? gap)
     {
@@ -2618,6 +2641,26 @@ internal static class EventMechanismReader
             && s.Call.Method.Name == "Invoke");
         if (invokeStep is null)
             return false;
+
+        // Fail closed if the option performs any other gameplay command or unexpected Task-returning call.
+        var loseGoldStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(PlayerCmd)
+            && s.Call.Method.Name == nameof(PlayerCmd.LoseGold));
+        foreach (var step in body.Calls)
+        {
+            var dt = step.Call.Method.DeclaringType;
+            var mn = step.Call.Method.Name;
+            if (dt == typeof(Func<Task>) && mn == "Invoke")
+                continue;
+            if (dt == typeof(PlayerCmd) && mn == nameof(PlayerCmd.LoseGold))
+                continue;
+            if (typeof(EventModel).IsAssignableFrom(dt) && mn == "SetEventState")
+                continue;
+            if (dt?.Namespace == "MegaCrit.Sts2.Core.Commands")
+                return false;
+            if (step.Call.Method is MethodInfo mi && typeof(Task).IsAssignableFrom(mi.ReturnType))
+                return false;
+        }
 
         if (!TryFindOwnerMemberAndDelegateField(activeEvent.GetType(), invokeStep.Call.Receiver, out var ownerField, out var ownerGetter, out var actionField))
             return false;
@@ -2648,9 +2691,6 @@ internal static class EventMechanismReader
 
         // Inspect optional conditional PlayerCmd.LoseGold for free-item exception ID (e.g. _currentDish.id != "GOLDEN_FYSH").
         var parts = new List<string>();
-        var loseGoldStep = body.Calls.FirstOrDefault(s =>
-            s.Call.Method.DeclaringType == typeof(PlayerCmd)
-            && s.Call.Method.Name == nameof(PlayerCmd.LoseGold));
         if (loseGoldStep is not null)
         {
             var goldText = ResolveEventGoldAmount(activeEvent, loseGoldStep.Call.Arguments.ElementAtOrDefault(0));
@@ -2672,7 +2712,7 @@ internal static class EventMechanismReader
             }
         }
 
-        var (actionSummary, actionGap) = DescribeOptionMethod(activeEvent, option, liveAction.Method, depth + 1, enchantments: enchantments);
+        var (actionSummary, actionGap) = DescribeOptionMethod(activeEvent, option, liveAction.Method, depth + 1, enchantments: enchantments, visited: new HashSet<MethodInfo>(visited));
         if (actionGap is not null || string.IsNullOrWhiteSpace(actionSummary))
         {
             summary = null;
@@ -2682,9 +2722,9 @@ internal static class EventMechanismReader
 
         parts.Add(actionSummary);
 
-        // If the option re-enters SetEventState after rolling a new item, note that the next item is unknown.
+        // If the option re-enters SetEventState after rolling a new offering, note that the next offering is unknown.
         if (body.Calls.Any(s => typeof(EventModel).IsAssignableFrom(s.Call.Method.DeclaringType) && s.Call.Method.Name == "SetEventState"))
-            parts.Add("rolls a new unknown dish (can grab again or leave)");
+            parts.Add("rolls a new unknown offering and continues the event");
 
         summary = string.Join(", then ", parts);
         gap = null;
