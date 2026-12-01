@@ -77,6 +77,7 @@ internal static class NativeTestBootstrap
                     ["PECK.title"] = "Peck",
                     ["TORIC_TOUGHNESS.title"] = "Toric Toughness",
                     ["DEBT.title"] = "Debt",
+                    ["NORMALITY.title"] = "Normality",
                     ["ULTIMATE_STRIKE.title"] = "Ultimate Strike",
                     ["ULTIMATE_DEFEND.title"] = "Ultimate Defend",
                     ["DINGY_DAGGER.title.dingy"] = "Dingy Dagger",
@@ -92,6 +93,8 @@ internal static class NativeTestBootstrap
                 "enchantments" => new Dictionary<string, string>
                 {
                     ["SLITHER.title"] = "Slither",
+                    ["PERFECT_FIT.title"] = "Perfect Fit",
+                    ["SPIRAL.title"] = "Spiral",
                 },
                 "card_keywords" => new Dictionary<string, string>
                 {

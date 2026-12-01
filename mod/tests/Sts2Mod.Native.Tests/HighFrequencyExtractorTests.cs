@@ -1,8 +1,10 @@
 using System.Reflection;
+using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Enchantments;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Rewards;
 using Sts2Mod.Core.Observation;
@@ -22,6 +24,56 @@ public sealed class HighFrequencyExtractorTests
 
     private static EventOption MakeOption(EventModel ev, Func<Task> onChosen)
         => new(ev, onChosen, "ABYSSAL_BATHS.pages.ALL.options.LINGER");
+
+    [Theory]
+    [InlineData("FIELD_OF_MAN_SIZED_HOLES", "EnterYourHole", "ENCHANTMENT.PERFECT_FIT", "non-initial shuffles")]
+    [InlineData("SPIRALING_WHIRLPOOL", "ObserveTheSpiral", "ENCHANTMENT.SPIRAL", "Strike")]
+    public void EnchantOptionPublishesTheOfferedModifierBeforeADeckCardIsSelected(
+        string eventEntry, string methodName, string expectedId, string expectedRule)
+    {
+        var activeEvent = ModelDb.GetByIdOrNull<EventModel>(new ModelId("EVENT", eventEntry))!.ToMutable();
+        var choose = activeEvent.GetType().GetMethod(methodName, NonPublicInstance)!.CreateDelegate<Func<Task>>(activeEvent);
+        var option = MakeOption(activeEvent, choose);
+        var offered = new List<(EventOption Option, EnchantmentModel Enchantment)>();
+        var (summary, completeness) = EventMechanismReader.ReadEventWithCompleteness(
+            activeEvent, [("Choose", option)], false, (owner, enchantment) => offered.Add((owner, enchantment)));
+
+        Assert.Equal(MechanismCompleteness.Complete, completeness);
+        Assert.Contains(expectedId, summary);
+        var modifier = Assert.Single(offered);
+        Assert.Same(option, modifier.Option);
+        Assert.Equal(expectedId, modifier.Enchantment.Id.ToString());
+        Assert.Contains(expectedRule, ModifierMechanismReader.ReadEnchantment(modifier.Enchantment, "eng"));
+    }
+
+    private sealed class UnknownEnchantEvent(EnchantmentModel other) : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public async Task Choose()
+        {
+            var prefs = new CardSelectorPrefs(CardSelectorPrefs.EnchantSelectionPrompt, 1);
+            await CardSelectCmd.FromDeckForEnchantment(Owner!, ModelDb.Enchantment<PerfectFit>(), 1, prefs);
+            await CardSelectCmd.FromDeckForEnchantment(Owner!, other, 1, prefs);
+        }
+    }
+
+    [Fact]
+    public void UnresolvedEnchantOptionWithholdsItsPartialModifierPreview()
+    {
+        var activeEvent = new UnknownEnchantEvent(ModelDb.Enchantment<Spiral>());
+        var option = MakeOption(activeEvent, activeEvent.Choose);
+        var offered = new List<EnchantmentModel>();
+        var (summary, completeness) = EventMechanismReader.ReadEventWithCompleteness(
+            activeEvent, [("Choose", option)], false, (_, enchantment) => offered.Add(enchantment));
+
+        Assert.Null(summary);
+        Assert.Equal(MechanismCompleteness.Unavailable, completeness);
+        Assert.Empty(offered);
+        var method = typeof(UnknownEnchantEvent).GetMethod(nameof(UnknownEnchantEvent.Choose))!;
+        var (_, gap) = EventMechanismReader.DescribeOptionMethod(activeEvent, option, method);
+        Assert.Equal("unresolved-selection-enchantment", gap);
+    }
 
     [Fact]
     public void RelicFactoryPullAndRepeatCurseEvents_ExtractCleanlyWithoutGaps()

@@ -485,6 +485,9 @@ internal sealed class GameObserver(
     private readonly HashSet<string> _inlineEnemyPowerIds = new(StringComparer.Ordinal);
     private readonly List<(string Owner, Type PowerType, string FallbackName)> _pendingPowerRules = [];
     private readonly HashSet<(string Owner, string PowerId)> _emittedPowerRules = [];
+    private static readonly FieldInfo? GridEnchantment = typeof(NDeckEnchantSelectScreen)
+        .GetField("_enchantment", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static bool _reportedMissingGridEnchantment;
 
     public ImmutableDictionary<string, UpgradePreview> InspectionUpgrades =>
         _inspectionUpgrades.ToImmutableDictionary(StringComparer.Ordinal);
@@ -680,6 +683,8 @@ internal sealed class GameObserver(
             screen = RunScreen.Selection;
             if (hasActiveEvent)
                 currentEvent = ObserveEvent(publishControls: false);
+            if (currentEvent is not null && overlay is NDeckEnchantSelectScreen enchantScreen)
+                selection = ObserveEventEnchantment(enchantScreen, currentEvent.Ref, selection);
         }
         // The native map covers the overlay stack, which can still retain settled rewards.
         else if (NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true } map)
@@ -991,15 +996,8 @@ internal sealed class GameObserver(
         }
         foreach (var powerType in ItemMechanismReader.ReferencedPowers(card))
             _pendingPowerRules.Add((reference, powerType, powerType.Name));
-        if (card.Enchantment is { } enchantment && ModifierMechanismReader.ReadEnchantment(enchantment, gameLanguage) is { } enchRule)
-        {
-            _mechanisms.Add(new MechanismView(
-                MechanismKind.Other,
-                enchantment.Id.ToString(),
-                enchantment.Title.GetFormattedText(),
-                enchRule,
-                reference));
-        }
+        if (card.Enchantment is { } enchantment)
+            AddEnchantmentMechanism(reference, enchantment);
         if (card.Affliction is { } affliction && ModifierMechanismReader.ReadAffliction(affliction, gameLanguage) is { } affRule)
         {
             _mechanisms.Add(new MechanismView(
@@ -1411,6 +1409,17 @@ internal sealed class GameObserver(
         return result;
     }
 
+    private void AddEnchantmentMechanism(string owner, EnchantmentModel enchantment, string? title = null)
+    {
+        if (ModifierMechanismReader.ReadEnchantment(enchantment, gameLanguage) is { } rule)
+            _mechanisms.Add(new MechanismView(
+                MechanismKind.Other,
+                enchantment.Id.ToString(),
+                title ?? enchantment.Title.GetFormattedText(),
+                rule,
+                owner));
+    }
+
     private void AddHoverTipMaterial(string owner, string name, string id, IEnumerable<IHoverTip> tips)
     {
         var generated = ImmutableArray.CreateBuilder<GeneratedCard>();
@@ -1429,16 +1438,8 @@ internal sealed class GameObserver(
 
             if (text.CanonicalModel is PowerModel canonicalPower)
                 _pendingPowerRules.Add((owner, canonicalPower.GetType(), text.Title));
-            else if (text.CanonicalModel is EnchantmentModel canonicalEnchantment
-                && ModifierMechanismReader.ReadEnchantment(canonicalEnchantment, gameLanguage) is { } tipEnchRule)
-            {
-                _mechanisms.Add(new MechanismView(
-                    MechanismKind.Other,
-                    canonicalEnchantment.Id.ToString(),
-                    text.Title,
-                    tipEnchRule,
-                    owner));
-            }
+            else if (text.CanonicalModel is EnchantmentModel canonicalEnchantment)
+                AddEnchantmentMechanism(owner, canonicalEnchantment, text.Title);
             else if (text.CanonicalModel is AfflictionModel canonicalAffliction
                 && ModifierMechanismReader.ReadAffliction(canonicalAffliction, gameLanguage) is { } tipAffRule)
             {
@@ -1640,6 +1641,27 @@ internal sealed class GameObserver(
             prefs.MaxSelect,
             Refs(cards),
             selected is null ? [] : Refs(selected));
+    }
+
+    private SelectionView ObserveEventEnchantment(NDeckEnchantSelectScreen screen, string eventRef, SelectionView selection)
+    {
+        if (GridEnchantment?.GetValue(screen) is not EnchantmentModel enchantment)
+        {
+            if (!_reportedMissingGridEnchantment)
+            {
+                GD.PushWarning("[sts2agent] Unresolved enchantment on the active event selection screen.");
+                _reportedMissingGridEnchantment = true;
+            }
+            return selection;
+        }
+
+        var source = new NamedDefinition(enchantment.Title.GetFormattedText(), enchantment.Id.ToString());
+        // The screen has already formatted its description with the actual offered amount.
+        if (screen.GetNodeOrNull<RichTextLabel>("%EnchantmentDescription")?.Text is { Length: > 0 } description)
+            _mechanisms.Add(new MechanismView(MechanismKind.Enchantment, source.DefinitionId,
+                source.Name, description, eventRef));
+        AddEnchantmentMechanism(eventRef, enchantment);
+        return selection with { Source = source };
     }
 
     private void ObserveRestSite(NRestSiteRoom rest)
@@ -2005,7 +2027,8 @@ internal sealed class GameObserver(
         }
 
         var (eventRule, eventCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
-            native, visibleOptions, NEventRoom.Instance?.CustomEventNode is NFakeMerchant);
+            native, visibleOptions, NEventRoom.Instance?.CustomEventNode is NFakeMerchant,
+            (option, enchantment) => AddEnchantmentMechanism(registry.GetRef(option), enchantment));
         if (eventRule is not null || eventCompleteness == MechanismCompleteness.Unavailable)
         {
             _mechanisms.Add(new MechanismView(

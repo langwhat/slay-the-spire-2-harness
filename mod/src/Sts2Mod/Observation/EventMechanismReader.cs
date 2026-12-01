@@ -146,7 +146,8 @@ internal static class EventMechanismReader
     public static (string? Text, MechanismCompleteness Completeness) ReadEventWithCompleteness(
         EventModel activeEvent,
         IReadOnlyList<(string Title, EventOption Option)> visibleOptions,
-        bool isFakeMerchant)
+        bool isFakeMerchant,
+        Action<EventOption, EnchantmentModel>? publishEnchantment = null)
     {
         var eventId = activeEvent.Id.ToString();
         try
@@ -160,6 +161,7 @@ internal static class EventMechanismReader
 
             if (!activeEvent.IsFinished && activeEvent is not MegaCrit.Sts2.Core.Models.Events.TheArchitect)
             {
+                var enchantments = new HashSet<EnchantmentModel>();
                 foreach (var (title, option) in visibleOptions)
                 {
                     if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
@@ -167,7 +169,8 @@ internal static class EventMechanismReader
                     if (activeEvent is AncientEventModel && option.Relic is not null && IsSimpleAncientRelicPick(onChosen.Method))
                         continue;
 
-                    var (summary, gap) = DescribeOption(activeEvent, option, onChosen.Method);
+                    enchantments.Clear();
+                    var (summary, gap) = DescribeOption(activeEvent, option, onChosen.Method, enchantments);
                     if (gap is not null)
                     {
                         gapCount++;
@@ -177,8 +180,11 @@ internal static class EventMechanismReader
                         continue;
                     }
 
-                    if (summary is not null)
-                        lines.Add($"Option [{title}]: {summary}");
+                    if (summary is null)
+                        continue;
+                    lines.Add($"Option [{title}]: {summary}");
+                    foreach (var enchantment in enchantments)
+                        publishEnchantment?.Invoke(option, enchantment);
                 }
             }
 
@@ -281,7 +287,8 @@ internal static class EventMechanismReader
         return true;
     }
 
-    private static (string? Summary, string? Gap) DescribeOption(EventModel activeEvent, EventOption option, MethodInfo method)
+    private static (string? Summary, string? Gap) DescribeOption(
+        EventModel activeEvent, EventOption option, MethodInfo method, HashSet<EnchantmentModel> enchantments)
     {
         if (method.DeclaringType != activeEvent.GetType() && method.DeclaringType?.DeclaringType == activeEvent.GetType())
         {
@@ -290,10 +297,10 @@ internal static class EventMechanismReader
                 .Select(step => step.Call.Method as MethodInfo)
                 .FirstOrDefault(m => m is not null && m.DeclaringType == activeEvent.GetType() && m.ReturnType == typeof(Task));
             if (forwarded is not null)
-                return DescribeOptionMethod(activeEvent, option, forwarded);
+                return DescribeOptionMethod(activeEvent, option, forwarded, enchantments: enchantments);
         }
 
-        return DescribeOptionMethod(activeEvent, option, method);
+        return DescribeOptionMethod(activeEvent, option, method, enchantments: enchantments);
     }
 
     internal static (string? Summary, string? Gap) DescribeOptionMethod(
@@ -302,7 +309,8 @@ internal static class EventMechanismReader
         MethodInfo method,
         int depth = 0,
         IReadOnlyDictionary<string, Value>? bindings = null,
-        bool inheritedSelection = false)
+        bool inheritedSelection = false,
+        HashSet<EnchantmentModel>? enchantments = null)
     {
         var body = ReadBody(method);
         if (body.Incomplete)
@@ -409,7 +417,9 @@ internal static class EventMechanismReader
                         }
                     }
                 }
-                var (nested, nestedGap) = DescribeOptionMethod(activeEvent, option, helper, depth + 1, childBindings, inheritedSelection: hasSelection);
+                var (nested, nestedGap) = DescribeOptionMethod(
+                    activeEvent, option, helper, depth + 1, childBindings, inheritedSelection: hasSelection,
+                    enchantments: enchantments);
                 if (nestedGap is not null)
                     return (null, nestedGap);
                 if (nested is not null)
@@ -554,7 +564,12 @@ internal static class EventMechanismReader
                 }
                 if (name == nameof(CardSelectCmd.FromDeckForEnchantment))
                 {
-                    steps.Add(DescribeEnchantSelection(activeEvent, call, countText, filterDesc, bindings));
+                    if (call.Arguments.ElementAtOrDefault(1) is not { } argument
+                        || ExtractEnchantmentType(SubstituteBinding(argument, bindings)) is not { } type
+                        || ModelDb.GetByIdOrNull<EnchantmentModel>(ModelDb.GetId(type)) is not { } enchantment)
+                        return (null, "unresolved-selection-enchantment");
+                    enchantments?.Add(enchantment);
+                    steps.Add(DescribeEnchantSelection(activeEvent, call, enchantment, countText, filterDesc, bindings));
                     continue;
                 }
                 steps.Add($"select {countText} {cardNoun}");
@@ -1145,24 +1160,17 @@ internal static class EventMechanismReader
     private static string DescribeEnchantSelection(
         EventModel activeEvent,
         Call call,
+        EnchantmentModel enchantment,
         string countText,
         string? filterDesc,
         IReadOnlyDictionary<string, Value>? bindings = null)
     {
-        var enchantArg = call.Arguments.ElementAtOrDefault(1);
-        var enchantType = enchantArg switch
-        {
-            Call { Method: { Name: "Enchantment", IsGenericMethod: true } m } => m.GetGenericArguments()[0],
-            _ => null,
-        };
-        var label = enchantType is not null ? NativeRuleText.ModelLabel(enchantType) : "the offered enchantment";
+        var label = NativeRuleText.ModelLabel(enchantment.GetType());
         var amountParam = call.Method.GetParameters().FirstOrDefault(p => p.Name == "amount");
         var amountText = amountParam is not null && amountParam.Position < call.Arguments.Length
             ? ResolveEventAmount(activeEvent, call.Arguments[amountParam.Position], bindings)
             : null;
-        var showAmount = enchantType is not null
-            && ModelDb.GetByIdOrNull<EnchantmentModel>(ModelDb.GetId(enchantType)) is { ShowAmount: true };
-        var amountClause = amountText is not null && (showAmount || amountText != "1")
+        var amountClause = amountText is not null && (enchantment.ShowAmount || amountText != "1")
             ? $" ({amountText})"
             : "";
         var qualifier = filterDesc is not null ? $"{filterDesc} " : "eligible ";
