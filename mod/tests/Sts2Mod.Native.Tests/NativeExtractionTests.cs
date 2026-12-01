@@ -180,11 +180,16 @@ public sealed class NativeExtractionTests
     {
         var phrog = ModelDb.Monster<PhrogParasite>().ToMutable();
         phrog.SetUpForCombat();
-        var (text, gaps) = EnemyMechanismReader.Describe(phrog);
+        var (text, gaps, _, _, summons) = EnemyMechanismReader.DescribeWithDetails(phrog);
         Assert.Empty(gaps);
         Assert.NotNull(text);
-        Assert.Contains("Summoned MONSTER.WRIGGLER:", text!, StringComparison.Ordinal);
-        Assert.Contains("  First move: SPAWNED_MOVE", text!, StringComparison.Ordinal);
+        Assert.Contains("Summoned MONSTER.WRIGGLER: First move: SPAWNED_MOVE (starts stunned)", text!, StringComparison.Ordinal);
+        Assert.DoesNotContain("NASTY_BITE_MOVE", text!, StringComparison.Ordinal);
+
+        var wriggler = Assert.Single(summons, s => s.DefinitionId == "MONSTER.WRIGGLER");
+        Assert.NotNull(wriggler.Text);
+        Assert.Contains("First move: SPAWNED_MOVE", wriggler.Text!, StringComparison.Ordinal);
+        Assert.Contains("NASTY_BITE_MOVE", wriggler.Text!, StringComparison.Ordinal);
     }
 
     [Fact]

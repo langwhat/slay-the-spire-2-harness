@@ -16,17 +16,26 @@ namespace Sts2Mod.Observation;
 
 internal static class EnemyMechanismReader
 {
+    internal sealed record SummonedMonsterRule(
+        Type MonsterType,
+        string DefinitionId,
+        string Name,
+        string? Text,
+        MechanismCompleteness Completeness);
+
     private const string UnsetMoveId = "UNSET_MOVE";
     private sealed record Readout(
         string Language,
         string? Text,
         IReadOnlySet<string> InlinePowerIds,
         IReadOnlyList<Type> HoistedPowers,
+        IReadOnlyList<SummonedMonsterRule> Summons,
         MechanismCompleteness Completeness);
     private static readonly ConditionalWeakTable<MonsterMoveStateMachine, Readout> Readouts = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
     private static readonly IReadOnlySet<string> EmptyPowers = new HashSet<string>(StringComparer.Ordinal);
     private static readonly IReadOnlyList<Type> EmptyHoistedPowers = [];
+    private static readonly IReadOnlyList<SummonedMonsterRule> EmptySummons = [];
     private static readonly FieldInfo? InitialState = AccessTools.Field(typeof(MonsterMoveStateMachine), "_initialState");
     private static readonly FieldInfo? PerformMove = AccessTools.Field(typeof(MoveState), "_onPerform");
     private static readonly PropertyInfo? ConditionalStates = AccessTools.Property(typeof(ConditionalBranchState), "States");
@@ -77,36 +86,47 @@ internal static class EnemyMechanismReader
 
     public static (string? Text, IReadOnlySet<string> InlinePowerIds, IReadOnlyList<Type> HoistedPowers, MechanismCompleteness Completeness) ReadWithPowers(Creature creature, string language)
     {
+        var (text, inlinePowers, hoistedPowers, _, completeness) = ReadWithDetails(creature, language);
+        return (text, inlinePowers, hoistedPowers, completeness);
+    }
+
+    public static (
+        string? Text,
+        IReadOnlySet<string> InlinePowerIds,
+        IReadOnlyList<Type> HoistedPowers,
+        IReadOnlyList<SummonedMonsterRule> Summons,
+        MechanismCompleteness Completeness) ReadWithDetails(Creature creature, string language)
+    {
         var started = Stopwatch.GetTimestamp();
         MonsterMoveStateMachine? machine = null;
         string monsterId = "unknown";
         try
         {
             if (creature.Monster is not { MoveStateMachine: { } stateMachine } monster)
-                return (null, EmptyPowers, EmptyHoistedPowers, MechanismCompleteness.Complete);
+                return (null, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
             machine = stateMachine;
             monsterId = monster.Id.ToString();
             if (monster.NextMove.StateId == UnsetMoveId)
-                return (null, EmptyPowers, EmptyHoistedPowers, MechanismCompleteness.Complete);
+                return (null, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
 
             if (Readouts.TryGetValue(machine, out var cached) && cached.Language == language)
             {
                 System.Threading.Interlocked.Increment(ref _cachedExtractionCount);
                 System.Threading.Interlocked.Add(ref _cachedExtractionTicks, Stopwatch.GetTimestamp() - started);
-                return (cached.Text, cached.InlinePowerIds, cached.HoistedPowers, cached.Completeness);
+                return (cached.Text, cached.InlinePowerIds, cached.HoistedPowers, cached.Summons, cached.Completeness);
             }
 
             // Unresolved native paths are extractor work items. They stay in the diagnostics log;
             // completeness tells the consumer when a readout omits unresolved paths.
-            var (text, gaps, inlinePowerIds, hoistedPowers) = DescribeWithPowers(monster);
+            var (text, gaps, inlinePowerIds, hoistedPowers, summons) = DescribeWithDetails(monster);
             var completeness = ClassifyCompleteness(text, gaps.Count);
             if (gaps.Count > 0 && LoggedGaps.TryAdd(monsterId, 0))
                 PushWarning($"[sts2agent] Unresolved native enemy rules for {monsterId}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
 
             System.Threading.Interlocked.Increment(ref _coldExtractionCount);
             System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
-            Readouts.AddOrUpdate(machine, new Readout(language, text, inlinePowerIds, hoistedPowers, completeness));
-            return (text, inlinePowerIds, hoistedPowers, completeness);
+            Readouts.AddOrUpdate(machine, new Readout(language, text, inlinePowerIds, hoistedPowers, summons, completeness));
+            return (text, inlinePowerIds, hoistedPowers, summons, completeness);
         }
         catch (Exception error)
         {
@@ -115,31 +135,44 @@ internal static class EnemyMechanismReader
             System.Threading.Interlocked.Increment(ref _coldExtractionCount);
             System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
             if (machine is not null)
-                Readouts.AddOrUpdate(machine, new Readout(language, null, EmptyPowers, EmptyHoistedPowers, MechanismCompleteness.Unavailable));
-            return (null, EmptyPowers, EmptyHoistedPowers, MechanismCompleteness.Unavailable);
+                Readouts.AddOrUpdate(machine, new Readout(language, null, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Unavailable));
+            return (null, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Unavailable);
         }
     }
 
     internal static (string? Text, IReadOnlySet<string> Gaps) Describe(MonsterModel monster)
     {
-        var (text, gaps, _, _) = DescribeWithPowers(monster);
+        var (text, gaps, _, _, _) = DescribeWithDetails(monster);
         return (text, gaps);
     }
 
     internal static (string? Text, IReadOnlySet<string> Gaps, IReadOnlySet<string> InlinePowerIds, IReadOnlyList<Type> HoistedPowers) DescribeWithPowers(MonsterModel monster)
     {
+        var (text, gaps, inlinePowers, hoisted, _) = DescribeWithDetails(monster);
+        return (text, gaps, inlinePowers, hoisted);
+    }
+
+    internal static (
+        string? Text,
+        IReadOnlySet<string> Gaps,
+        IReadOnlySet<string> InlinePowerIds,
+        IReadOnlyList<Type> HoistedPowers,
+        IReadOnlyList<SummonedMonsterRule> Summons) DescribeWithDetails(MonsterModel monster)
+    {
         var inlinePowers = new HashSet<string>(StringComparer.Ordinal);
         var hoisted = new HashSet<Type>();
-        var (text, gaps) = Describe(monster, [monster.GetType()], inlinePowers, hoisted);
+        var summons = new List<SummonedMonsterRule>();
+        var (text, gaps) = Describe(monster, [monster.GetType()], inlinePowers, hoisted, summons);
         var orderedHoisted = hoisted.OrderBy(t => ModelDb.GetId(t).ToString(), StringComparer.Ordinal).ToArray();
-        return (text, gaps, inlinePowers, orderedHoisted);
+        return (text, gaps, inlinePowers, orderedHoisted, summons);
     }
 
     private static (string? Text, IReadOnlySet<string> Gaps) Describe(
         MonsterModel monster,
         HashSet<Type> described,
         HashSet<string>? inlinePowers = null,
-        HashSet<Type>? hoistedPowers = null)
+        HashSet<Type>? hoistedPowers = null,
+        List<SummonedMonsterRule>? summons = null)
     {
         if (monster.MoveStateMachine is not { } machine)
             return (null, new HashSet<string>());
@@ -318,12 +351,33 @@ internal static class EnemyMechanismReader
             }
             text.ConfigureSummon(copy);
             copy.SetUpForCombat();
-            var (nested, nestedGaps) = Describe(copy, described, inlinePowers, hoistedPowers);
+            var (nested, nestedGaps) = Describe(copy, described, inlinePowers, hoistedPowers, summons);
             gaps.UnionWith(nestedGaps.Select(gap => $"{summon.Name}/{gap}"));
-            if (nested is null)
-                continue;
-            lines.Add($"Summoned {text.Label(summon)}:");
-            lines.AddRange(nested.Split('\n').Select(line => "  " + line));
+            var summonCompleteness = ClassifyCompleteness(nested, nestedGaps.Count);
+            if (summons is not null)
+            {
+                if (nested is not null)
+                {
+                    var firstLine = nested.Split('\n')[0];
+                    var startsStunned = copy.MoveStateMachine is { } summonMachine
+                        && InitialState?.GetValue(summonMachine) is MoveState initialSummonMove
+                        && initialSummonMove.Intents.Any(intent => intent.IntentType == IntentType.Stun);
+                    lines.Add(startsStunned
+                        ? $"Summoned {text.Label(summon)}: {firstLine} (starts stunned)"
+                        : $"Summoned {text.Label(summon)}: {firstLine}");
+                }
+                if (nested is not null || summonCompleteness == MechanismCompleteness.Unavailable)
+                {
+                    var summonId = copy.Id.ToString();
+                    var summonName = SafeMonsterTitle(copy, summonId);
+                    summons.Add(new SummonedMonsterRule(summon, summonId, summonName, nested, summonCompleteness));
+                }
+            }
+            else if (nested is not null)
+            {
+                lines.Add($"Summoned {text.Label(summon)}:");
+                lines.AddRange(nested.Split('\n').Select(line => "  " + line));
+            }
         }
         return (lines.Count > 1 ? string.Join("\n", lines) : null, gaps);
 
@@ -334,6 +388,19 @@ internal static class EnemyMechanismReader
                 if (!examined.Contains(forced) && machine.States.TryGetValue(forced, out var next))
                     pending.Enqueue(next);
             return pending.Count > 0;
+        }
+    }
+
+    private static string SafeMonsterTitle(MonsterModel monster, string fallbackId)
+    {
+        try
+        {
+            var title = monster.Title.GetFormattedText();
+            return string.IsNullOrWhiteSpace(title) ? fallbackId : title;
+        }
+        catch
+        {
+            return fallbackId;
         }
     }
 

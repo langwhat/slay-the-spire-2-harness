@@ -20,6 +20,12 @@ internal static class PowerMechanismReader
     private static readonly ConcurrentDictionary<CacheKey, bool> StandaloneCache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
 
+    private static void PushWarning(string message)
+    {
+        if (MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+            GD.PushWarning(message);
+    }
+
     internal static bool IsStandaloneReadable(Type powerType, bool includeMultiplayerScale = false)
     {
         if (!typeof(PowerModel).IsAssignableFrom(powerType) || powerType.IsAbstract)
@@ -89,7 +95,7 @@ internal static class PowerMechanismReader
             {
                 if (LoggedGaps.TryAdd(id, 0))
                 {
-                    GD.PushWarning(
+                    PushWarning(
                         $"[sts2agent] Unresolved native power rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
                 }
             }
@@ -101,7 +107,7 @@ internal static class PowerMechanismReader
         catch (Exception error)
         {
             if (LoggedGaps.TryAdd(id, 0))
-                GD.PushWarning($"[sts2agent] Power mechanism unavailable for {id}: {error.Message}");
+                PushWarning($"[sts2agent] Power mechanism unavailable for {id}: {error.Message}");
         }
 
         Cache[key] = text;

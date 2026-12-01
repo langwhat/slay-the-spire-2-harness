@@ -1414,6 +1414,26 @@ internal static class ModifierMechanismReader
             && (evokeBody.Calls.Any(s => s.Call.Method.Name == "ModifyOrbValue")
                 || (passiveScales && evokeBody.Calls.Any(s => s.Call.Method.Name == "get_PassiveVal")));
 
+        var passiveInfo = ReadOrbValueInfo(type, passiveBody);
+        var evokeInfo = ReadOrbValueInfo(type, evokeBody);
+
+        var valueParts = new List<string>();
+        if (passiveInfo.Literal is { } passiveBase)
+        {
+            var passiveLabel = passiveInfo.BackingField is not null ? "Initial base Passive" : "Base Passive";
+            valueParts.Add($"{passiveLabel}: {FormatDecimal(passiveBase)}");
+        }
+        if (evokeInfo.PassiveMultiplier is { } evokeMult)
+        {
+            valueParts.Add($"Evoke: {FormatDecimal(evokeMult)}× effective Passive");
+        }
+        else if (evokeInfo.Literal is { } evokeBase)
+        {
+            var evokeLabel = evokeInfo.BackingField is not null ? "Initial Evoke" : "Base Evoke";
+            valueParts.Add($"{evokeLabel}: {FormatDecimal(evokeBase)}");
+        }
+        var valuesClause = valueParts.Count > 0 ? $"{string.Join("; ", valueParts)}." : "";
+
         var focusClause = (passiveScales, evokeScales) switch
         {
             (true, true) => "Both Passive and Evoke scale with Focus.",
@@ -1444,22 +1464,206 @@ internal static class ModifierMechanismReader
                 effectClause = "Deals unpowered orb damage to a random hittable enemy (respecting target override/Lock-On when present).";
             else if (evBody.Calls.Any(s => s.Call.Method.Name == "MinBy" || s.Call.Method.Name == "OrderBy"))
                 effectClause = "Passive increases this orb's stored Evoke damage; Evoke deals unpowered damage to the lowest-HP hittable enemy.";
-            else if (evBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CreatureCmd) && s.Call.Method.Name == nameof(CreatureCmd.Damage)))
+            else if (evBody.Calls.FirstOrDefault(s => s.Call.Method.DeclaringType == typeof(CreatureCmd) && s.Call.Method.Name == nameof(CreatureCmd.Damage)) is { } evokeDamageStep)
             {
-                var passiveFloorZero = type.GetMethod("Passive", DeclaredInstance) is { } passiveMethod
-                    && NativeRuleBody.Read(passiveMethod) is { Incomplete: false } passiveMethodBody
-                    && passiveMethodBody.Calls.Any(s => s.Call.Method.Name == nameof(Math.Max));
-                effectClause = passiveFloorZero
-                    ? "Deals unpowered orb damage to all hittable enemies; when effective Passive value is > 0, triggers and decreases passive base value by 1 (minimum base 0; Focus still modifies Passive and Evoke; if effective Passive value is ≤ 0, neither damages nor decreases base value)."
-                    : "Deals unpowered orb damage to all hittable enemies.";
+                var passiveMethod = type.GetMethod("Passive", DeclaredInstance);
+                var passiveMethodBody = passiveMethod is not null ? NativeRuleBody.Read(passiveMethod) : null;
+                if (passiveMethodBody?.Incomplete == true)
+                {
+                    gaps.Add("Passive");
+                }
+                else
+                {
+                    var evokeRequiresPositive = HasPositiveValueGuard(evokeDamageStep.Conditions, "get_EvokeVal");
+                    var evokeGuardNote = evokeRequiresPositive
+                        ? " Evoke deals damage only when effective Evoke value is > 0 (if ≤ 0, deals no damage)."
+                        : "";
+                    if (TryReadOrbPassiveDecay(passiveMethodBody, passiveInfo.BackingField, out var decayAmount, out var decayFloor, out var passiveRequiresPositive))
+                    {
+                        var decayText = FormatDecimal(decayAmount);
+                        var floorText = FormatDecimal(decayFloor);
+                        effectClause = passiveRequiresPositive
+                            ? $"Deals unpowered orb damage to all hittable enemies; when effective Passive value is > 0, triggers and decreases passive base value by {decayText} (minimum base {floorText}; Focus still modifies Passive and Evoke; if effective Passive value is ≤ 0, neither damages nor decreases base value).{evokeGuardNote}"
+                            : $"Deals unpowered orb damage to all hittable enemies; each passive trigger decreases passive base value by {decayText} (minimum base {floorText}).{evokeGuardNote}";
+                    }
+                    else
+                    {
+                        effectClause = $"Deals unpowered orb damage to all hittable enemies.{evokeGuardNote}";
+                    }
+                }
             }
             else
                 gaps.Add("Evoke");
         }
 
-        var parts = new[] { timingClause, focusClause, effectClause }.Where(s => s.Length > 0);
+        var parts = new[] { valuesClause, timingClause, focusClause, effectClause }.Where(s => s.Length > 0);
         return (gaps.Count == 0 ? string.Join(" ", parts) : null, gaps);
     }
+
+    private readonly record struct OrbValueInfo(decimal? Literal, FieldInfo? BackingField, decimal? PassiveMultiplier);
+
+    private static OrbValueInfo ReadOrbValueInfo(Type orbType, NativeRuleBody? getterBody)
+    {
+        if (getterBody is not { Incomplete: false, Returns: [{ Conditions.Length: 0, Value: var rawRet }] })
+            return default;
+
+        var expr = UnwrapImplicit(rawRet);
+        if (expr is Call { Method.Name: "ModifyOrbValue", Arguments: [var scaledArg] })
+            expr = UnwrapImplicit(scaledArg);
+
+        if (ReadDecimalLiteral(expr) is { } directLiteral)
+            return new OrbValueInfo(directLiteral, null, null);
+
+        if (expr is Field { Member: FieldInfo field, Receiver: Input { Name: "this" } })
+            return new OrbValueInfo(ReadOrbInitialFieldValue(orbType, field), field, null);
+
+        if (expr is Call { Method.Name: "op_Multiply", Arguments: [var lhs, var rhs] })
+        {
+            if (IsThisPropertyGetter(lhs, "get_PassiveVal") && ReadDecimalLiteral(UnwrapImplicit(rhs)) is { } rightFactor)
+                return new OrbValueInfo(null, null, rightFactor);
+            if (IsThisPropertyGetter(rhs, "get_PassiveVal") && ReadDecimalLiteral(UnwrapImplicit(lhs)) is { } leftFactor)
+                return new OrbValueInfo(null, null, leftFactor);
+        }
+
+        return default;
+    }
+
+    private static decimal? ReadOrbInitialFieldValue(Type orbType, FieldInfo field)
+    {
+        if (field.FieldType != typeof(decimal))
+            return null;
+
+        if (orbType.GetConstructor(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null, Type.EmptyTypes, null) is { } ctor)
+        {
+            var ctorBody = NativeRuleBody.Read(ctor);
+            foreach (var step in ctorBody.FieldSteps)
+            {
+                if (step.Assignment.Target.Member == field
+                    && ReadDecimalLiteral(UnwrapImplicit(step.Assignment.Assigned)) is { } ctorLiteral)
+                {
+                    return ctorLiteral;
+                }
+            }
+        }
+
+        try
+        {
+            if (ModelDb.GetByIdOrNull<OrbModel>(ModelDb.GetId(orbType)) is { } canonical
+                && field.GetValue(canonical) is decimal canonicalValue)
+            {
+                return canonicalValue;
+            }
+        }
+        catch
+        {
+            // Synthetic test orb types may not be registered in ModelDb.
+        }
+
+        return null;
+    }
+
+    private static bool TryReadOrbPassiveDecay(
+        NativeRuleBody? passiveBody,
+        FieldInfo? passiveField,
+        out decimal decayAmount,
+        out decimal decayFloor,
+        out bool requiresPositivePassive)
+    {
+        decayAmount = 0m;
+        decayFloor = 0m;
+        requiresPositivePassive = false;
+        if (passiveBody is not { Incomplete: false } || passiveField is null)
+            return false;
+
+        foreach (var step in passiveBody.FieldSteps)
+        {
+            if (step.Assignment.Target.Member != passiveField)
+                continue;
+            if (TryMatchClampedDecrement(step.Assignment.Assigned, passiveField, out decayAmount, out decayFloor))
+            {
+                requiresPositivePassive = HasPositiveValueGuard(step.Conditions, "get_PassiveVal");
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryMatchClampedDecrement(
+        Value value,
+        FieldInfo field,
+        out decimal decayAmount,
+        out decimal floorValue)
+    {
+        decayAmount = 0m;
+        floorValue = 0m;
+        if (UnwrapImplicit(value) is not Call { Method.Name: nameof(Math.Max), Arguments: [var arg0, var arg1] })
+            return false;
+
+        if (ReadDecimalLiteral(UnwrapImplicit(arg0)) is { } floor0
+            && TryMatchFieldDecrement(arg1, field, out decayAmount))
+        {
+            floorValue = floor0;
+            return true;
+        }
+        if (ReadDecimalLiteral(UnwrapImplicit(arg1)) is { } floor1
+            && TryMatchFieldDecrement(arg0, field, out decayAmount))
+        {
+            floorValue = floor1;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryMatchFieldDecrement(Value value, FieldInfo field, out decimal decayAmount)
+    {
+        decayAmount = 0m;
+        if (UnwrapImplicit(value) is Call { Method.Name: "op_Subtraction", Arguments: [var lhs, var rhs] }
+            && UnwrapImplicit(lhs) is Field { Member: var f, Receiver: Input { Name: "this" } }
+            && f == field
+            && ReadDecimalLiteral(UnwrapImplicit(rhs)) is { } dec && dec > 0m)
+        {
+            decayAmount = dec;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool HasPositiveValueGuard(Test[] conditions, string getterName)
+    {
+        foreach (var raw in conditions)
+        {
+            var expr = raw.Value;
+            var expected = raw.Expected;
+            while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+            {
+                expr = inner;
+                expected = !expected;
+            }
+            if (!expected
+                && expr is Call { Method.Name: "op_LessThanOrEqual", Arguments: [var lteLhs, var lteRhs] }
+                && IsThisPropertyGetter(lteLhs, getterName)
+                && ReadDecimalLiteral(UnwrapImplicit(lteRhs)) == 0m)
+            {
+                return true;
+            }
+            if (expected
+                && expr is Call { Method.Name: "op_GreaterThan", Arguments: [var gtLhs, var gtRhs] }
+                && IsThisPropertyGetter(gtLhs, getterName)
+                && ReadDecimalLiteral(UnwrapImplicit(gtRhs)) == 0m)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsThisPropertyGetter(Value value, string getterName)
+        => UnwrapImplicit(value) is Call { Method.Name: var name, Receiver: Input { Name: "this" }, Arguments.Length: 0 }
+            && name == getterName;
+
+    private static string FormatDecimal(decimal value)
+        => value.ToString("0.########", CultureInfo.InvariantCulture);
 
     private static decimal? ReadDecimalLiteral(Value value) => value switch
     {

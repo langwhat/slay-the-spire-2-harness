@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Godot;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
 using Sts2Mod.Core.Catalog;
@@ -81,7 +82,7 @@ internal sealed class GameCatalogProvider
         try
         {
             var language = LocManager.Instance?.Language ?? "";
-            request.Completion.SetResult(CatalogReader.Read(request.Body, Capture, language));
+            request.Completion.SetResult(CatalogReader.Read(request.Body, () => Capture(language), language));
         }
         catch (Exception error)
         {
@@ -90,7 +91,7 @@ internal sealed class GameCatalogProvider
         }
     }
 
-    private static CatalogPublication Capture()
+    internal static CatalogPublication Capture(string language = "")
     {
         var cards = ModelDb.AllCards.Where(card => !card.IsMock).ToArray();
         if (cards.Length == 0)
@@ -151,20 +152,11 @@ internal sealed class GameCatalogProvider
                 () => new PotionDefinition(native.DefinitionId, native.Name, native)));
         }
 
+        foreach (var canonical in ModelDb.AllPowers.Where(model => !model.IsMock))
+            records.Add(BuildPowerRecord(canonical, language));
+
         foreach (var canonical in ModelDb.All.OfType<OrbModel>().Where(model => !model.IsMock))
-        {
-            var orb = canonical.ToMutable(0);
-            var native = new NativeOrb(
-                orb.Id.ToString(),
-                orb.Title.GetFormattedText(),
-                orb.DumbHoverTip.Description);
-            records.Add(new CatalogRecord(
-                CatalogCategory.Orb,
-                native.DefinitionId,
-                native.Name,
-                native.Text,
-                () => new OrbDefinition(native.DefinitionId, native.Name, native)));
-        }
+            records.Add(BuildOrbRecord(canonical, language));
 
         var characters = ModelDb.AllCharacters.ToArray();
         var pools = ModelDb.AllCardPools
@@ -206,8 +198,137 @@ internal sealed class GameCatalogProvider
 
         return new CatalogPublication(
             new CatalogData(
-                [CatalogCategory.Card, CatalogCategory.Relic, CatalogCategory.Potion, CatalogCategory.Orb],
+                [CatalogCategory.Card, CatalogCategory.Relic, CatalogCategory.Potion, CatalogCategory.Power, CatalogCategory.Orb],
                 new CardFilterCatalog(pools, types, rarities, costs)),
             records.ToImmutable());
+    }
+
+    internal static CatalogRecord BuildPowerRecord(PowerModel canonical, string language)
+    {
+        var id = canonical.Id.ToString();
+        var title = SafeReadPowerTitle(canonical, id);
+        var text = SafeReadPowerDescription(canonical);
+        var type = canonical.Type.ToString().ToLowerInvariant();
+        return new CatalogRecord(
+            CatalogCategory.Power,
+            id,
+            title,
+            text,
+            () =>
+            {
+                ImmutableArray<MechanismView>? mechanisms = null;
+                if (PowerMechanismReader.Read(canonical.GetType(), language) is { } rule)
+                {
+                    mechanisms = [new MechanismView(MechanismKind.Power, id, title, rule, "catalog")];
+                }
+                return new PowerDefinition(id, title, new NativePower(id, title, text, type)
+                {
+                    Mechanisms = mechanisms,
+                });
+            });
+    }
+
+    internal static CatalogRecord BuildOrbRecord(OrbModel canonical, string language)
+    {
+        var orb = canonical.ToMutable(0);
+        var id = orb.Id.ToString();
+        var title = SafeReadTitle(() => orb.Title, id);
+        var text = SafeReadOrbDescription(orb);
+        return new CatalogRecord(
+            CatalogCategory.Orb,
+            id,
+            title,
+            text,
+            () =>
+            {
+                ImmutableArray<MechanismView>? mechanisms = null;
+                if (ModifierMechanismReader.ReadOrb(canonical, language) is { } rule)
+                {
+                    mechanisms = [new MechanismView(MechanismKind.Orb, id, title, rule, "catalog")];
+                }
+                return new OrbDefinition(id, title, new NativeOrb(id, title, text)
+                {
+                    Mechanisms = mechanisms,
+                });
+            });
+    }
+
+    private static string SafeReadPowerTitle(PowerModel canonical, string fallback)
+    {
+        try
+        {
+            var loc = MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null
+                ? canonical.Title
+                : new LocString("powers", canonical.Id.Entry + ".title");
+            var formatted = loc.GetFormattedText();
+            return string.IsNullOrEmpty(formatted) ? fallback : formatted;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    private static string SafeReadTitle(Func<LocString> titleFactory, string fallback)
+    {
+        try
+        {
+            var formatted = titleFactory().GetFormattedText();
+            return string.IsNullOrEmpty(formatted) ? fallback : formatted;
+        }
+        catch
+        {
+            return fallback;
+        }
+    }
+
+    private static string? SafeReadPowerDescription(PowerModel canonical)
+    {
+        if (MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+        {
+            try
+            {
+                return canonical.GetDumbHoverTip().Description;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        try
+        {
+            var description = canonical.Description;
+            description.Add("Amount", 1);
+            description.Add("singleStarIcon", "[img]res://images/packed/sprite_fonts/star_icon.png[/img]");
+            description.Add("energyPrefix", EnergyIconHelper.GetPrefix(canonical));
+            return description.GetFormattedText();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? SafeReadOrbDescription(OrbModel orb)
+    {
+        if (MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+        {
+            try
+            {
+                return orb.DumbHoverTip.Description;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        try
+        {
+            return orb.Description.GetFormattedText();
+        }
+        catch
+        {
+            return null;
+        }
     }
 }

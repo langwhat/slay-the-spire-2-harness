@@ -158,6 +158,7 @@ internal static class ItemMechanismReader
             if (modelType.GetMethod(methodName, DeclaredInstance) is { } method)
             {
                 var body = NativeRuleBody.Read(method);
+                var impalesTarget = false;
                 foreach (var step in body.Calls)
                 {
                     if (step.Call.Method.DeclaringType == typeof(PowerCmd)
@@ -169,7 +170,29 @@ internal static class ItemMechanismReader
                     {
                         powers.Add(pt);
                     }
+                    else if (step.Call.Method.DeclaringType == typeof(ArrowCmd)
+                        && step.Call.Method.Name is nameof(ArrowCmd.ShootArrowAtTarget) or nameof(ArrowCmd.ImpaleTarget))
+                    {
+                        impalesTarget = true;
+                    }
                 }
+                if (!impalesTarget && body.Incomplete)
+                {
+                    var asyncAttr = method.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>();
+                    var target = asyncAttr?.StateMachineType.GetMethod("MoveNext", DeclaredInstance) ?? method;
+                    foreach (var inst in NativeRuleBody.ReadOriginalInstructions(target))
+                    {
+                        if (inst.operand is MethodBase called
+                            && called.DeclaringType == typeof(ArrowCmd)
+                            && called.Name is nameof(ArrowCmd.ShootArrowAtTarget) or nameof(ArrowCmd.ImpaleTarget))
+                        {
+                            impalesTarget = true;
+                            break;
+                        }
+                    }
+                }
+                if (impalesTarget && PowerMechanismReader.IsStandaloneReadable(typeof(MegaCrit.Sts2.Core.Models.Powers.ImpaledPower)))
+                    powers.Add(typeof(MegaCrit.Sts2.Core.Models.Powers.ImpaledPower));
             }
         }
         catch

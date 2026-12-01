@@ -485,6 +485,8 @@ internal sealed class GameObserver(
     private readonly HashSet<string> _inlineEnemyPowerIds = new(StringComparer.Ordinal);
     private readonly List<(string Owner, Type PowerType, string FallbackName)> _pendingPowerRules = [];
     private readonly HashSet<(string Owner, string PowerId)> _emittedPowerRules = [];
+    private readonly HashSet<(string Owner, string OrbId)> _emittedOrbRules = [];
+    private readonly HashSet<(string Owner, string AfflictionId)> _emittedAfflictionRules = [];
     private static readonly FieldInfo? GridEnchantment = typeof(NDeckEnchantSelectScreen)
         .GetField("_enchantment", BindingFlags.Instance | BindingFlags.NonPublic);
     private static bool _reportedMissingGridEnchantment;
@@ -504,10 +506,14 @@ internal sealed class GameObserver(
 
         var enemies = combat!.Enemies.Where(creature => creature.IsAlive).Select(ObserveEnemy).ToImmutableArray();
         var inactive = combat.Enemies.Where(creature => !creature.IsAlive).Select(ObserveEnemy).ToImmutableArray();
+        var presentEnemyIds = combat.Enemies
+            .Select(creature => creature.ModelId.ToString())
+            .ToHashSet(StringComparer.Ordinal);
+        var emittedSummonIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var creature in combat.Enemies)
         {
             var enemyRef = registry.GetRef(creature);
-            var (mechanics, inlinePowers, hoistedPowers, completeness) = EnemyMechanismReader.ReadWithPowers(creature, gameLanguage);
+            var (mechanics, inlinePowers, hoistedPowers, summons, completeness) = EnemyMechanismReader.ReadWithDetails(creature, gameLanguage);
             _inlineEnemyPowerIds.UnionWith(inlinePowers);
             if (mechanics is not null || completeness == MechanismCompleteness.Unavailable)
                 _mechanisms.Add(new MechanismView(
@@ -516,6 +522,7 @@ internal sealed class GameObserver(
                 {
                     Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
                 });
+            AddSummonedEnemyMechanisms(_mechanisms, summons, enemyRef, presentEnemyIds, emittedSummonIds);
             foreach (var powerType in hoistedPowers)
                 _pendingPowerRules.Add((enemyRef, powerType, powerType.Name));
         }
@@ -821,10 +828,11 @@ internal sealed class GameObserver(
                         actRule,
                         ActMechanismOwner));
                 }
+                var actEmittedSummonIds = new HashSet<string>(StringComparer.Ordinal);
                 foreach (var encounter in upcomingBosses.Concat(run.Act.AllEliteEncounters))
                 {
                     var encounterId = encounter.Id.ToString();
-                    var (rules, hoistedPowers, completeness) = EncounterMechanismReader.ReadWithHoistedPowers(
+                    var (rules, hoistedPowers, summons, completeness) = EncounterMechanismReader.ReadWithDetails(
                         encounter, run.AscensionLevel, run.GameMode, gameLanguage);
                     if (rules is not null || completeness == MechanismCompleteness.Unavailable)
                     {
@@ -839,6 +847,7 @@ internal sealed class GameObserver(
                         });
                     }
                     var powerOwner = $"{ActMechanismOwner}:{encounterId}";
+                    AddSummonedEnemyMechanisms(_mechanisms, summons, powerOwner, null, actEmittedSummonIds);
                     foreach (var powerType in hoistedPowers)
                         _pendingPowerRules.Add((powerOwner, powerType, powerType.Name));
                 }
@@ -998,15 +1007,8 @@ internal sealed class GameObserver(
             _pendingPowerRules.Add((reference, powerType, powerType.Name));
         if (card.Enchantment is { } enchantment)
             AddEnchantmentMechanism(reference, enchantment);
-        if (card.Affliction is { } affliction && ModifierMechanismReader.ReadAffliction(affliction, gameLanguage) is { } affRule)
-        {
-            _mechanisms.Add(new MechanismView(
-                MechanismKind.Other,
-                affliction.Id.ToString(),
-                affliction.Title.GetFormattedText(),
-                affRule,
-                reference));
-        }
+        if (card.Affliction is { } affliction)
+            AddAfflictionMechanism(reference, affliction);
         if (card.EnergyCost.CostsX || card.HasStarCostX)
         {
             _mechanisms.Add(new MechanismView(
@@ -1203,15 +1205,7 @@ internal sealed class GameObserver(
             var orbId = orb.Id.ToString();
             orbs.Add(new OrbView(orbTitle, orbId, orb.PassiveVal, orb.EvokeVal));
             AddHoverTipMaterial(holderKey, orbTitle, orbId, orb.HoverTips);
-            if (ModifierMechanismReader.ReadOrb(orb, gameLanguage) is { } orbRule)
-            {
-                _mechanisms.Add(new MechanismView(
-                    MechanismKind.Other,
-                    orbId,
-                    orbTitle,
-                    orbRule,
-                    holderKey));
-            }
+            AddOrbMechanism(holderKey, orb, orbTitle);
         }
         if (capacity > 0 || nativeOrbs.Count > 0)
         {
@@ -1420,6 +1414,110 @@ internal sealed class GameObserver(
                 owner));
     }
 
+    private void AddOrbMechanism(string owner, OrbModel orb, string? title = null)
+    {
+        var orbId = orb.Id.ToString();
+        if (!_emittedOrbRules.Add((owner, orbId)))
+            return;
+        if (ModifierMechanismReader.ReadOrb(orb, gameLanguage) is { } orbRule)
+        {
+            _mechanisms.Add(new MechanismView(
+                MechanismKind.Other,
+                orbId,
+                title ?? orb.Title.GetFormattedText(),
+                orbRule,
+                owner));
+        }
+    }
+
+    private void AddAfflictionMechanism(string owner, AfflictionModel affliction, string? title = null)
+    {
+        var afflictionId = affliction.Id.ToString();
+        if (!_emittedAfflictionRules.Add((owner, afflictionId)))
+            return;
+        if (ModifierMechanismReader.ReadAffliction(affliction, gameLanguage) is { } affRule)
+        {
+            _mechanisms.Add(new MechanismView(
+                MechanismKind.Other,
+                afflictionId,
+                title ?? affliction.Title.GetFormattedText(),
+                affRule,
+                owner));
+        }
+    }
+
+    internal static void AddSummonedEnemyMechanisms(
+        List<MechanismView> mechanisms,
+        IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> summons,
+        string owner,
+        IReadOnlySet<string>? presentEnemyIds,
+        HashSet<string> emittedSummonIds)
+    {
+        foreach (var summon in summons)
+        {
+            if (presentEnemyIds?.Contains(summon.DefinitionId) == true || !emittedSummonIds.Add(summon.DefinitionId))
+                continue;
+            if (summon.Text is not null || summon.Completeness == MechanismCompleteness.Unavailable)
+            {
+                mechanisms.Add(new MechanismView(
+                    MechanismKind.Other,
+                    summon.DefinitionId,
+                    summon.Name,
+                    summon.Text,
+                    owner)
+                {
+                    Completeness = summon.Completeness == MechanismCompleteness.Complete ? null : summon.Completeness,
+                });
+            }
+        }
+    }
+
+    internal static AbstractModel? ResolveHoverTipModel(HoverTip text)
+    {
+        if (text.CanonicalModel is { } canonical)
+            return canonical;
+
+        if (string.IsNullOrEmpty(text.Id))
+            return null;
+
+        var dot = text.Id.IndexOf('.');
+        if (dot <= 0 || dot >= text.Id.Length - 1 || text.Id.IndexOf('.', dot + 1) >= 0)
+            return null;
+
+        var category = text.Id[..dot];
+        if (category is not ("ORB" or "POWER" or "AFFLICTION"))
+            return null;
+
+        var modelId = new ModelId(category, text.Id[(dot + 1)..]);
+        return category switch
+        {
+            "ORB" => ModelDb.GetByIdOrNull<OrbModel>(modelId),
+            "POWER" => ModelDb.GetByIdOrNull<PowerModel>(modelId),
+            "AFFLICTION" => ModelDb.GetByIdOrNull<AfflictionModel>(modelId),
+            _ => null,
+        };
+    }
+
+    internal static (MechanismKind Kind, string? DefinitionId) ClassifyHoverTip(HoverTip text, AbstractModel? resolvedModel)
+    {
+        var mechanismKind = resolvedModel switch
+        {
+            PowerModel => MechanismKind.Power,
+            OrbModel => MechanismKind.Orb,
+            EnchantmentModel => MechanismKind.Enchantment,
+            AfflictionModel => MechanismKind.Affliction,
+            RelicModel => MechanismKind.Relic,
+            PotionModel => MechanismKind.Potion,
+            _ when text.Id is { } tipId && tipId.StartsWith("POWER.", StringComparison.Ordinal) => MechanismKind.Power,
+            _ when text.Id is { } tipId && tipId.StartsWith("ORB.", StringComparison.Ordinal) => MechanismKind.Orb,
+            _ when text.Id is { } tipId && tipId.StartsWith("AFFLICTION.", StringComparison.Ordinal) => MechanismKind.Affliction,
+            _ => MechanismKind.Keyword,
+        };
+        var definitionId = resolvedModel?.Id.ToString()
+            ?? (mechanismKind is MechanismKind.Power or MechanismKind.Orb or MechanismKind.Affliction ? text.Id : null);
+        return (mechanismKind, definitionId);
+    }
+
     private void AddHoverTipMaterial(string owner, string name, string id, IEnumerable<IHoverTip> tips)
     {
         var generated = ImmutableArray.CreateBuilder<GeneratedCard>();
@@ -1436,44 +1534,17 @@ internal sealed class GameObserver(
             if (tip is not HoverTip text || string.IsNullOrEmpty(text.Title))
                 continue;
 
-            if (text.CanonicalModel is PowerModel canonicalPower)
+            var resolvedModel = ResolveHoverTipModel(text);
+            if (resolvedModel is PowerModel canonicalPower)
                 _pendingPowerRules.Add((owner, canonicalPower.GetType(), text.Title));
-            else if (text.CanonicalModel is EnchantmentModel canonicalEnchantment)
+            else if (resolvedModel is EnchantmentModel canonicalEnchantment)
                 AddEnchantmentMechanism(owner, canonicalEnchantment, text.Title);
-            else if (text.CanonicalModel is AfflictionModel canonicalAffliction
-                && ModifierMechanismReader.ReadAffliction(canonicalAffliction, gameLanguage) is { } tipAffRule)
-            {
-                _mechanisms.Add(new MechanismView(
-                    MechanismKind.Other,
-                    canonicalAffliction.Id.ToString(),
-                    text.Title,
-                    tipAffRule,
-                    owner));
-            }
-            else if (text.CanonicalModel is OrbModel canonicalOrb
-                && ModifierMechanismReader.ReadOrb(canonicalOrb, gameLanguage) is { } tipOrbRule)
-            {
-                _mechanisms.Add(new MechanismView(
-                    MechanismKind.Other,
-                    canonicalOrb.Id.ToString(),
-                    text.Title,
-                    tipOrbRule,
-                    owner));
-            }
+            else if (resolvedModel is AfflictionModel canonicalAffliction)
+                AddAfflictionMechanism(owner, canonicalAffliction, text.Title);
+            else if (resolvedModel is OrbModel canonicalOrb)
+                AddOrbMechanism(owner, canonicalOrb, text.Title);
 
-            var mechanismKind = text.CanonicalModel switch
-            {
-                PowerModel => MechanismKind.Power,
-                OrbModel => MechanismKind.Orb,
-                EnchantmentModel => MechanismKind.Enchantment,
-                AfflictionModel => MechanismKind.Affliction,
-                RelicModel => MechanismKind.Relic,
-                PotionModel => MechanismKind.Potion,
-                _ when text.Id is { } tipId && tipId.StartsWith("POWER.", StringComparison.Ordinal) => MechanismKind.Power,
-                _ => MechanismKind.Keyword,
-            };
-            var definitionId = text.CanonicalModel?.Id.ToString()
-                ?? (mechanismKind == MechanismKind.Power ? text.Id : null);
+            var (mechanismKind, definitionId) = ClassifyHoverTip(text, resolvedModel);
             _mechanisms.Add(new MechanismView(
                 mechanismKind,
                 definitionId,
