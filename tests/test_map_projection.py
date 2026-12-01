@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from pydantic import MISSING
 from test_mod_client import COMBAT
 
@@ -118,6 +119,31 @@ def test_combat_progress_receives_remaining_stretch_rooms_and_native_boss_count(
     rendered = json.loads(context.model_input()[-1].text)["observation"]["progress"]
     assert rendered["route"] == ["RB"] and rendered["bosses_left"] == 2
     assert planned_route(public_map, progress, None) is MISSING
+
+
+@pytest.mark.parametrize(
+    ("room", "bosses_left", "published", "shows_sequence"),
+    [("boss", 2, 2, True), ("boss", 1, 2, False), ("elite", 2, 2, False), ("boss", 2, 1, False)],
+)
+def test_combat_shows_the_public_boss_sequence_when_another_follows(
+    room: str, bosses_left: int, published: int, shows_sequence: bool
+) -> None:
+    payload = json.loads(COMBAT)
+    bosses = [
+        {"name": "女王", "definition_id": "ENCOUNTER.QUEEN_BOSS"},
+        {"name": "实验体", "definition_id": "ENCOUNTER.TEST_SUBJECT_BOSS"},
+    ]
+    payload["map"] = {
+        "bosses": bosses[:published],
+        "nodes": [{"position": "map:4:0", "room_type": room, "children": []}],
+        "legal_destinations": [],
+    }
+    payload["state"]["progress"].update(position="map:4:0", room_type=room, bosses_left=bosses_left)
+    context = Context(DecisionOwner.COMBAT, minimal=True)
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(payload)))
+    progress = json.loads(context.model_input()[-1].text)["observation"]["progress"]
+
+    assert progress.get("boss") == (bosses if shows_sequence else None)
 
 
 def test_reachable_room_summary_counts_ahead_rooms_and_handles_post_boss() -> None:

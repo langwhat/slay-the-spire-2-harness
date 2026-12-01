@@ -140,6 +140,13 @@ def test_combat_guidance_uses_current_public_objects_without_skill_navigation(
                 execution, documents, MaterialRole.COMBAT, observation, ()
             )
             assert tuple(document.id for document in found) == expected
+            value["state"]["progress"].update(room_type="boss", bosses_left=2)
+            value["map"]["bosses"].insert(0, value["encounter"])
+            first_boss = native.Observation.model_validate_json(json.dumps(value))
+            boss_guidance = await entry_materials(
+                execution, documents, MaterialRole.COMBAT, first_boss, ()
+            )
+            assert {document.id for document in boss_guidance} == {*expected, "ENCOUNTER.BOSS"}
             assert (await documents.read(SkillRead("run-only"))).text.body == run_only.read_text()
             assert "run-only" in {
                 document.id

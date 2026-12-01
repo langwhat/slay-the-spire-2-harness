@@ -103,7 +103,7 @@ Keep a limited resource for its actual later use, not for its scarcity. Two card
 - How many times can its effect contribute during the enemies' actual attacks and quiet turns?
 - What specific later fight justifies keeping it, and what HP or slot does keeping it cost now?
 
-Use a potion where it changes the outcome most: a kill that cancels an attack, a turn that would cost much HP, a setup turn made safe, or a risk of death. Earlier lethal and HP saved can justify use before HP becomes critical. Run's potion reservations are plans, not rules.
+Use a potion where it changes the outcome most: a kill that cancels an attack, a turn that would cost much HP, a setup turn made safe, or a risk of death. Earlier lethal and HP saved can justify use before HP becomes critical. In the first of two consecutive Boss fights, favor keeping the potion if cards and relics can win with manageable HP loss, even when using it would finish the fight a turn sooner. Run's potion reservations are plans, not rules.
 
 ## Before a random action or an optional extra turn
 

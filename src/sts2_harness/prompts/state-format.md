@@ -18,7 +18,7 @@ An enemy's `next_move_id` identifies its public next move in mechanism rules. Us
 
 A tool result gives `outcome` and changed sections. completed: done. rejected: nothing happened. stopped: the listed steps ran and the rest did not. unknown: it may have happened, so read the state before acting again. failed: a read failed. Continue from the returned state and never repeat completed steps.
 
-`progress.acts` is the number of acts in the run. `progress.bosses_left` counts the Boss fights this act still requires, including the current one. In battle, `progress.route` lists the remaining planned rooms after this room as strings grouped by stretch, when one remaining route is known. A plan may end before the Boss. The room codes are M (Monster), E (Elite), R (rest site), $ (shop), T (treasure), ? (unknown), B (Boss), and A (Ancient). `run_rules` supplies the current ascension level and the localized rules in force.
+`progress.acts` is the number of acts in the run. `progress.bosses_left` counts the Boss fights this act still requires, including the current one. During a Boss fight with another Boss to follow, `progress.boss` lists the known encounters in fight order, starting with the current Boss. `player.empty_potion_slot_count` gives the number of free potion slots. In battle, `progress.route` lists the remaining planned rooms after this room as strings grouped by stretch, when one remaining route is known. A plan may end before the Boss. The room codes are M (Monster), E (Elite), R (rest site), $ (shop), T (treasure), ? (unknown), B (Boss), and A (Ancient). `run_rules` supplies the current ascension level and the localized rules in force.
 
 ## Deck reward fields
 

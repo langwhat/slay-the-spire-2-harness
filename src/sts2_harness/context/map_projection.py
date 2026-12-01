@@ -532,6 +532,21 @@ def upcoming_act_bosses(
     return public_map.bosses
 
 
+def combat_boss_sequence(
+    public_map: native.PublicMap | MISSING, progress: native.Progress
+) -> tuple[native.NamedDefinition, ...]:
+    """Return the current and following Bosses in fight order during a Boss sequence."""
+    remaining = progress.bosses_left
+    if (
+        progress.room_type != MapRoom.BOSS
+        or public_map is MISSING
+        or not isinstance(remaining, int)
+        or not 1 < remaining <= len(public_map.bosses)
+    ):
+        return ()
+    return public_map.bosses[-remaining:]
+
+
 def upcoming_act_elites(
     public_map: native.PublicMap | MISSING,
     progress: native.Progress,

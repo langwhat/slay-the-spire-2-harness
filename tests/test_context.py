@@ -35,7 +35,8 @@ def test_changed_hand_is_complete_and_original_history_stays_unchanged() -> None
     assert initial["hand"][1]["cost"]["energy"] == "X"
     assert "stars" not in initial["hand"][1]["cost"]
     assert initial["hand"][0]["text"] == "造成3点伤害。"
-    assert not {"gold", "potion_slot_count", "empty_potion_slot_count"} & initial["player"].keys()
+    assert initial["player"]["empty_potion_slot_count"] == 1
+    assert not {"gold", "potion_slot_count"} & initial["player"].keys()
     card = observation.objects["c1"]
     assert isinstance(card, CardEntry)
     changed = observation.model_copy(

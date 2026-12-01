@@ -8,7 +8,7 @@ from pydantic import MISSING
 
 from sts2_harness.client import ClientUnavailable
 from sts2_harness.client import models as native
-from sts2_harness.context.map_projection import upcoming_act_elites
+from sts2_harness.context.map_projection import combat_boss_sequence, upcoming_act_elites
 from sts2_harness.execution import Execution
 from sts2_harness.execution.recovery import DecisionInterrupted
 from sts2_harness.game import GameLifetimeEnded, GameReadError
@@ -252,6 +252,11 @@ def combat_subjects(
                 category=native.NativeCategory.ENCOUNTER, definition_id=encounter.definition_id
             )
         )
+    subjects.extend(
+        SubjectId(category=native.NativeCategory.ENCOUNTER, definition_id=boss.definition_id)
+        for boss in combat_boss_sequence(observation.map, state.progress)
+        if boss.definition_id is not MISSING
+    )
     refs = [
         *state.piles.hand,
         *state.piles.draw,
