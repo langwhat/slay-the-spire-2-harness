@@ -198,7 +198,7 @@ Native game information (names, descriptions, catalog entries) comes from the Mo
 
 - **Run.** When Run builds a context, it receives the configured act guidance and documents matched to the act's Boss and reachable Elite encounters.
 - **Deck.** When Deck builds a context, it receives documents matched to the act's Bosses, reachable Elites (when any Elite remains ahead), and current deck/relic/potion/candidate objects.
-- **Combat.** At the start of a battle, Combat receives battle guidance and documents matched to the encounter, cards, relics, potions, enemies, and powers in that fight.
+- **Combat.** At the start of a battle, Combat receives battle guidance and documents matched to the encounter, cards, relics, potions, enemies, and powers in that fight. If another Boss follows in the same act, Combat also receives eligible guides for the following encounters in the public Boss sequence.
 - **Later reads.** Explicit reads and newly relevant material are appended later.
 
 Each context tracks delivery on its own, so unchanged material is not sent twice. See [EXTENSIONS.md](../EXTENSIONS.md) for the provider interface and [materials.md](materials.md) for per-run document factories.

@@ -58,6 +58,33 @@ def test_changed_hand_is_complete_and_original_history_stays_unchanged() -> None
     assert context.model_input()[0].text == original
 
 
+def test_combat_reports_a_full_potion_belt_and_the_slot_freed_after_use() -> None:
+    full = json.loads(COMBAT)
+    full["state"]["player"]["empty_potion_slot_count"] = 0
+    full["state"]["potions"] = ["p1"]
+    full["objects"]["p1"] = {
+        "kind": "potion",
+        "definition_id": "POTION.BLOCK_POTION",
+        "name": "Block Potion",
+        "usable": True,
+        "needs_target": False,
+        "target_type": None,
+        "usage": None,
+    }
+    context = Context(DecisionOwner.COMBAT)
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(full)))
+    initial = json.loads(context.model_input()[-1].text)["observation"]
+    assert initial["player"]["empty_potion_slot_count"] == 0
+
+    after_use = Observation.model_validate_json(COMBAT)
+    context.append_tool_result(
+        ToolCall("inspect", "combat_inspect", "{}"), QueryToolResult(ReadCompleted(), after_use)
+    )
+    update = json.loads(context.model_input()[-1].text)["observation"]
+    assert update["potions"] == []
+    assert update["player"]["empty_potion_slot_count"] == 1
+
+
 def test_pile_membership_aggregates_without_order_or_instance_refs() -> None:
     observation = Observation.model_validate_json(COMBAT)
     state = observation.state
