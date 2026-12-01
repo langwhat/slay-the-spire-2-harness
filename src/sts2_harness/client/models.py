@@ -330,6 +330,11 @@ class PublicIntent(WireModel):
     description: str | None | MISSING = MISSING
 
 
+class FacingDirection(StrEnum):
+    LEFT = "left"
+    RIGHT = "right"
+
+
 class Player(WireModel):
     base_draw: Annotated[int, Field(ge=0)] | MISSING = MISSING
     base_energy: Annotated[int, Field(ge=0)] | MISSING = MISSING
@@ -344,6 +349,7 @@ class Player(WireModel):
     block: Annotated[int, Field(ge=0)] | None | MISSING = MISSING
     resources: Resources | MISSING = MISSING
     powers: tuple[Power, ...] | MISSING = MISSING
+    facing: FacingDirection | MISSING = MISSING
 
 
 class CombatPlayer(WireModel):
@@ -357,6 +363,7 @@ class CombatPlayer(WireModel):
     block: Annotated[int, Field(ge=0)] | None
     resources: Resources
     powers: tuple[Power, ...]
+    facing: FacingDirection | MISSING = MISSING
 
 
 class RunPlayer(WireModel):

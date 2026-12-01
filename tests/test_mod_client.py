@@ -390,3 +390,136 @@ def test_native_run_length_and_rules_survive_http_decoding(act: int) -> None:
         assert reply.observation.run_rules.ascension == 10
 
     asyncio.run(read())
+
+
+def test_combat_and_terminal_player_facing_wire_contract() -> None:
+    from pydantic import MISSING, ValidationError
+
+    from sts2_harness.client.models import (
+        CombatState,
+        FacingDirection,
+        Observation,
+        TerminalState,
+    )
+
+    combat_payload = json.loads(COMBAT)
+    omitted = Observation.model_validate_json(json.dumps(combat_payload))
+    assert isinstance(omitted.state, CombatState)
+    assert omitted.state.player.facing is MISSING
+
+    for raw, expected in (("left", FacingDirection.LEFT), ("right", FacingDirection.RIGHT)):
+        combat_payload["state"]["player"]["facing"] = raw
+        observed = Observation.model_validate_json(json.dumps(combat_payload))
+        assert isinstance(observed.state, CombatState)
+        assert observed.state.player.facing is expected
+
+        terminal_payload: dict[str, object] = {
+            **combat_payload,
+            "input_readiness": "terminal",
+            "location": {
+                **combat_payload["location"],
+                "owner": None,
+                "node_id": "terminal:1",
+            },
+            "state": {
+                "phase": "terminal",
+                "screen": "run_complete",
+                "control": "unavailable",
+                "progress": combat_payload["state"]["progress"],
+                "player": combat_payload["state"]["player"],
+                "relics": combat_payload["state"]["relics"],
+                "potions": combat_payload["state"]["potions"],
+                "actions": [],
+                "selection": None,
+                "result": "defeat",
+                "deck": combat_payload["state"]["deck"],
+            },
+        }
+        terminal = Observation.model_validate_json(json.dumps(terminal_payload))
+        assert isinstance(terminal.state, TerminalState)
+        assert terminal.state.player.facing is expected
+
+    for invalid in (None, "up", "LEFT", ""):
+        combat_payload["state"]["player"]["facing"] = invalid
+        with pytest.raises(ValidationError):
+            Observation.model_validate_json(json.dumps(combat_payload))
+
+
+def test_catalog_power_and_orb_mechanisms_decode_strictly() -> None:
+    from sts2_harness.client.models import (
+        CatalogCompleted,
+        LookupData,
+        NativeCategory,
+        OrbDefinition,
+        PowerDefinition,
+    )
+
+    payload = {
+        "status": "completed",
+        "data": {
+            "entries": [
+                {
+                    "category": "power",
+                    "definition_id": "POWER.IMPALED_POWER",
+                    "name": "Impaled",
+                    "native": {
+                        "definition_id": "POWER.IMPALED_POWER",
+                        "name": "Impaled",
+                        "text": "Impaled description.",
+                        "type": "debuff",
+                        "mechanisms": [
+                            {
+                                "kind": "power",
+                                "definition_id": "POWER.IMPALED_POWER",
+                                "name": "Impaled",
+                                "text": "Every 3 hits dislodge 1 arrow.",
+                                "owner": "catalog",
+                            }
+                        ],
+                    },
+                },
+                {
+                    "category": "orb",
+                    "definition_id": "ORB.GLASS_ORB",
+                    "name": "Glass",
+                    "native": {
+                        "definition_id": "ORB.GLASS_ORB",
+                        "name": "Glass",
+                        "text": "Glass description.",
+                        "mechanisms": [
+                            {
+                                "kind": "orb",
+                                "definition_id": "ORB.GLASS_ORB",
+                                "name": "Glass",
+                                "text": "Passive: 4, decays by 1.",
+                                "owner": "catalog",
+                            }
+                        ],
+                    },
+                },
+            ],
+            "missing_ids": [],
+        },
+    }
+
+    async def read() -> None:
+        async with ModClient(
+            "http://mod.test",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload)),
+        ) as client:
+            reply = await client.catalog(
+                LookupQuery(mode=CatalogMode.LOOKUP, ids=("POWER.IMPALED_POWER", "ORB.GLASS_ORB"))
+            )
+        assert isinstance(reply, CatalogCompleted)
+        assert isinstance(reply.data, LookupData)
+        first, second = reply.data.entries
+        assert isinstance(first, PowerDefinition)
+        assert first.category is NativeCategory.POWER
+        assert first.native.type == "debuff"
+        assert first.native.mechanisms is not MISSING
+        assert first.native.mechanisms[0].text == "Every 3 hits dislodge 1 arrow."
+        assert isinstance(second, OrbDefinition)
+        assert second.native.mechanisms is not MISSING
+        assert second.native.mechanisms[0].text == "Passive: 4, decays by 1."
+
+    asyncio.run(read())

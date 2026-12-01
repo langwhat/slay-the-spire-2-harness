@@ -223,6 +223,12 @@ public sealed record PublicIntent(string Type)
 [JsonDerivedType(typeof(RunPlayer))]
 public interface IObservedPlayer;
 
+public enum PlayerFacing
+{
+    Left,
+    Right,
+}
+
 public sealed record CombatPlayer(
     string Name,
     string DefinitionId,
@@ -233,7 +239,11 @@ public sealed record CombatPlayer(
     int EmptyPotionSlotCount,
     int Block,
     ResourceBalances Resources,
-    ImmutableArray<PublicPower> Powers) : IObservedPlayer;
+    ImmutableArray<PublicPower> Powers) : IObservedPlayer
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public PlayerFacing? Facing { get; init; }
+}
 
 public sealed record RunPlayer(
     string Name,

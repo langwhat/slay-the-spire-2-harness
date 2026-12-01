@@ -189,4 +189,73 @@ public sealed class CatalogReaderTests
             Assert.Equal(400, badCode);
         }
     }
+
+    [Fact]
+    public void PowerAndOrbCatalogContract_SerializesCategoryTypeAndOptionalMechanisms()
+    {
+        var powerMechanism = new MechanismView(MechanismKind.Power, "POWER.IMPALED_POWER", "Impaled", "Every 3 hits dislodge 1 arrow.", "catalog");
+        var orbMechanism = new MechanismView(MechanismKind.Orb, "ORB.GLASS_ORB", "Glass", "Passive: 4, decays by 1. Evoke: 2x passive.", "catalog");
+        var power = new NativePower("POWER.IMPALED_POWER", "Impaled", "Impaled description.", "debuff")
+        {
+            Mechanisms = [powerMechanism],
+        };
+        var orb = new NativeOrb("ORB.GLASS_ORB", "Glass", "Glass description.")
+        {
+            Mechanisms = [orbMechanism],
+        };
+        var publication = new CatalogPublication(
+            new CatalogData(
+                [CatalogCategory.Card, CatalogCategory.Relic, CatalogCategory.Potion, CatalogCategory.Power, CatalogCategory.Orb],
+                new CardFilterCatalog([], [], [], [])),
+            [
+                new CatalogRecord(CatalogCategory.Power, power.DefinitionId, power.Name, power.Text, () => new PowerDefinition(power.DefinitionId, power.Name, power)),
+                new CatalogRecord(CatalogCategory.Orb, orb.DefinitionId, orb.Name, orb.Text, () => new OrbDefinition(orb.DefinitionId, orb.Name, orb)),
+            ]);
+
+        var (searchCode, searchJson) = CatalogReader.Read(
+            "{\"mode\":\"search\",\"category\":\"power\",\"text\":\"Impaled\"}",
+            () => publication,
+            "eng");
+        Assert.Equal(200, searchCode);
+        using var searchDoc = JsonDocument.Parse(searchJson);
+        Assert.Equal("completed", searchDoc.RootElement.GetProperty("status").GetString());
+        Assert.Equal("power", searchDoc.RootElement.GetProperty("data").GetProperty("matches")[0].GetProperty("category").GetString());
+
+        var (lookupCode, lookupJson) = CatalogReader.Read(
+            "{\"mode\":\"lookup\",\"ids\":[\"POWER.IMPALED_POWER\",\"ORB.GLASS_ORB\"]}",
+            () => publication,
+            "eng");
+        Assert.Equal(200, lookupCode);
+        using var lookupDoc = JsonDocument.Parse(lookupJson);
+        var entries = lookupDoc.RootElement.GetProperty("data").GetProperty("entries");
+        Assert.Equal("power", entries[0].GetProperty("category").GetString());
+        Assert.Equal("debuff", entries[0].GetProperty("native").GetProperty("type").GetString());
+        Assert.Equal(1, entries[0].GetProperty("native").GetProperty("mechanisms").GetArrayLength());
+        Assert.Equal("orb", entries[1].GetProperty("category").GetString());
+        Assert.Equal(1, entries[1].GetProperty("native").GetProperty("mechanisms").GetArrayLength());
+    }
+
+    [Fact]
+    public void CombatPlayerFacing_OmitsWhenNullAndSerializesSnakeCaseWhenPresent()
+    {
+        var basePlayer = new CombatPlayer(
+            "Ironclad",
+            "CHARACTER.IRONCLAD",
+            80,
+            80,
+            99,
+            3,
+            3,
+            0,
+            new ResourceBalances(3, 3),
+            []);
+        using var omittedDoc = JsonDocument.Parse(Sts2Mod.Core.Transport.JsonContract.Serialize(basePlayer));
+        Assert.False(omittedDoc.RootElement.TryGetProperty("facing", out _));
+
+        using var leftDoc = JsonDocument.Parse(Sts2Mod.Core.Transport.JsonContract.Serialize(basePlayer with { Facing = PlayerFacing.Left }));
+        Assert.Equal("left", leftDoc.RootElement.GetProperty("facing").GetString());
+
+        using var rightDoc = JsonDocument.Parse(Sts2Mod.Core.Transport.JsonContract.Serialize(basePlayer with { Facing = PlayerFacing.Right }));
+        Assert.Equal("right", rightDoc.RootElement.GetProperty("facing").GetString());
+    }
 }

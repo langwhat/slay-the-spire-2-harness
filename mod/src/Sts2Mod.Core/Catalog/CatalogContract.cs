@@ -16,6 +16,7 @@ public enum CatalogCategory
     Card,
     Relic,
     Potion,
+    Power,
     Orb,
 }
 
@@ -74,11 +75,26 @@ public sealed record NativePotion(
     string? TargetType,
     string? Usage);
 
-public sealed record NativeOrb(string DefinitionId, string Name, string? Text);
+public sealed record NativePower(
+    string DefinitionId,
+    string Name,
+    string? Text,
+    string? Type)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImmutableArray<MechanismView>? Mechanisms { get; init; }
+}
+
+public sealed record NativeOrb(string DefinitionId, string Name, string? Text)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImmutableArray<MechanismView>? Mechanisms { get; init; }
+}
 
 [JsonDerivedType(typeof(CardDefinition))]
 [JsonDerivedType(typeof(RelicDefinition))]
 [JsonDerivedType(typeof(PotionDefinition))]
+[JsonDerivedType(typeof(PowerDefinition))]
 [JsonDerivedType(typeof(OrbDefinition))]
 public abstract record NativeDefinition(string DefinitionId, string Name)
 {
@@ -111,6 +127,15 @@ public sealed record PotionDefinition(
     NativePotion Native) : NativeDefinition(DefinitionId, Name)
 {
     public override CatalogCategory Category => CatalogCategory.Potion;
+    [JsonIgnore] public override string? BaseText => Native.Text;
+}
+
+public sealed record PowerDefinition(
+    string DefinitionId,
+    string Name,
+    NativePower Native) : NativeDefinition(DefinitionId, Name)
+{
+    public override CatalogCategory Category => CatalogCategory.Power;
     [JsonIgnore] public override string? BaseText => Native.Text;
 }
 
