@@ -512,6 +512,8 @@ def project_map(
 
 
 def is_post_boss(progress: native.Progress, public_map: native.PublicMap | MISSING) -> bool:
+    if isinstance(progress.bosses_left, int):
+        return progress.bosses_left == 0
     return (
         progress.room_type == MapRoom.BOSS
         and public_map is not MISSING
@@ -525,26 +527,18 @@ def is_post_boss(progress: native.Progress, public_map: native.PublicMap | MISSI
 def upcoming_act_bosses(
     public_map: native.PublicMap | MISSING, progress: native.Progress
 ) -> tuple[native.NamedDefinition, ...]:
-    if public_map is MISSING or is_post_boss(progress, public_map) or progress.bosses_left == 0:
+    if public_map is MISSING or not public_map.bosses:
         return ()
-    if isinstance(progress.bosses_left, int) and progress.bosses_left > 0:
-        return public_map.bosses[-progress.bosses_left :]
-    return public_map.bosses
-
-
-def combat_boss_sequence(
-    public_map: native.PublicMap | MISSING, progress: native.Progress
-) -> tuple[native.NamedDefinition, ...]:
-    """Return the current and following Bosses in fight order during a Boss sequence."""
     remaining = progress.bosses_left
-    if (
-        progress.room_type != MapRoom.BOSS
-        or public_map is MISSING
-        or not isinstance(remaining, int)
-        or not 1 < remaining <= len(public_map.bosses)
-    ):
+    if isinstance(remaining, int):
+        if remaining == 0:
+            return ()
+        if remaining <= len(public_map.bosses):
+            return public_map.bosses[-remaining:]
+        return public_map.bosses
+    if is_post_boss(progress, public_map):
         return ()
-    return public_map.bosses[-remaining:]
+    return public_map.bosses
 
 
 def upcoming_act_elites(
@@ -556,8 +550,8 @@ def upcoming_act_elites(
         public_map is MISSING
         or public_map.elite_pool is MISSING
         or not public_map.elite_pool
+        or progress.room_type == MapRoom.BOSS
         or is_post_boss(progress, public_map)
-        or progress.bosses_left == 0
     ):
         return ()
     nodes = {node.position: node for node in public_map.nodes}
@@ -598,8 +592,8 @@ def reachable_room_summary(
     if (
         public_map is MISSING
         or not public_map.nodes
+        or progress.room_type == MapRoom.BOSS
         or is_post_boss(progress, public_map)
-        or progress.bosses_left == 0
     ):
         return MISSING
     nodes = {node.position: node for node in public_map.nodes}

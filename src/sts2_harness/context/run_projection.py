@@ -11,7 +11,6 @@ from sts2_harness.card_projection import DEFAULT_FALSE_CARD_FLAGS, card_rules, u
 from sts2_harness.client import models as native
 from sts2_harness.context.map_projection import (
     MapUnavailable,
-    combat_boss_sequence,
     is_post_boss,
     planned_route,
     project_map,
@@ -415,7 +414,7 @@ class RunDelivery:
             for name in ("gold", "potion_slot_count", "base_orb_slots"):
                 player.pop(name, None)
         if self.role is native.DecisionOwner.COMBAT and isinstance(state, native.CombatState):
-            if bosses := combat_boss_sequence(source.map, state.progress):
+            if bosses := upcoming_act_bosses(source.map, state.progress):
                 progress = sections["progress"]
                 assert isinstance(progress, dict)
                 progress["boss"] = [_json(boss) for boss in bosses]

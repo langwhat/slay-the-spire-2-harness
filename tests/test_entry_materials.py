@@ -790,3 +790,109 @@ def test_run_projection_marks_ancient_relic_option_definition_as_relic() -> None
     assert projected.defs is not MISSING
     choker = next(d for d in projected.defs if d.get("id") == "RELIC.VELVET_CHOKER")
     assert choker["type"] == native.ObjectKind.RELIC
+
+
+def test_combat_boss_guide_delivery_is_gated_to_boss_rooms(tmp_path: Path) -> None:
+    from sts2_harness.entry_materials import combat_subjects
+
+    def doc(identity: str) -> DocumentSource:
+        path = tmp_path / f"{identity}.md"
+        path.write_text(f"Guide for {identity}.", encoding="utf-8")
+        return DocumentSource(
+            identity,
+            identity,
+            "Encounter guide",
+            path,
+            subjects=(SubjectId(category=native.NativeCategory.ENCOUNTER, definition_id=identity),),
+        )
+
+    documents = ObjectDocuments(
+        (
+            doc("ENCOUNTER.MONSTER"),
+            doc("ENCOUNTER.ELITE"),
+            doc("ENCOUNTER.BOSS_ONE"),
+            doc("ENCOUNTER.BOSS_TWO"),
+        )
+    )
+    boss_one = {"name": "Boss One", "definition_id": "ENCOUNTER.BOSS_ONE"}
+    boss_two = {"name": "Boss Two", "definition_id": "ENCOUNTER.BOSS_TWO"}
+
+    def combat_obs(
+        room: str,
+        bosses_left: int,
+        encounter_id: str,
+        bosses: list[dict[str, str]],
+    ) -> native.Observation:
+        payload = json.loads(COMBAT)
+        payload["encounter"] = {"name": encounter_id, "definition_id": encounter_id}
+        payload["map"] = {
+            "bosses": bosses,
+            "nodes": [{"position": "map:4:0", "room_type": room, "children": []}],
+            "legal_destinations": [],
+        }
+        payload["state"]["progress"].update(
+            act=3, position="map:4:0", room_type=room, bosses_left=bosses_left
+        )
+        return native.Observation.model_validate_json(json.dumps(payload))
+
+    def unexpected(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("Combat guidance must use the current publication.")
+
+    async def scenario() -> None:
+        async with ModClient("http://mod", transport=httpx.MockTransport(unexpected)) as client:
+            execution = Execution(
+                LiveGame(client, namespace="boss-gate", game_instance_id="game", run_id="run"),
+                game_instance_id="game",
+                run_id="run",
+            )
+
+            # Monster and Elite fights must NOT inject Boss guides even when bosses are known.
+            monster = combat_obs("monster", 2, "ENCOUNTER.MONSTER", [boss_one, boss_two])
+            monster_docs = await entry_materials(
+                execution, documents, MaterialRole.COMBAT, monster, ()
+            )
+            assert [item.id for item in monster_docs] == ["ENCOUNTER.MONSTER"]
+
+            elite = combat_obs("elite", 2, "ENCOUNTER.ELITE", [boss_one, boss_two])
+            elite_docs = await entry_materials(execution, documents, MaterialRole.COMBAT, elite, ())
+            assert [item.id for item in elite_docs] == ["ENCOUNTER.ELITE"]
+
+            # Act 3 Boss 1 of 2 injects both remaining Bosses in fight order, deduplicating Boss 1.
+            boss_first = combat_obs("boss", 2, "ENCOUNTER.BOSS_ONE", [boss_one, boss_two])
+            first_subjects = [
+                subject.definition_id
+                for subject in combat_subjects(boss_first, native.DecisionOwner.COMBAT)
+                if subject.category == native.NativeCategory.ENCOUNTER
+            ]
+            assert first_subjects == ["ENCOUNTER.BOSS_ONE", "ENCOUNTER.BOSS_TWO"]
+            first_docs = await entry_materials(
+                execution, documents, MaterialRole.COMBAT, boss_first, ()
+            )
+            assert [item.id for item in first_docs] == [
+                "ENCOUNTER.BOSS_ONE",
+                "ENCOUNTER.BOSS_TWO",
+            ]
+
+            # Act 3 Boss 2 of 2 injects only Boss 2, not already-defeated Boss 1.
+            boss_second = combat_obs("boss", 1, "ENCOUNTER.BOSS_TWO", [boss_one, boss_two])
+            second_subjects = [
+                subject.definition_id
+                for subject in combat_subjects(boss_second, native.DecisionOwner.COMBAT)
+                if subject.category == native.NativeCategory.ENCOUNTER
+            ]
+            assert second_subjects == ["ENCOUNTER.BOSS_TWO"]
+            second_docs = await entry_materials(
+                execution, documents, MaterialRole.COMBAT, boss_second, ()
+            )
+            assert [item.id for item in second_docs] == ["ENCOUNTER.BOSS_TWO"]
+
+            # Single-Boss fight deduplicates current encounter with upcoming Boss.
+            single_boss = combat_obs("boss", 1, "ENCOUNTER.BOSS_ONE", [boss_one])
+            single_subjects = [
+                subject.definition_id
+                for subject in combat_subjects(single_boss, native.DecisionOwner.COMBAT)
+                if subject.category == native.NativeCategory.ENCOUNTER
+            ]
+            assert single_subjects == ["ENCOUNTER.BOSS_ONE"]
+
+    asyncio.run(scenario())

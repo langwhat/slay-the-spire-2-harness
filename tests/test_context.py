@@ -1700,3 +1700,132 @@ def test_deck_receives_elites_fought_and_reachable_ahead_when_route_plan_is_abse
     ctx_unknown.append_task(RunActInput(), deck_view)
     progress_unknown = json.loads(ctx_unknown.model_input()[-1].text)["observation"]["progress"]
     assert "elites_fought" not in progress_unknown
+
+
+def test_player_facing_projects_in_combat_and_terminal_without_leaking_to_run() -> None:
+    from sts2_harness.client.models import FacingDirection, TerminalState
+
+    def combat_with_facing(facing: str | None, turn: int = 1) -> Observation:
+        payload = json.loads(COMBAT)
+        payload["state"]["turn"] = turn
+        if facing is not None:
+            payload["state"]["player"]["facing"] = facing
+        else:
+            payload["state"]["player"].pop("facing", None)
+        return Observation.model_validate_json(json.dumps(payload))
+
+    # Absent (MISSING) when Surrounded is not active, including legacy recordings.
+    omitted_obs = combat_with_facing(None, turn=1)
+    combat_ctx = Context(DecisionOwner.COMBAT, minimal=True)
+    combat_ctx.append_task(CombatActInput(), omitted_obs)
+    first_player = json.loads(combat_ctx.model_input()[-1].text)["observation"]["player"]
+    assert "facing" not in first_player
+
+    # Present when facing="left", and updated cleanly in turn deltas when facing flips to "right".
+    left_obs = combat_with_facing(FacingDirection.LEFT, turn=2)
+    combat_ctx.append_task(CombatActInput(), left_obs)
+    second_obs = json.loads(combat_ctx.model_input()[-1].text)["observation"]
+    assert second_obs["player"]["facing"] == "left"
+
+    right_obs = combat_with_facing(FacingDirection.RIGHT, turn=3)
+    combat_ctx.append_task(CombatActInput(), right_obs)
+    third_obs = json.loads(combat_ctx.model_input()[-1].text)["observation"]
+    assert third_obs["player"]["facing"] == "right"
+
+    # When facing disappears (Surrounded ends), updated player section omits facing.
+    cleared_obs = combat_with_facing(None, turn=4)
+    combat_ctx.append_task(CombatActInput(), cleared_obs)
+    fourth_obs = json.loads(combat_ctx.model_input()[-1].text)["observation"]
+    assert "facing" not in fourth_obs["player"]
+
+    # Run viewing a CombatState or TerminalState never receives combat-only facing.
+    run_ctx = Context(DecisionOwner.RUN, minimal=True)
+    run_ctx.append_task(RunActInput(), left_obs)
+    run_combat_player = json.loads(run_ctx.model_input()[-1].text)["observation"]["player"]
+    assert "facing" not in run_combat_player
+
+    terminal_payload = json.loads(COMBAT)
+    terminal_payload["input_readiness"] = "terminal"
+    terminal_payload["location"] = {
+        **terminal_payload["location"],
+        "owner": None,
+        "node_id": "terminal:1",
+    }
+    terminal_payload["state"] = {
+        "phase": "terminal",
+        "screen": "run_complete",
+        "control": "unavailable",
+        "progress": terminal_payload["state"]["progress"],
+        "player": {**terminal_payload["state"]["player"], "facing": "left"},
+        "relics": [],
+        "potions": [],
+        "actions": [],
+        "selection": None,
+        "result": "defeat",
+        "deck": [],
+        "last_observed_turn": 3,
+    }
+    terminal_with_facing = Observation.model_validate_json(json.dumps(terminal_payload))
+    assert isinstance(terminal_with_facing.state, TerminalState)
+    assert terminal_with_facing.state.player.facing is FacingDirection.LEFT
+
+    # Combat retains facing on TerminalState when present; Run strips it via _run_player.
+    combat_term_ctx = Context(DecisionOwner.COMBAT, minimal=True)
+    combat_term_ctx.append_task(CombatActInput(), terminal_with_facing)
+    combat_term_player = json.loads(combat_term_ctx.model_input()[-1].text)["observation"]["player"]
+    assert combat_term_player["facing"] == "left"
+
+    run_term_ctx = Context(DecisionOwner.RUN, minimal=True)
+    run_term_ctx.append_task(RunActInput(), terminal_with_facing)
+    run_term_player = json.loads(run_term_ctx.model_input()[-1].text)["observation"]["player"]
+    assert "facing" not in run_term_player
+
+    # Legacy TerminalState without facing still decodes and projects cleanly without facing.
+    terminal_payload["state"]["player"].pop("facing")
+    legacy_terminal = Observation.model_validate_json(json.dumps(terminal_payload))
+    legacy_ctx = Context(DecisionOwner.COMBAT, minimal=True)
+    legacy_ctx.append_task(CombatActInput(), legacy_terminal)
+    legacy_player = json.loads(legacy_ctx.model_input()[-1].text)["observation"]["player"]
+    assert "facing" not in legacy_player
+
+
+def test_deck_between_chained_bosses_keeps_remaining_boss_and_omits_elites_and_reachable() -> None:
+    from sts2_harness.client.models import PublicMap
+    from sts2_harness.deck import deck_context, deck_observation
+    from sts2_harness.prompts import PackagedPrompts
+
+    base = Observation.model_validate_json(RUN)
+    assert isinstance(base.state, RunState)
+    public_map = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"},'
+        '{"name":"实验体","definition_id":"ENCOUNTER.TEST_SUBJECT_BOSS"}],'
+        '"elite_pool":[{"name":"精英","definition_id":"ENCOUNTER.ELITE"}],'
+        '"nodes":['
+        '{"position":"map:0:0","room_type":"elite","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":[]}'
+    )
+    between_bosses = base.model_copy(
+        update={
+            "map": public_map,
+            "state": base.state.model_copy(
+                update={
+                    "progress": base.state.progress.model_copy(
+                        update={
+                            "act": 3,
+                            "position": "map:1:0",
+                            "room_type": "boss",
+                            "bosses_left": 1,
+                        }
+                    )
+                }
+            ),
+        }
+    )
+    deck_view = deck_observation(between_bosses, ())
+    ctx = deck_context(PackagedPrompts(), (), deck_view, minimal=False)
+    ctx.append_task(RunActInput(), deck_view)
+    progress = json.loads(ctx.model_input()[-1].text)["observation"]["progress"]
+    assert progress["boss"] == [{"name": "实验体", "definition_id": "ENCOUNTER.TEST_SUBJECT_BOSS"}]
+    assert "elite_pool" not in progress
+    assert "reachable_ahead" not in progress

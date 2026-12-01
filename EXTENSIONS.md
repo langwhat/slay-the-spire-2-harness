@@ -51,7 +51,7 @@ Within an act, new or changed applicable documents are appended incrementally be
 
 **Combat context.** When a battle starts, the core reads the configured battle guidance IDs. It also looks up the encounter, every card in every pile, relics, potions, all enemies (including inactive ones), player, enemy, and ally powers, and orbs. Selection candidates are included when Combat owns the menu. New or changed battle objects can bring in more material before a later model request. If a referenced object cannot be read, that is a loading failure; the guidance is not silently skipped.
 
-When another Boss follows in the same act, Combat also looks up the following encounter IDs from the remaining Boss sequence shown on the map. A matching guide is delivered automatically when its `auto_roles` includes Combat.
+In a Boss room (`progress.room_type == "boss"`), Combat also looks up all remaining known Boss encounter IDs from the act map in fight order (deduplicated with the current encounter), so chained Boss fights receive eligible guides for both the current and following Bosses while Monster and Elite fights do not receive Boss guides. A matching guide is delivered automatically when its `auto_roles` includes Combat.
 
 **Delivery rules.**
 

@@ -8,9 +8,12 @@ from sts2_harness.client.models import CombatState, DecisionOwner, Observation, 
 from sts2_harness.context import CombatActInput, Context
 from sts2_harness.context.map_projection import (
     ReachableSummary,
+    is_post_boss,
     planned_route,
     project_map,
     reachable_room_summary,
+    upcoming_act_bosses,
+    upcoming_act_elites,
 )
 from sts2_harness.route_plan import Edge, RoutePlan
 
@@ -122,11 +125,38 @@ def test_combat_progress_receives_remaining_stretch_rooms_and_native_boss_count(
 
 
 @pytest.mark.parametrize(
-    ("room", "bosses_left", "published", "shows_sequence"),
-    [("boss", 2, 2, True), ("boss", 1, 2, False), ("elite", 2, 2, False), ("boss", 2, 1, False)],
+    ("act", "room", "bosses_left", "published", "expected_indices"),
+    [
+        # Act 1 single boss: monster, elite, and active boss all show the Act 1 Boss.
+        (1, "monster", 1, 1, (0,)),
+        (1, "elite", 1, 1, (0,)),
+        (1, "boss", 1, 1, (0,)),
+        # Act 2 single boss: monster, elite, and active boss all show the Act 2 Boss.
+        (2, "monster", 1, 1, (0,)),
+        (2, "elite", 1, 1, (0,)),
+        (2, "boss", 1, 1, (0,)),
+        # Act 3 double boss: monster, elite, Boss 1 of 2, and Boss 2 of 2.
+        (3, "monster", 2, 2, (0, 1)),
+        (3, "elite", 2, 2, (0, 1)),
+        (3, "boss", 2, 2, (0, 1)),
+        (3, "boss", 1, 2, (1,)),
+        # Partial publication (len(bosses) < bosses_left) preserves known Bosses safely.
+        (3, "boss", 2, 1, (0,)),
+        (3, "monster", 2, 0, ()),
+        # Post-Boss (bosses_left == 0) omits progress.boss.
+        (1, "boss", 0, 1, ()),
+        (3, "boss", 0, 2, ()),
+        # Legacy recordings without bosses_left fall back to the terminal Boss-node heuristic.
+        (1, "monster", None, 1, (0,)),
+        (1, "boss", None, 1, ()),
+    ],
 )
-def test_combat_shows_the_public_boss_sequence_when_another_follows(
-    room: str, bosses_left: int, published: int, shows_sequence: bool
+def test_combat_progress_boss_unified_across_acts_rooms_and_edge_cases(
+    act: int,
+    room: str,
+    bosses_left: int | None,
+    published: int,
+    expected_indices: tuple[int, ...],
 ) -> None:
     payload = json.loads(COMBAT)
     bosses = [
@@ -138,12 +168,93 @@ def test_combat_shows_the_public_boss_sequence_when_another_follows(
         "nodes": [{"position": "map:4:0", "room_type": room, "children": []}],
         "legal_destinations": [],
     }
-    payload["state"]["progress"].update(position="map:4:0", room_type=room, bosses_left=bosses_left)
+    payload["state"]["progress"].update(act=act, position="map:4:0", room_type=room)
+    if bosses_left is None:
+        payload["state"]["progress"].pop("bosses_left", None)
+    else:
+        payload["state"]["progress"]["bosses_left"] = bosses_left
     context = Context(DecisionOwner.COMBAT, minimal=True)
     context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(payload)))
     progress = json.loads(context.model_input()[-1].text)["observation"]["progress"]
 
-    assert progress.get("boss") == (bosses if shows_sequence else None)
+    expected = [bosses[index] for index in expected_indices] or None
+    assert progress.get("boss") == expected
+
+
+def test_combat_progress_boss_omitted_when_map_is_missing() -> None:
+    payload = json.loads(COMBAT)
+    payload.pop("map", None)
+    payload["state"]["progress"].update(act=3, position="map:4:0", room_type="boss", bosses_left=2)
+    context = Context(DecisionOwner.COMBAT, minimal=True)
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(payload)))
+    progress = json.loads(context.model_input()[-1].text)["observation"]["progress"]
+
+    assert "boss" not in progress
+
+
+def test_is_post_boss_and_upcoming_helpers_handle_active_boss_and_legacy_fallbacks() -> None:
+    public_map = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"},'
+        '{"name":"实验体","definition_id":"ENCOUNTER.TEST_SUBJECT_BOSS"}],'
+        '"elite_pool":[{"name":"精英","definition_id":"ENCOUNTER.ELITE"}],'
+        '"nodes":['
+        '{"position":"map:0:0","room_type":"monster","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"elite","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":[]}'
+    )
+
+    # Active Boss 1 of 2 on terminal Boss node: not post-boss, both bosses upcoming,
+    # and no elites or reachable rooms ahead.
+    boss_one = Progress(
+        acts=3, act=3, floor=48, position="map:2:0", room_type="boss", bosses_left=2
+    )
+    assert is_post_boss(boss_one, public_map) is False
+    assert [boss.definition_id for boss in upcoming_act_bosses(public_map, boss_one)] == [
+        "ENCOUNTER.QUEEN_BOSS",
+        "ENCOUNTER.TEST_SUBJECT_BOSS",
+    ]
+    assert upcoming_act_elites(public_map, boss_one) == ()
+    assert reachable_room_summary(public_map, boss_one) is MISSING
+
+    # Active Boss 2 of 2 (even with position=None): only Boss 2 remains, no elites/rooms leak.
+    boss_two = Progress(acts=3, act=3, floor=49, position=None, room_type="boss", bosses_left=1)
+    assert is_post_boss(boss_two, public_map) is False
+    assert [boss.definition_id for boss in upcoming_act_bosses(public_map, boss_two)] == [
+        "ENCOUNTER.TEST_SUBJECT_BOSS"
+    ]
+    assert upcoming_act_elites(public_map, boss_two) == ()
+    assert reachable_room_summary(public_map, boss_two) is MISSING
+
+    # Partial boss publication (bosses_left > len(bosses)) returns known Bosses safely.
+    partial_map = public_map.model_copy(update={"bosses": public_map.bosses[:1]})
+    assert [boss.definition_id for boss in upcoming_act_bosses(partial_map, boss_one)] == [
+        "ENCOUNTER.QUEEN_BOSS"
+    ]
+
+    # Post-Boss (bosses_left == 0) in Boss room or epilogue Event room.
+    post_boss = Progress(
+        acts=3, act=3, floor=49, position="map:2:0", room_type="boss", bosses_left=0
+    )
+    post_epilogue = Progress(
+        acts=3, act=3, floor=50, position="map:2:0", room_type="event", bosses_left=0
+    )
+    assert is_post_boss(post_boss, public_map) is True
+    assert is_post_boss(post_epilogue, public_map) is True
+    assert upcoming_act_bosses(public_map, post_boss) == ()
+    assert upcoming_act_bosses(public_map, post_epilogue) == ()
+    assert upcoming_act_bosses(MISSING, boss_one) == ()
+
+    # Legacy recordings without bosses_left fall back to the map-node heuristic.
+    legacy_boss = Progress(acts=3, act=1, floor=16, position="map:2:0", room_type="boss")
+    legacy_monster = Progress(acts=3, act=1, floor=1, position="map:0:0", room_type="monster")
+    assert is_post_boss(legacy_boss, public_map) is True
+    assert upcoming_act_bosses(public_map, legacy_boss) == ()
+    assert is_post_boss(legacy_monster, public_map) is False
+    assert [boss.definition_id for boss in upcoming_act_bosses(public_map, legacy_monster)] == [
+        "ENCOUNTER.QUEEN_BOSS",
+        "ENCOUNTER.TEST_SUBJECT_BOSS",
+    ]
 
 
 def test_reachable_room_summary_counts_ahead_rooms_and_handles_post_boss() -> None:
