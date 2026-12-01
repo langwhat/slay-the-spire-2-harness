@@ -309,6 +309,32 @@ public sealed class ObservationTests
         Assert.Equal(2, terminalView.Enemies!.Value.Length);
         Assert.Equal(new[] { "card:1:1" }, terminalView.Deck.ToArray());
 
+        var omittedJson = ObservationReader.Read(terminalCombat);
+        using var omittedDoc = JsonDocument.Parse(omittedJson);
+        Assert.False(omittedDoc.RootElement.GetProperty("observation").GetProperty("state").GetProperty("player").TryGetProperty("facing", out _));
+
+        var combatCompleted = Assert.IsType<CompletedStateRead>(combat.Reply);
+        var combatState = Assert.IsType<CombatStateView>(combatCompleted.Observation.State);
+        var surroundedCombat = combat with
+        {
+            Reply = combatCompleted with
+            {
+                Observation = combatCompleted.Observation with
+                {
+                    State = combatState with
+                    {
+                        Player = combatState.Player with { Facing = PlayerFacing.Left },
+                    },
+                },
+            },
+        };
+        var terminalSurrounded = TerminalObservation.Create(surroundedCombat, RunResult.Defeat, new ObservationStamp("game-1", 15));
+        var facingJson = ObservationReader.Read(terminalSurrounded);
+        using var facingDoc = JsonDocument.Parse(facingJson);
+        Assert.Equal(
+            "left",
+            facingDoc.RootElement.GetProperty("observation").GetProperty("state").GetProperty("player").GetProperty("facing").GetString());
+
         Assert.Throws<InvalidOperationException>(() =>
             TerminalObservation.Create(terminalCombat, RunResult.Defeat, new ObservationStamp("game-1", 14)));
     }

@@ -589,15 +589,12 @@ def upcoming_act_elites(
 def reachable_room_summary(
     public_map: native.PublicMap | MISSING, progress: native.Progress
 ) -> ReachableSummary | MISSING:
-    if (
-        public_map is MISSING
-        or not public_map.nodes
-        or progress.room_type == MapRoom.BOSS
-        or is_post_boss(progress, public_map)
-    ):
+    if public_map is MISSING or not public_map.nodes or is_post_boss(progress, public_map):
         return MISSING
     nodes = {node.position: node for node in public_map.nodes}
     position = progress.position
+    if progress.room_type == MapRoom.BOSS and (position is None or position not in nodes):
+        return MISSING
     children = {child for node in public_map.nodes for child in node.children}
     roots = (
         list(nodes[position].children)

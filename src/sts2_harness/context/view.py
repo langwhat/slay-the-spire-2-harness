@@ -3,6 +3,7 @@
 from pydantic import MISSING
 
 from sts2_harness.client import models as native
+from sts2_harness.context.map_projection import upcoming_act_bosses
 from sts2_harness.context.models import (
     FinishedState,
     ForeignCombatState,
@@ -226,6 +227,11 @@ def visible_observation(
             )
         )
     )
+    combat_bosses: tuple[native.NamedDefinition, ...] | MISSING = (
+        upcoming_act_bosses(observation.map, observation.state.progress)
+        if role is native.DecisionOwner.COMBAT and isinstance(observation.state, native.CombatState)
+        else MISSING
+    )
     return VisibleObservation(
         state=_short_state(observation, own_menu, role),
         objects=objects,
@@ -245,4 +251,5 @@ def visible_observation(
         },
         mechanisms=mechanisms,
         map=observation.map if role is native.DecisionOwner.RUN else MISSING,
+        bosses=combat_bosses,
     )

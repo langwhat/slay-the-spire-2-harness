@@ -89,6 +89,7 @@ class VisibleObservation(SemanticValue):
     generated: native.Directory[tuple[native.GeneratedCard, ...]]
     mechanisms: tuple[native.MechanismView, ...]
     map: native.PublicMap | MISSING = MISSING
+    bosses: tuple[native.NamedDefinition, ...] | MISSING = MISSING
 
 
 class ActContent(SemanticValue):

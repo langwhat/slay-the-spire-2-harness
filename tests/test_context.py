@@ -1829,3 +1829,58 @@ def test_deck_between_chained_bosses_keeps_remaining_boss_and_omits_elites_and_r
     assert progress["boss"] == [{"name": "实验体", "definition_id": "ENCOUNTER.TEST_SUBJECT_BOSS"}]
     assert "elite_pool" not in progress
     assert "reachable_ahead" not in progress
+
+    chained_map = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"},'
+        '{"name":"实验体","definition_id":"ENCOUNTER.TEST_SUBJECT_BOSS"}],'
+        '"elite_pool":[{"name":"精英","definition_id":"ENCOUNTER.ELITE"}],'
+        '"nodes":['
+        '{"position":"map:1:0","room_type":"boss","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:2:0"]}'
+    )
+    chained_view = deck_observation(between_bosses.model_copy(update={"map": chained_map}), ())
+    chained_ctx = deck_context(PackagedPrompts(), (), chained_view, minimal=False)
+    chained_ctx.append_task(RunActInput(), chained_view)
+    chained_progress = json.loads(chained_ctx.model_input()[-1].text)["observation"]["progress"]
+    assert chained_progress["reachable_ahead"] == {"next_rooms": ["B"], "counts": {"B": 1}}
+
+
+def test_combat_context_emits_progress_boss_when_map_arrives_later() -> None:
+    from pydantic import MISSING
+
+    from sts2_harness.client.models import PublicMap
+
+    base = Observation.model_validate_json(COMBAT)
+    assert isinstance(base.state, CombatState)
+    no_map = base.model_copy(
+        update={
+            "map": MISSING,
+            "state": base.state.model_copy(
+                update={
+                    "progress": base.state.progress.model_copy(
+                        update={"act": 3, "room_type": "boss", "bosses_left": 2}
+                    )
+                }
+            ),
+        }
+    )
+    public_map = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"},'
+        '{"name":"实验体","definition_id":"ENCOUNTER.TEST_SUBJECT_BOSS"}],'
+        '"nodes":[{"position":"map:0:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":[]}'
+    )
+    with_map = no_map.model_copy(update={"map": public_map})
+
+    ctx = Context(DecisionOwner.COMBAT)
+    ctx.append_task(CombatActInput(), no_map)
+    first_progress = json.loads(ctx.model_input()[-1].text)["observation"]["progress"]
+    assert "boss" not in first_progress
+
+    ctx.append_task(CombatActInput(), with_map)
+    second_progress = json.loads(ctx.model_input()[-1].text)["observation"]["progress"]
+    assert second_progress["boss"] == [
+        {"name": "女王", "definition_id": "ENCOUNTER.QUEEN_BOSS"},
+        {"name": "实验体", "definition_id": "ENCOUNTER.TEST_SUBJECT_BOSS"},
+    ]
