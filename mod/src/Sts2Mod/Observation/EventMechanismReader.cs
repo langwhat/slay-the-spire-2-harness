@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
@@ -182,7 +183,7 @@ internal static class EventMechanismReader
                         continue;
 
                     enchantments.Clear();
-                    var (summary, gap) = DescribeOption(activeEvent, option, onChosen.Method, enchantments);
+                    var (summary, gap) = DescribeOption(activeEvent, option, onChosen, enchantments);
                     if (gap is not null)
                     {
                         gapCount++;
@@ -300,8 +301,10 @@ internal static class EventMechanismReader
     }
 
     private static (string? Summary, string? Gap) DescribeOption(
-        EventModel activeEvent, EventOption option, MethodInfo method, HashSet<EnchantmentModel> enchantments)
+        EventModel activeEvent, EventOption option, Delegate onChosen, HashSet<EnchantmentModel> enchantments)
     {
+        var method = onChosen.Method;
+        var closureTarget = onChosen.Target is { } target && !ReferenceEquals(target, activeEvent) ? target : null;
         if (method.DeclaringType != activeEvent.GetType() && method.DeclaringType?.DeclaringType == activeEvent.GetType())
         {
             var wrapper = NativeRuleBody.Read(method);
@@ -309,10 +312,10 @@ internal static class EventMechanismReader
                 .Select(step => step.Call.Method as MethodInfo)
                 .FirstOrDefault(m => m is not null && m.DeclaringType == activeEvent.GetType() && m.ReturnType == typeof(Task));
             if (forwarded is not null)
-                return DescribeOptionMethod(activeEvent, option, forwarded, enchantments: enchantments);
+                return DescribeOptionMethod(activeEvent, option, forwarded, enchantments: enchantments, closureTarget: closureTarget);
         }
 
-        return DescribeOptionMethod(activeEvent, option, method, enchantments: enchantments);
+        return DescribeOptionMethod(activeEvent, option, method, enchantments: enchantments, closureTarget: closureTarget);
     }
 
     internal static (string? Summary, string? Gap) DescribeOptionMethod(
@@ -322,17 +325,30 @@ internal static class EventMechanismReader
         int depth = 0,
         IReadOnlyDictionary<string, Value>? bindings = null,
         bool inheritedSelection = false,
-        HashSet<EnchantmentModel>? enchantments = null)
+        HashSet<EnchantmentModel>? enchantments = null,
+        object? closureTarget = null,
+        IReadOnlyDictionary<string, int>? propertyEnumBindings = null)
     {
         var body = ReadBody(method);
         if (body.Incomplete)
             return (null, "incomplete");
+
+        // On live (mutable) event instances only, resolve a dynamic current-item delegate option
+        // (such as EndlessConveyor.GrabSomethingOffTheBelt) while keeping canonical probes fail-closed.
+        if (activeEvent.IsMutable
+            && TryDescribeLiveFieldDelegateOption(activeEvent, option, body, depth, enchantments, out var liveSummary, out var liveGap))
+        {
+            return (liveSummary, liveGap);
+        }
 
         var steps = new List<string>();
         var hasSelection = inheritedSelection;
         var usesRandom = false;
         var hasUpgradedCardReward = false;
         var sawNonSelfLoopSetEventState = false;
+        Dictionary<string, int>? localPropertyEnumBindings = propertyEnumBindings is not null
+            ? new Dictionary<string, int>(propertyEnumBindings, StringComparer.Ordinal)
+            : null;
 
         foreach (var group in body.Calls.GroupBy(s => (s.Epoch, s.Index))
             .OrderBy(g => (g.Key.Epoch, g.Max(s => s.Order), g.Key.Index)))
@@ -342,6 +358,15 @@ internal static class EventMechanismReader
             {
                 if (distinctCalls.All(c => IsBenignEventHelperCall(c, activeEvent.GetType())))
                     continue;
+                if (distinctCalls.All(c => IsPureNonTaskEventHelper(c, method, activeEvent.GetType())))
+                    continue;
+                if (distinctCalls.All(c => c.Method.DeclaringType == activeEvent.GetType()
+                    && c.Method is MethodInfo vh && vh != method && vh.ReturnType == typeof(void)
+                    && !vh.ContainsGenericParameters && !vh.IsGenericMethod
+                    && IsPresentationOnlyVoidHelper(vh, activeEvent.GetType())))
+                {
+                    continue;
+                }
                 if (distinctCalls.All(c => typeof(EventModel).IsAssignableFrom(c.Method.DeclaringType) && c.Method.Name == "SetEventState"))
                 {
                     if (!IsSelfLoopOrExitStateTransition(body, method, activeEvent.GetType()))
@@ -357,6 +382,23 @@ internal static class EventMechanismReader
             var generic = call.Method.IsGenericMethod ? call.Method.GetGenericArguments()[0] : null;
             var enclosingLoop = body.Loops.FirstOrDefault(l => group.Key.Index >= l.Start && group.Key.Index < l.End);
 
+            // Capture explicit abandon-run confirmation modals BEFORE IsPresentationCall swallows Core.Nodes.
+            if (declaring?.Name == "NAbandonRunConfirmPopup" && name == "Create")
+            {
+                steps.Add("open the abandon-run confirmation popup (confirming abandons and ends the run immediately)");
+                continue;
+            }
+
+            // Track constant enum/int property assignments on this event so delegated staging helpers
+            // (e.g. TinkerTime.Attack -> ChooseRiderEffect) can resolve their switch branch.
+            if (declaring == activeEvent.GetType()
+                && name.StartsWith("set_", StringComparison.Ordinal)
+                && call.Arguments is [Constant { Data: int enumInt }])
+            {
+                localPropertyEnumBindings ??= new Dictionary<string, int>(StringComparer.Ordinal);
+                localPropertyEnumBindings[name[4..]] = enumInt;
+            }
+
             if (IsBenignEventHelperCall(call, activeEvent.GetType()))
                 continue;
 
@@ -370,7 +412,7 @@ internal static class EventMechanismReader
                 // Multi-stage state transitions that introduce new follow-up options (e.g. ColossalFlower.ReachDeeper)
                 // cannot be summarized accurately from the immediate step alone. Allow SetEventState immediately when
                 // it only re-offers the current option, a chained self-loop, or pure exit options; otherwise defer so
-                // pure zero-side-effect staging pages can still complete cleanly.
+                // verified multi-stage patterns and pure staging pages can resolve cleanly.
                 if (!IsSelfLoopOrExitStateTransition(body, method, activeEvent.GetType()))
                     sawNonSelfLoopSetEventState = true;
                 continue;
@@ -379,17 +421,8 @@ internal static class EventMechanismReader
             if (typeof(Delegate).IsAssignableFrom(declaring) || name == "Invoke")
                 return (null, $"unresolved-delegate:{declaring?.Name}.{name}");
 
-            if (declaring == activeEvent.GetType() && call.Method is MethodInfo pureHelper && pureHelper != method
-                && pureHelper.ReturnType != typeof(Task) && pureHelper.ReturnType != typeof(void)
-                && !pureHelper.ContainsGenericParameters && !pureHelper.IsGenericMethod)
-            {
-                var pureBody = ReadBody(pureHelper);
-                if (!pureBody.Incomplete && pureBody.Writes.Count == 0 && pureBody.FieldSteps.Count == 0
-                    && !pureBody.Calls.Any(s => IsGameplaySideEffectCall(s.Call)))
-                {
-                    continue;
-                }
-            }
+            if (IsPureNonTaskEventHelper(call, method, activeEvent.GetType()))
+                continue;
 
             if (declaring == activeEvent.GetType() && call.Method is MethodInfo voidHelper && voidHelper != method
                 && voidHelper.ReturnType == typeof(void)
@@ -405,14 +438,27 @@ internal static class EventMechanismReader
             var conditionalOnSelection = hasSelection && group.All(s => s.Conditions.Any(t => MentionsCardSelection(t.Value)));
 
             // Reject any gameplay call gated by a non-trivial condition (such as dish checks, RNG branches,
-            // or dynamic state checks) unless every terminal execution path reaches this call unconditionally.
+            // or dynamic state checks) unless every terminal execution path reaches this call unconditionally
+            // or it matches a verified conditional rule (e.g. persistent save progress threshold relic).
             var isUnconditional = body.Terminals.Count > 0 && body.Terminals.All(t => t.Visited.Contains(group.Key));
             if (!isUnconditional && !AllConditionsAreBenignGuards(group))
+            {
+                if (declaring == typeof(RelicCmd)
+                    && name == nameof(RelicCmd.Obtain)
+                    && generic is not null
+                    && typeof(RelicModel).IsAssignableFrom(generic)
+                    && TryDescribeSaveProgressThresholdObtain(group, generic, activeEvent, bindings) is { } badgeClause)
+                {
+                    steps.Add(badgeClause);
+                    continue;
+                }
                 return (null, $"conditional-effect:{declaring?.Name}.{name}");
+            }
 
             if (declaring == activeEvent.GetType() && call.Method is MethodInfo helper && helper != method)
             {
-                if (helper.ContainsGenericParameters || helper.ReturnType != typeof(Task) || depth >= 2)
+                var isTaskHelper = helper.ReturnType == typeof(Task) || helper.ReturnType == typeof(Task<LocString>);
+                if (helper.ContainsGenericParameters || !isTaskHelper || depth >= 2)
                     return (null, $"unresolved-helper:{helper.Name}");
                 var helperParams = helper.GetParameters();
                 Dictionary<string, Value>? childBindings = null;
@@ -431,7 +477,8 @@ internal static class EventMechanismReader
                 }
                 var (nested, nestedGap) = DescribeOptionMethod(
                     activeEvent, option, helper, depth + 1, childBindings, inheritedSelection: hasSelection,
-                    enchantments: enchantments);
+                    enchantments: enchantments, closureTarget: closureTarget,
+                    propertyEnumBindings: localPropertyEnumBindings);
                 if (nestedGap is not null)
                     return (null, nestedGap);
                 if (nested is not null)
@@ -452,11 +499,18 @@ internal static class EventMechanismReader
                     {
                         var arg = call.Arguments[dmgVarParam.Position];
                         dmgText = ResolveEventAmount(activeEvent, arg);
-                        if (ExtractEventDynamicKey(arg) is { } key
-                            && activeEvent.DynamicVars.TryGetValue(key, out var dv)
-                            && dv is MegaCrit.Sts2.Core.Localization.DynamicVars.DamageVar dmgVar)
+                        try
                         {
-                            isUnblockable = dmgVar.Props.HasFlag(ValueProp.Unblockable);
+                            if (ExtractEventDynamicKey(arg) is { } key
+                                && activeEvent.DynamicVars.TryGetValue(key, out var dv)
+                                && dv is MegaCrit.Sts2.Core.Localization.DynamicVars.DamageVar dmgVar)
+                            {
+                                isUnblockable = dmgVar.Props.HasFlag(ValueProp.Unblockable);
+                            }
+                        }
+                        catch
+                        {
+                            // Canonical probe instances keep default unblockable when DynamicVars need live locale state.
                         }
                     }
                     else
@@ -477,8 +531,16 @@ internal static class EventMechanismReader
                 }
                 if (name == nameof(CreatureCmd.Heal))
                 {
-                    var healText = ResolveEventAmount(activeEvent, call.Arguments.ElementAtOrDefault(1), bindings);
-                    steps.Add(healText is not null ? $"heal {healText} HP" : "heal HP");
+                    var healArg = call.Arguments.ElementAtOrDefault(1);
+                    if (healArg is not null && IsMissingHpExpression(healArg))
+                    {
+                        steps.Add("heal to full HP (100% of missing HP)");
+                    }
+                    else
+                    {
+                        var healText = ResolveEventAmount(activeEvent, healArg, bindings);
+                        steps.Add(healText is not null ? $"heal {healText} HP" : "heal HP");
+                    }
                     continue;
                 }
                 if (name == nameof(CreatureCmd.GainMaxHp))
@@ -500,14 +562,31 @@ internal static class EventMechanismReader
             {
                 if (name == nameof(PlayerCmd.GainGold))
                 {
-                    var goldText = ResolveEventAmount(activeEvent, call.Arguments.ElementAtOrDefault(0), bindings);
+                    var goldText = ResolveEventGoldAmount(activeEvent, call.Arguments.ElementAtOrDefault(0), bindings);
                     steps.Add(goldText is not null ? $"gain {goldText} Gold" : "gain Gold");
                     continue;
                 }
                 if (name == nameof(PlayerCmd.LoseGold))
                 {
-                    var goldText = ResolveEventAmount(activeEvent, call.Arguments.ElementAtOrDefault(0), bindings);
+                    var goldText = ResolveEventGoldAmount(activeEvent, call.Arguments.ElementAtOrDefault(0), bindings);
                     steps.Add(goldText is not null ? $"lose {goldText} Gold" : "lose Gold");
+                    continue;
+                }
+                if (name == nameof(PlayerCmd.MimicRestSiteHeal))
+                {
+                    string? healText = null;
+                    try
+                    {
+                        if (activeEvent.DynamicVars.TryGetValue("Heal", out var hv) && hv.BaseValue > 0m)
+                            healText = hv.BaseValue.ToString("0.########", CultureInfo.InvariantCulture);
+                    }
+                    catch
+                    {
+                        healText = null;
+                    }
+                    steps.Add(healText is not null
+                        ? $"heal {healText} HP (Rest Site heal)"
+                        : "heal as at a Rest Site (30% of Max HP, including Rest Site heal modifiers)");
                     continue;
                 }
                 return (null, $"unresolved-cmd:PlayerCmd.{name}");
@@ -724,12 +803,28 @@ internal static class EventMechanismReader
             {
                 if (name == nameof(RelicCmd.Obtain))
                 {
+                    var relicArg = call.Arguments.FirstOrDefault();
                     if (generic is not null && typeof(RelicModel).IsAssignableFrom(generic))
+                    {
                         steps.Add($"obtain {NativeRuleText.ModelLabel(generic)} directly");
-                    else if (MentionsRelicFactoryPull(call.Arguments.FirstOrDefault()))
+                    }
+                    else if (TryResolveLiveBoundRelic(activeEvent, relicArg, bindings, closureTarget) is { } liveRelicType)
+                    {
+                        steps.Add($"obtain {NativeRuleText.ModelLabel(liveRelicType)} directly");
+                    }
+                    else if (TryResolveStaticRelicPool(activeEvent.GetType(), relicArg, bindings, out var poolRelics))
+                    {
+                        var labels = string.Join(", ", poolRelics.Select(NativeRuleText.ModelLabel));
+                        steps.Add($"obtain 1 random relic from [{labels}] directly");
+                    }
+                    else if (MentionsRelicFactoryPull(relicArg))
+                    {
                         steps.Add("obtain a random relic directly");
+                    }
                     else
+                    {
                         steps.Add("obtain a relic directly");
+                    }
                     continue;
                 }
                 if (name == nameof(RelicCmd.Remove) || name == nameof(RelicCmd.Melt))
@@ -787,13 +882,45 @@ internal static class EventMechanismReader
 
         if (sawNonSelfLoopSetEventState)
         {
-            if (depth > 0 || steps.Count > 0 || usesRandom
-                || body.Writes.Count > 0 || body.FieldSteps.Count > 0
-                || HasEventStateMutation(body, activeEvent.GetType()))
+            var hasStateMutation = body.Writes.Count > 0 || body.FieldSteps.Count > 0
+                || HasEventStateMutation(body, activeEvent.GetType());
+
+            // Pattern A: Single deterministic follow-up option (e.g. RoundTeaParty.PickFight -> ContinueFight,
+            // DenseVegetation.Rest -> Fight) with no state mutation.
+            if (!hasStateMutation && !usesRandom
+                && TryDescribeSingleFollowUpState(activeEvent, option, method, body, depth, enchantments, out var singleFollowUp))
+            {
+                steps.Add($"leads to: {singleFollowUp}");
+            }
+            // Pattern B: Static relic pool selection with optional Take(k) (e.g. DollRoom.TakeSomeTime / Examine).
+            else if (!hasStateMutation
+                && TryDescribeStaticRelicPoolChoiceState(activeEvent.GetType(), body, out var poolChoiceSummary))
+            {
+                steps.Add(poolChoiceSummary);
+                usesRandom = false; // Pool choice text already states random subset when applicable.
+            }
+            // Pattern C: Enum-switched rider/variant staging (e.g. TinkerTime.ChooseRiderEffect).
+            else if (TryDescribeEnumSwitchedChoiceState(
+                activeEvent, option, body, depth, enchantments, localPropertyEnumBindings, out var switchedSummary))
+            {
+                steps.Add(switchedSummary);
+                usesRandom = false;
+            }
+            // Pattern D: Pure zero-side-effect multi-option / multi-branch staging (e.g. Trial.Accept, Trial.Reject,
+            // TinkerTime.ChooseCardType). Keeps ColossalFlower.ReachDeeper fail-closed (has steps + state mutations).
+            else if (depth == 0 && steps.Count == 0 && !hasStateMutation
+                && TryDescribeMultiOptionStagingState(activeEvent, option, method, body, depth, enchantments, out var multiSummary))
+            {
+                return (multiSummary, null);
+            }
+            else if (depth > 0 || steps.Count > 0 || usesRandom || hasStateMutation)
             {
                 return (null, "multi-stage-event-state");
             }
-            return (null, null);
+            else
+            {
+                return (null, null);
+            }
         }
 
         if (steps.Count == 0)
@@ -848,6 +975,13 @@ internal static class EventMechanismReader
         if (declaring == eventType && name.StartsWith("set_", StringComparison.Ordinal))
             return true;
 
+        if (declaring?.Name == "ExtraPlayerFields"
+            && name.StartsWith("set_", StringComparison.Ordinal)
+            && typeof(MegaCrit.Sts2.Core.Saves.SaveManager).GetProperty("Progress")?.PropertyType.GetProperty(name[4..]) is not null)
+        {
+            return true;
+        }
+
         if (declaring?.Name is "DynamicVar" or "DamageVar" or "HealVar" or "MaxHpVar" or "GoldVar" or "StringVar" or "IntVar"
             && name is "set_BaseValue" or "set_StringValue" or "set_IntValue")
         {
@@ -862,7 +996,8 @@ internal static class EventMechanismReader
             or "ForNonCombatWithDefaultOdds" or "Enchantment" or "Card" or "Relic" or "Potion" or "Encounter" or "ToStringAndClear"
             or "Preview" or "CustomScaledWait" or "CloneCard" or "CardPool" or "PotionPool" or "GetUnlockedPotions"
             or "GetUnlockedCards" or "CreateForReward" or "GetPile" or "GetCards" or "GetFormattedText" or "NextFloat"
-            or "NextDouble" or "NextInt" or "NextBool" or "NextItem" or "ThatDoesDamage" or "AddChildSafely"
+            or "NextDouble" or "NextInt" or "NextBool" or "NextItem" or "ThatDoesDamage" or "ThatWontSaveToChoiceHistory"
+            or "ThatWillKillPlayerIf" or "WithOverridenHistoryName" or "StableShuffle" or "TakeRandom" or "AddChildSafely"
             or "Create" or "FromCardWithCardHoverTips" or "FromEnchantment" or "FromRelic" or "Static")
         {
             return true;
@@ -876,8 +1011,16 @@ internal static class EventMechanismReader
         var declaring = call.Method.DeclaringType;
         if (declaring is null)
             return true;
+        if (NativeRuleText.IsPresentationCall(call.Method))
+            return false;
         if (declaring.Namespace == typeof(CreatureCmd).Namespace)
             return declaring.Name is not ("SfxCmd" or "VfxCmd" or "TalkCmd" or "ThinkCmd" or "Cmd");
+        if (typeof(CardModel).IsAssignableFrom(declaring)
+            && call.Method.Name.StartsWith("set_", StringComparison.Ordinal)
+            && call.Receiver is Call { Method.Name: "CreateCard" })
+        {
+            return false;
+        }
         if (typeof(AbstractModel).IsAssignableFrom(declaring)
             || declaring.Name is "Player" or "Creature" or "CardPile" or "RunState" or "IRunState")
         {
@@ -949,6 +1092,50 @@ internal static class EventMechanismReader
             || (s.Call.Method.DeclaringType?.Name is "DynamicVar" or "DamageVar" or "HealVar" or "MaxHpVar" or "GoldVar" or "StringVar" or "IntVar"
                 && s.Call.Method.Name is "set_BaseValue" or "set_StringValue" or "set_IntValue"));
 
+    private static bool IsPureNonTaskEventHelper(Call call, MethodInfo currentMethod, Type eventType)
+    {
+        if (call.Method.DeclaringType != eventType || call.Method is not MethodInfo pureHelper || pureHelper == currentMethod
+            || pureHelper.ReturnType == typeof(Task) || pureHelper.ReturnType == typeof(void)
+            || typeof(Task).IsAssignableFrom(pureHelper.ReturnType)
+            || pureHelper.ContainsGenericParameters || pureHelper.IsGenericMethod)
+        {
+            return false;
+        }
+        var pureBody = ReadBody(pureHelper);
+        if (pureBody.Incomplete)
+        {
+            if (pureHelper.ReturnType == typeof(string))
+                return IsPureStringLookupInstructions(pureHelper);
+            return false;
+        }
+        var onlyClosureWrites = pureBody.Writes.All(w => w.DeclaringType != eventType && w.DeclaringType?.DeclaringType == eventType)
+            && pureBody.FieldSteps.All(fs => fs.Assignment.Target.Member.DeclaringType != eventType && fs.Assignment.Target.Member.DeclaringType?.DeclaringType == eventType);
+        return onlyClosureWrites && !pureBody.Calls.Any(s => IsGameplaySideEffectCall(s.Call));
+    }
+
+    private static bool IsPureStringLookupInstructions(MethodInfo method)
+    {
+        if (method.GetMethodBody() is null)
+            return false;
+        foreach (var inst in NativeRuleBody.ReadOriginalInstructions(method))
+        {
+            if (inst.opcode == System.Reflection.Emit.OpCodes.Stfld || inst.opcode == System.Reflection.Emit.OpCodes.Stsfld)
+                return false;
+            if (inst.operand is MethodBase called)
+            {
+                var dt = called.DeclaringType;
+                if (dt == typeof(string) || dt == typeof(LocString)
+                    || (dt is not null && typeof(Exception).IsAssignableFrom(dt))
+                    || NativeRuleText.IsPresentationCall(called))
+                {
+                    continue;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
     private static bool IsPresentationOnlyVoidHelper(MethodInfo helper, Type eventType)
     {
         var body = ReadBody(helper);
@@ -964,10 +1151,17 @@ internal static class EventMechanismReader
                 || dt?.Namespace is "System.Runtime.CompilerServices" or "System.Threading.Tasks"
                 || dt == typeof(LocString)
                 || (dt == typeof(string) && name is "Concat" or "Format" or "Join")
+                || (typeof(EventModel).IsAssignableFrom(dt) && name is "SetEventFinished" or "Done")
                 || m is ConstructorInfo
                 || name.StartsWith("get_", StringComparison.Ordinal)
                 || name.StartsWith("op_", StringComparison.Ordinal)
-                || name is "L10NLookup" or "GetFormattedText" or "ToStringAndClear")
+                || name is "L10NLookup" or "GetFormattedText" or "GetRawText" or "ToStringAndClear")
+            {
+                continue;
+            }
+            // Allow clearing a presentation-only handle property (e.g. DollRoom.StopAudio setting AmbienceHandle = null).
+            if (dt == eventType && m is MethodInfo setter && name.StartsWith("set_", StringComparison.Ordinal)
+                && IsPresentationHandleProperty(eventType, name[4..]))
             {
                 continue;
             }
@@ -1062,14 +1256,23 @@ internal static class EventMechanismReader
         foreach (var step in body.Calls)
         {
             var dt = step.Call.Method.DeclaringType?.Name;
+            var loopCount = body.Loops.FirstOrDefault(l => step.Index >= l.Start && step.Index < l.End)?.Count is Constant { Data: int lc } && lc > 1
+                ? lc
+                : 1;
             if (dt == "CardReward")
             {
-                var cardLabel = hasUpgradedCardReward ? "upgraded card reward" : "card reward";
+                var cardLabel = loopCount > 1
+                    ? (hasUpgradedCardReward ? $"{loopCount} upgraded card rewards" : $"{loopCount} card rewards")
+                    : (hasUpgradedCardReward ? "upgraded card reward" : "card reward");
                 if (!kinds.Contains(cardLabel))
                     kinds.Add(cardLabel);
             }
-            else if (dt == "RelicReward" && !kinds.Contains("relic reward"))
-                kinds.Add("relic reward");
+            else if (dt == "RelicReward")
+            {
+                var relicLabel = loopCount > 1 ? $"{loopCount} relic rewards" : "relic reward";
+                if (!kinds.Contains(relicLabel))
+                    kinds.Add(relicLabel);
+            }
             else if (dt == "GoldReward" && !kinds.Contains("Gold reward"))
                 kinds.Add("Gold reward");
             else if (dt == "PotionReward")
@@ -1566,8 +1769,41 @@ internal static class EventMechanismReader
         return value;
     }
 
+    private static string? ResolveEventGoldAmount(EventModel activeEvent, Value? expr, IReadOnlyDictionary<string, Value>? bindings = null)
+    {
+        if (!TryResolveEventNumericAmount(activeEvent, expr, bindings, out var rawAmount, out var fromDynamicVar))
+            return null;
+
+        // Canonical DynamicVar placeholders (e.g. DenseVegetation GoldVar(0) before CalculateVars) stay unspecified.
+        if (fromDynamicVar && rawAmount <= 0m)
+            return null;
+
+        // Match native PlayerCmd.GainGold / LoseGold integer truncation ((int)amount) and non-positive guard.
+        if (rawAmount <= 0m)
+            return "0";
+
+        var truncated = (int)decimal.Truncate(rawAmount);
+        return truncated.ToString(CultureInfo.InvariantCulture);
+    }
+
     private static string? ResolveEventAmount(EventModel activeEvent, Value? expr, IReadOnlyDictionary<string, Value>? bindings = null)
     {
+        if (!TryResolveEventNumericAmount(activeEvent, expr, bindings, out var rawAmount, out var fromDynamicVar))
+            return null;
+        if (fromDynamicVar && rawAmount <= 0m)
+            return null;
+        return rawAmount.ToString("0.########", CultureInfo.InvariantCulture);
+    }
+
+    private static bool TryResolveEventNumericAmount(
+        EventModel activeEvent,
+        Value? expr,
+        IReadOnlyDictionary<string, Value>? bindings,
+        out decimal amount,
+        out bool fromDynamicVar)
+    {
+        amount = 0m;
+        fromDynamicVar = false;
         var appliedBinding = false;
         for (var guard = 0; guard < 16; guard++)
         {
@@ -1585,28 +1821,36 @@ internal static class EventMechanismReader
                 break;
         }
         if (expr is null)
-            return null;
+            return false;
 
         if (expr is Constant { Data: int literal })
-            return literal.ToString(CultureInfo.InvariantCulture);
+        {
+            amount = literal;
+            return true;
+        }
         if (ReadDecimalLiteral(expr) is { } dec)
-            return dec.ToString("0.########", CultureInfo.InvariantCulture);
+        {
+            amount = dec;
+            return true;
+        }
 
         try
         {
             if (ExtractEventDynamicKey(expr) is { } key
-                && activeEvent.DynamicVars.TryGetValue(key, out var dynVar)
-                && dynVar.BaseValue > 0m)
+                && activeEvent.DynamicVars.TryGetValue(key, out var dynVar))
             {
-                return dynVar.BaseValue.ToString("0.########", CultureInfo.InvariantCulture);
+                amount = dynVar.BaseValue;
+                fromDynamicVar = true;
+                return true;
             }
 
             if (expr is Call { Method.Name: "get_BaseValue" or "get_IntValue", Receiver: var rec }
                 && ExtractEventDynamicKey(rec) is { } recKey
-                && activeEvent.DynamicVars.TryGetValue(recKey, out var recDyn)
-                && recDyn.BaseValue > 0m)
+                && activeEvent.DynamicVars.TryGetValue(recKey, out var recDyn))
             {
-                return recDyn.BaseValue.ToString("0.########", CultureInfo.InvariantCulture);
+                amount = recDyn.BaseValue;
+                fromDynamicVar = true;
+                return true;
             }
         }
         catch
@@ -1614,7 +1858,898 @@ internal static class EventMechanismReader
             // Canonical probe instances fall back to null when DynamicVars require live locale state.
         }
 
+        return false;
+    }
+
+    private static bool IsPresentationHandleProperty(Type eventType, string propertyName)
+    {
+        var prop = eventType.GetProperty(propertyName, DeclaredInstance);
+        if (prop is null)
+            return false;
+        var underlying = Nullable.GetUnderlyingType(prop.PropertyType) ?? prop.PropertyType;
+        if (underlying != typeof(int) && underlying != typeof(string)
+            && underlying.Namespace?.StartsWith("Godot", StringComparison.Ordinal) != true)
+        {
+            return false;
+        }
+
+        var getterName = "get_" + propertyName;
+        var sawPresentationUse = false;
+        foreach (var method in eventType.GetMethods(DeclaredInstance))
+        {
+            if (method.IsSpecialName || method.ContainsGenericParameters || method.GetMethodBody() is null)
+                continue;
+            var body = ReadBody(method);
+            if (body.Incomplete)
+                continue;
+            foreach (var step in body.Calls)
+            {
+                if (step.Call.Method.DeclaringType == eventType && step.Call.Method.Name == getterName)
+                    continue;
+                if (!MentionsGetter(step.Call, eventType, getterName))
+                    continue;
+                if (NativeRuleText.IsPresentationCall(step.Call.Method)
+                    || step.Call.Method.DeclaringType == typeof(int?)
+                    || step.Call.Method.Name is "get_HasValue" or "get_Value")
+                {
+                    sawPresentationUse = true;
+                    continue;
+                }
+                return false;
+            }
+        }
+        return sawPresentationUse;
+
+        static bool MentionsGetter(Value? v, Type ownerType, string name) => v switch
+        {
+            null => false,
+            Call c when c.Method.DeclaringType == ownerType && c.Method.Name == name => true,
+            Call c => MentionsGetter(c.Receiver, ownerType, name) || c.Arguments.Any(a => MentionsGetter(a, ownerType, name)),
+            Operation op => MentionsGetter(op.Left, ownerType, name) || MentionsGetter(op.Right, ownerType, name),
+            Field f => MentionsGetter(f.Receiver, ownerType, name),
+            _ => false,
+        };
+    }
+
+    private static Type? TryResolveLiveBoundRelic(
+        EventModel activeEvent,
+        Value? expr,
+        IReadOnlyDictionary<string, Value>? bindings,
+        object? closureTarget)
+    {
+        var unwrapped = UnwrapRelicExpr(expr, bindings);
+        if (unwrapped is null)
+            return null;
+
+        if (activeEvent.IsMutable
+            && unwrapped is Call { Method: MethodInfo getter, Receiver: Input { Name: "this" }, Arguments.Length: 0 }
+            && getter.DeclaringType == activeEvent.GetType()
+            && typeof(RelicModel).IsAssignableFrom(getter.ReturnType))
+        {
+            try
+            {
+                if (getter.Invoke(activeEvent, null) is RelicModel liveRelic)
+                    return liveRelic.GetType();
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        if (closureTarget is not null
+            && unwrapped is Field { Member: FieldInfo relicField }
+            && typeof(RelicModel).IsAssignableFrom(relicField.FieldType))
+        {
+            try
+            {
+                foreach (var cf in closureTarget.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    var val = cf.GetValue(closureTarget);
+                    if (val is null)
+                        continue;
+                    if (val is RelicModel directRelic)
+                        return directRelic.GetType();
+                    if (relicField.DeclaringType?.IsInstanceOfType(val) == true
+                        && relicField.GetValue(val) is RelicModel nestedRelic)
+                    {
+                        return nestedRelic.GetType();
+                    }
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         return null;
+    }
+
+    private static Value? UnwrapRelicExpr(Value? expr, IReadOnlyDictionary<string, Value>? bindings)
+    {
+        for (var i = 0; i < 8 && expr is not null; i++)
+        {
+            if (expr is Input { Name: var name } && bindings is not null && bindings.TryGetValue(name, out var bound))
+                expr = bound;
+            else if (expr is StateFieldAddress { Member.Name: var stateName } && bindings is not null && bindings.TryGetValue(stateName, out var stateBound))
+                expr = stateBound;
+            else if (expr is Call { Method.Name: "ToMutable", Receiver: var rec })
+                expr = rec;
+            else if (expr is Operation { Operator: "castclass" or "isinst", Left: var inner })
+                expr = inner;
+            else
+                break;
+        }
+        return expr;
+    }
+
+    private static bool TryResolveStaticRelicPool(
+        Type eventType,
+        Value? expr,
+        IReadOnlyDictionary<string, Value>? bindings,
+        out Type[] relicTypes)
+    {
+        relicTypes = [];
+        var staticField = FindStaticCollectionField(eventType, expr, bindings);
+        if (staticField is null)
+            return false;
+        return TryExtractRelicsFromStaticField(staticField, out relicTypes);
+    }
+
+    private static FieldInfo? FindStaticCollectionField(Type eventType, Value? expr, IReadOnlyDictionary<string, Value>? bindings, int depth = 0)
+    {
+        if (expr is null || depth > 12)
+            return null;
+        if (expr is Input { Name: var name } && bindings is not null && bindings.TryGetValue(name, out var bound))
+            return FindStaticCollectionField(eventType, bound, null, depth + 1);
+        if (expr is StateFieldAddress { Member.Name: var stateName } && bindings is not null && bindings.TryGetValue(stateName, out var stateBound))
+            return FindStaticCollectionField(eventType, stateBound, null, depth + 1);
+        if (expr is Field { Member: { IsStatic: false } smField } && bindings is not null && bindings.TryGetValue(smField.Name, out var smBound))
+            return FindStaticCollectionField(eventType, smBound, null, depth + 1);
+        if (expr is Field { Member: { IsStatic: true } sf } && sf.DeclaringType == eventType)
+            return sf;
+        if (expr is Field { Receiver: var fieldRec })
+            return FindStaticCollectionField(eventType, fieldRec, bindings, depth + 1);
+        if (expr is Call call)
+        {
+            if (FindStaticCollectionField(eventType, call.Receiver, bindings, depth + 1) is { } fromRec)
+                return fromRec;
+            foreach (var arg in call.Arguments)
+            {
+                if (FindStaticCollectionField(eventType, arg, bindings, depth + 1) is { } fromArg)
+                    return fromArg;
+            }
+        }
+        if (expr is Operation op)
+            return FindStaticCollectionField(eventType, op.Left, bindings, depth + 1)
+                ?? FindStaticCollectionField(eventType, op.Right, bindings, depth + 1);
+        return null;
+    }
+
+    private static bool TryExtractRelicsFromStaticField(FieldInfo staticField, out Type[] relicTypes)
+    {
+        relicTypes = [];
+        try
+        {
+            if (staticField.GetValue(null) is not IEnumerable items)
+                return false;
+            var found = new List<Type>();
+            foreach (var item in items)
+            {
+                if (item is null)
+                    continue;
+                if (item is RelicModel directRelic)
+                {
+                    found.Add(directRelic.GetType());
+                    continue;
+                }
+                var relicField = item.GetType()
+                    .GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                    .FirstOrDefault(f => typeof(RelicModel).IsAssignableFrom(f.FieldType));
+                if (relicField?.GetValue(item) is RelicModel nestedRelic)
+                    found.Add(nestedRelic.GetType());
+            }
+            if (found.Count == 0)
+                return false;
+            relicTypes = found.ToArray();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static string? TryDescribeSaveProgressThresholdObtain(
+        IGrouping<(int Epoch, int Index), Step> group,
+        Type relicType,
+        EventModel activeEvent,
+        IReadOnlyDictionary<string, Value>? bindings)
+    {
+        foreach (var step in group)
+        {
+            foreach (var cond in step.Conditions)
+            {
+                if (!TryParseProgressThresholdCondition(cond, bindings, out var progressGetter, out var threshold, out var earnedPoints))
+                    continue;
+
+                var relicLabel = NativeRuleText.ModelLabel(relicType);
+                int? currentProgress = null;
+                if (MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                {
+                    try
+                    {
+                        var progress = MegaCrit.Sts2.Core.Saves.SaveManager.Instance?.Progress;
+                        if (progress is not null && progressGetter.Invoke(progress, null) is int currentVal)
+                            currentProgress = currentVal;
+                    }
+                    catch
+                    {
+                        currentProgress = null;
+                    }
+                }
+
+                if (currentProgress is { } livePoints)
+                {
+                    var rem = livePoints % threshold;
+                    if (rem + earnedPoints >= threshold)
+                    {
+                        return $"earn {earnedPoints} progress points (reaches {threshold}; obtains {relicLabel} directly)";
+                    }
+                    var remainingAfter = threshold - (rem + earnedPoints);
+                    return $"earn {earnedPoints} progress points ({remainingAfter} more needed for {relicLabel} at {threshold})";
+                }
+
+                return $"earn {earnedPoints} progress points (obtains {relicLabel} directly upon reaching {threshold})";
+            }
+        }
+        return null;
+    }
+
+    private static bool TryParseProgressThresholdCondition(
+        Test cond,
+        IReadOnlyDictionary<string, Value>? bindings,
+        out MethodInfo progressGetter,
+        out int threshold,
+        out int earnedPoints)
+    {
+        progressGetter = null!;
+        threshold = 0;
+        earnedPoints = 0;
+
+        var expr = cond.Value;
+        var expected = cond.Expected;
+        while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+        {
+            expr = inner;
+            expected = !expected;
+        }
+
+        // Expect `((progress % threshold) + earned) >= threshold` (IL: `clt` expected=false or `blt` expected=false or `bge` expected=true).
+        if (expr is not Operation { Operator: "clt" or "blt" or "bge", Left: var lhs, Right: Constant { Data: int rhs } } op)
+            return false;
+        var isGte = op.Operator == "bge" ? expected : !expected;
+        if (!isGte || rhs <= 0)
+            return false;
+
+        if (lhs is not Operation { Operator: "add", Left: var addLeft, Right: { } addRight })
+            return false;
+
+        if (TryExtractModProgress(addLeft, rhs, out var pg1) && TryResolveConstantInt(addRight, bindings, out var pts1))
+        {
+            progressGetter = pg1;
+            threshold = rhs;
+            earnedPoints = pts1;
+            return true;
+        }
+        if (TryExtractModProgress(addRight, rhs, out var pg2) && TryResolveConstantInt(addLeft, bindings, out var pts2))
+        {
+            progressGetter = pg2;
+            threshold = rhs;
+            earnedPoints = pts2;
+            return true;
+        }
+        return false;
+
+        static bool TryExtractModProgress(Value value, int expectedMod, out MethodInfo getter)
+        {
+            getter = null!;
+            if (value is Operation
+                {
+                    Operator: "rem",
+                    Left: Call { Method: MethodInfo m, Receiver: Call { Method.Name: "get_Progress" } },
+                    Right: Constant { Data: int mod },
+                }
+                && mod == expectedMod
+                && m.ReturnType == typeof(int)
+                && m.GetParameters().Length == 0)
+            {
+                getter = m;
+                return true;
+            }
+            return false;
+        }
+
+        static bool TryResolveConstantInt(Value value, IReadOnlyDictionary<string, Value>? map, out int number)
+        {
+            number = 0;
+            if (value is Input { Name: var name } && map is not null && map.TryGetValue(name, out var bound))
+                value = bound;
+            if (value is Constant { Data: int i } && i > 0)
+            {
+                number = i;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    private static bool TryDescribeSingleFollowUpState(
+        EventModel activeEvent,
+        EventOption? option,
+        MethodInfo currentMethod,
+        NativeRuleBody body,
+        int depth,
+        HashSet<EnchantmentModel>? enchantments,
+        out string followUpSummary)
+    {
+        followUpSummary = "";
+        if (depth >= 2)
+            return false;
+
+        var optionCtors = body.Calls
+            .Where(s => s.Call.Method is ConstructorInfo { DeclaringType: var dt } && dt == typeof(EventOption))
+            .GroupBy(s => (s.Epoch, s.Index))
+            .Select(g => g.First())
+            .ToArray();
+        if (optionCtors.Length != 1)
+            return false;
+
+        if (optionCtors[0].Call.Arguments.ElementAtOrDefault(1) is not Call
+            {
+                Method: ConstructorInfo,
+                Arguments: [_, Constant { Data: MethodInfo targetMethod }],
+            }
+            || targetMethod.DeclaringType != activeEvent.GetType()
+            || targetMethod == currentMethod
+            || targetMethod.ReturnType != typeof(Task))
+        {
+            return false;
+        }
+
+        var (nested, nestedGap) = DescribeOptionMethod(
+            activeEvent, option, targetMethod, depth + 1, enchantments: enchantments);
+        if (nestedGap is not null || string.IsNullOrWhiteSpace(nested))
+            return false;
+
+        followUpSummary = nested;
+        return true;
+    }
+
+    private static bool TryDescribeStaticRelicPoolChoiceState(
+        Type eventType,
+        NativeRuleBody body,
+        out string summary)
+    {
+        summary = "";
+        // Match: foreach (item in _staticPool.ToList().StableShuffle(Rng)[.Take(k)]) list.Add(OptionFromChoice(item)); SetEventState(..., list);
+        var helperCall = body.Calls
+            .FirstOrDefault(s => s.Call.Method is MethodInfo mi
+                && mi.DeclaringType == eventType
+                && mi.ReturnType == typeof(EventOption));
+        if (helperCall is null)
+            return false;
+
+        FieldInfo? poolField = null;
+        int? takeCount = null;
+        foreach (var step in body.Calls)
+        {
+            if (poolField is null && FindStaticCollectionField(eventType, step.Call, null) is { } foundField)
+                poolField = foundField;
+            if (step.Call.Method.DeclaringType == typeof(Enumerable)
+                && step.Call.Method.Name == nameof(Enumerable.Take)
+                && step.Call.Arguments is [var src, Constant { Data: int k }]
+                && k > 0
+                && FindStaticCollectionField(eventType, src, null) is { } takeField)
+            {
+                poolField = takeField;
+                takeCount = k;
+            }
+        }
+
+        if (poolField is null || !TryExtractRelicsFromStaticField(poolField, out var poolRelics))
+            return false;
+
+        var helperMethod = (MethodInfo)helperCall.Call.Method;
+        var helperBody = ReadBody(helperMethod);
+        if (helperBody.Incomplete)
+            return false;
+        var hasOptionCtor = helperBody.Calls.Any(s =>
+            s.Call.Method is ConstructorInfo { DeclaringType: var dt } && dt == typeof(EventOption));
+        if (!hasOptionCtor)
+            return false;
+
+        var labels = string.Join(", ", poolRelics.Select(NativeRuleText.ModelLabel));
+        if (takeCount is { } subset && subset < poolRelics.Length)
+            summary = $"choose 1 of {subset} random relics from [{labels}]";
+        else
+            summary = $"choose 1 of {poolRelics.Length} relics from [{labels}]";
+        return true;
+    }
+
+    private static bool TryDescribeEnumSwitchedChoiceState(
+        EventModel activeEvent,
+        EventOption? option,
+        NativeRuleBody body,
+        int depth,
+        HashSet<EnchantmentModel>? enchantments,
+        IReadOnlyDictionary<string, int>? propertyEnumBindings,
+        out string summary)
+    {
+        summary = "";
+        if (depth > 2 || propertyEnumBindings is null || propertyEnumBindings.Count == 0)
+            return false;
+
+        // Match TakeRandom(k) over an enum array selected by a property switch (e.g. TinkerTime.ChooseRiderEffect).
+        var takeRandomStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.Name == "TakeRandom"
+            && s.Call.Arguments is [var srcExpr, Constant { Data: int takeCount }, ..]
+            && takeCount > 0);
+        if (takeRandomStep is null)
+            return false;
+
+        var count = (int)((Constant)takeRandomStep.Call.Arguments[1]).Data!;
+        var eventType = activeEvent.GetType();
+
+        // Find the switched enum property name from conditions on array allocations in body.
+        string? switchedPropName = null;
+        int boundValue = 0;
+        foreach (var (propName, val) in propertyEnumBindings)
+        {
+            if (body.Calls.Any(s => s.Conditions.Any(c => MentionsPropertyGetter(c.Value, eventType, "get_" + propName))))
+            {
+                switchedPropName = propName;
+                boundValue = val;
+                break;
+            }
+        }
+        if (switchedPropName is null)
+            return false;
+
+        var enumNames = new List<string>();
+        // Compiler-initialized enum arrays (RuntimeHelpers.InitializeArray) or element-wise ArrayValue.
+        var initStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(System.Runtime.CompilerServices.RuntimeHelpers)
+            && s.Call.Method.Name == nameof(System.Runtime.CompilerServices.RuntimeHelpers.InitializeArray)
+            && s.Call.Arguments is [var destArg, Constant { Data: FieldInfo dataField }]
+            && ConditionsMatchBoundInt(s.Conditions, eventType, "get_" + switchedPropName, boundValue));
+        if (initStep is not null
+            && initStep.Call.Arguments is [var arrDest, Constant { Data: FieldInfo blobField }]
+            && TryReadArrayShape(arrDest, out var blobElemType, out var blobLen)
+            && blobElemType.IsEnum && blobLen is > 0 and <= 32)
+        {
+            var rawArray = Array.CreateInstance(blobElemType, blobLen);
+            System.Runtime.CompilerServices.RuntimeHelpers.InitializeArray(rawArray, blobField.FieldHandle);
+            foreach (var item in rawArray)
+            {
+                if (item is not null)
+                    enumNames.Add(item.ToString()!);
+            }
+        }
+        else
+        {
+            var matchingArrayStep = body.Calls.FirstOrDefault(s =>
+                s.Call.Method is ConstructorInfo
+                && s.Call.Arguments is [ArrayValue { Elements.Length: > 0 }]
+                && ConditionsMatchBoundInt(s.Conditions, eventType, "get_" + switchedPropName, boundValue));
+            if (matchingArrayStep?.Call.Arguments[0] is ArrayValue { ElementType: { IsEnum: true } elemType } arrayVal)
+            {
+                foreach (var elem in arrayVal.Elements)
+                {
+                    if (elem is Constant { Data: int rawEnum } && Enum.IsDefined(elemType, rawEnum))
+                        enumNames.Add(Enum.ToObject(elemType, rawEnum).ToString()!);
+                }
+            }
+        }
+        if (enumNames.Count == 0)
+            return false;
+
+        // Find the follow-up handler invoked by the closure (e.g. RiderChosen).
+        var followUpOptionCtor = body.Calls.FirstOrDefault(s =>
+            s.Call.Method is ConstructorInfo { DeclaringType: var dt } && dt == typeof(EventOption));
+        string? finalOutcome = null;
+        if (followUpOptionCtor?.Call.Arguments.ElementAtOrDefault(1) is Call
+            {
+                Method: ConstructorInfo,
+                Arguments: [_, Constant { Data: MethodInfo closureMethod }],
+            })
+        {
+            var closureBody = ReadBody(closureMethod);
+            var targetMethod = closureBody.Calls
+                .Select(s => s.Call.Method as MethodInfo)
+                .FirstOrDefault(m => m is not null && m.DeclaringType == eventType && m.ReturnType == typeof(Task));
+            if (targetMethod is not null)
+            {
+                var (outcomeText, outcomeGap) = DescribeOptionMethod(activeEvent, option, targetMethod, depth + 1, enchantments: enchantments);
+                if (outcomeGap is null && !string.IsNullOrWhiteSpace(outcomeText))
+                    finalOutcome = outcomeText;
+            }
+        }
+
+        var propInfo = eventType.GetProperty(switchedPropName, DeclaredInstance);
+        var boundLabel = propInfo is not null && propInfo.PropertyType.IsEnum && Enum.IsDefined(propInfo.PropertyType, boundValue)
+            ? Enum.ToObject(propInfo.PropertyType, boundValue).ToString()!
+            : boundValue.ToString(CultureInfo.InvariantCulture);
+
+        var riderList = string.Join(", ", enumNames);
+        summary = finalOutcome is not null
+            ? $"choose {boundLabel}, then choose 1 of {count} random options from [{riderList}] to {finalOutcome}"
+            : $"choose {boundLabel}, then choose 1 of {count} random options from [{riderList}]";
+        return true;
+
+        static bool TryReadArrayShape(Value v, out Type elemType, out int length)
+        {
+            elemType = null!;
+            length = 0;
+            switch (v)
+            {
+                case ArrayValue { ElementType: { } avt, Length: Constant { Data: int avl } }:
+                    elemType = avt;
+                    length = avl;
+                    return true;
+                case ArrayInit { ElementType: { } ait, Length: Constant { Data: int ail } }:
+                    elemType = ait;
+                    length = ail;
+                    return true;
+                case Operation { Operator: "newarr", Left: Constant { Data: int nal }, Right: Constant { Data: Type nat } }:
+                    elemType = nat;
+                    length = nal;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        static bool MentionsPropertyGetter(Value? v, Type ownerType, string getterName) => v switch
+        {
+            null => false,
+            Call c when c.Method.DeclaringType == ownerType && c.Method.Name == getterName => true,
+            Call c => MentionsPropertyGetter(c.Receiver, ownerType, getterName) || c.Arguments.Any(a => MentionsPropertyGetter(a, ownerType, getterName)),
+            Operation op => MentionsPropertyGetter(op.Left, ownerType, getterName) || MentionsPropertyGetter(op.Right, ownerType, getterName),
+            _ => false,
+        };
+
+        static bool ConditionsMatchBoundInt(Test[] conditions, Type ownerType, string getterName, int value)
+        {
+            var sawMatch = false;
+            foreach (var cond in conditions)
+            {
+                if (!MentionsPropertyGetter(cond.Value, ownerType, getterName))
+                    continue;
+                if (TryEvalBoundIntCondition(cond, ownerType, getterName, value, out var result))
+                {
+                    if (!result)
+                        return false;
+                    sawMatch = true;
+                }
+            }
+            return sawMatch;
+        }
+
+        static bool TryEvalBoundIntCondition(Test cond, Type ownerType, string getterName, int bound, out bool holds)
+        {
+            holds = false;
+            var expr = cond.Value;
+            var expected = cond.Expected;
+            while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+            {
+                expr = inner;
+                expected = !expected;
+            }
+            if (expr is Operation { Operator: "ceq" or "beq" or "bne.un", Left: var l, Right: Constant { Data: int rhs } } eqOp
+                && MentionsPropertyGetter(l, ownerType, getterName))
+            {
+                var eq = EvaluateOffsetExpr(l, ownerType, getterName, bound) == rhs;
+                holds = eqOp.Operator == "bne.un" ? (eq != expected) : (eq == expected);
+                return true;
+            }
+            if (expr is Operation { Operator: "bgt.un" or "cgt.un" or "ble.un" or "blt.un" or "clt.un" or "bge.un", Left: var ul, Right: Constant { Data: int urhs } } uOp
+                && MentionsPropertyGetter(ul, ownerType, getterName))
+            {
+                var lhsVal = unchecked((uint)EvaluateOffsetExpr(ul, ownerType, getterName, bound));
+                var rhsVal = unchecked((uint)urhs);
+                var cmp = uOp.Operator switch
+                {
+                    "bgt.un" or "cgt.un" => lhsVal > rhsVal,
+                    "ble.un" => lhsVal <= rhsVal,
+                    "blt.un" or "clt.un" => lhsVal < rhsVal,
+                    "bge.un" => lhsVal >= rhsVal,
+                    _ => false,
+                };
+                holds = cmp == expected;
+                return true;
+            }
+            return false;
+        }
+
+        static int EvaluateOffsetExpr(Value v, Type ownerType, string getterName, int bound) => v switch
+        {
+            Call c when c.Method.DeclaringType == ownerType && c.Method.Name == getterName => bound,
+            Operation { Operator: "sub", Left: var inner, Right: Constant { Data: int d } } => EvaluateOffsetExpr(inner, ownerType, getterName, bound) - d,
+            Operation { Operator: "add", Left: var inner, Right: Constant { Data: int d } } => EvaluateOffsetExpr(inner, ownerType, getterName, bound) + d,
+            _ => bound,
+        };
+    }
+
+    private static bool TryDescribeMultiOptionStagingState(
+        EventModel activeEvent,
+        EventOption? option,
+        MethodInfo currentMethod,
+        NativeRuleBody body,
+        int depth,
+        HashSet<EnchantmentModel>? enchantments,
+        out string summary)
+    {
+        summary = "";
+        var eventType = activeEvent.GetType();
+        var optionCtors = body.Calls
+            .Where(s => s.Call.Method is ConstructorInfo { DeclaringType: var dt } && dt == typeof(EventOption))
+            .GroupBy(s => (s.Epoch, s.Index))
+            .Select(g => g.First())
+            .ToArray();
+        if (optionCtors.Length < 2)
+            return false;
+
+        // Check whether the options are sampled with TakeRandom(k) (e.g. TinkerTime.ChooseCardType).
+        var takeRandomStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.Name == "TakeRandom"
+            && s.Call.Arguments is [_, Constant { Data: int k }, ..]
+            && k > 0);
+        int? takeRandomCount = takeRandomStep is not null ? (int)((Constant)takeRandomStep.Call.Arguments[1]).Data! : null;
+
+        // Group options by their condition signature (detects RNG-switched branches like Trial.Accept vs flat options like Trial.Reject).
+        var groups = new List<(string CondKey, List<MethodInfo> Targets)>();
+        var groupIndex = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var ctor in optionCtors)
+        {
+            if (ctor.Call.Arguments.ElementAtOrDefault(1) is not Call
+                {
+                    Method: ConstructorInfo,
+                    Arguments: [_, Constant { Data: MethodInfo targetMethod }],
+                }
+                || targetMethod.DeclaringType != eventType
+                || targetMethod == currentMethod
+                || targetMethod.ReturnType != typeof(Task))
+            {
+                return false;
+            }
+
+            var condKey = string.Join("&", ctor.Conditions.Select(c => $"{NativeRuleText.ValueKey(c.Value)}={c.Expected}"));
+            if (!groupIndex.TryGetValue(condKey, out var idx))
+            {
+                idx = groups.Count;
+                groupIndex[condKey] = idx;
+                groups.Add((condKey, []));
+            }
+            if (!groups[idx].Targets.Contains(targetMethod))
+                groups[idx].Targets.Add(targetMethod);
+        }
+
+        if (groups.Count == 1)
+        {
+            var targets = groups[0].Targets;
+            var hasAbandonWarning = targets.Any(t =>
+                ReadBody(t) is { Incomplete: false } tb
+                && tb.Calls.Any(s => s.Call.Method.DeclaringType?.Name == "NAbandonRunConfirmPopup" && s.Call.Method.Name == "Create"));
+            // Keep pure deterministic Continue/staging pages silent (e.g. MuseumOfTorture.ViewDisplay)
+            // unless they sample a random subset (TakeRandom) or expose an abandon-run trap (Trial.Reject).
+            if (takeRandomCount is null && !hasAbandonWarning)
+                return false;
+
+            var describedOptions = new List<string>(targets.Count);
+            foreach (var target in targets)
+            {
+                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments);
+                if (optGap is not null)
+                {
+                    // Avoid infinite/deep recursion on staging loops (e.g. Reject -> Accept where Accept is depth 1 multi-branch);
+                    // if a branch target itself is another staging page, label it cleanly if it resolves at depth 0.
+                    var (rootText, rootGap) = depth == 0 && optGap == "multi-stage-event-state"
+                        ? DescribeOptionMethod(activeEvent, option, target, 0, enchantments: enchantments)
+                        : (null, optGap);
+                    if (rootGap is not null || string.IsNullOrWhiteSpace(rootText))
+                        return false;
+                    describedOptions.Add($"{target.Name} ({rootText})");
+                }
+                else if (!string.IsNullOrWhiteSpace(optText))
+                {
+                    describedOptions.Add($"{target.Name} ({optText})");
+                }
+                else
+                {
+                    describedOptions.Add(target.Name);
+                }
+            }
+
+            summary = takeRandomCount is { } k && k < targets.Count
+                ? $"choose 1 of {k} random options from: {string.Join("; ", describedOptions)}"
+                : $"offers follow-up choices: {string.Join("; ", describedOptions)}";
+            return true;
+        }
+
+        // Multiple mutually exclusive RNG branches (e.g. Trial.Accept's NextInt(3) switch).
+        var caseSummaries = new List<string>(groups.Count);
+        for (var i = 0; i < groups.Count; i++)
+        {
+            var branchParts = new List<string>(groups[i].Targets.Count);
+            foreach (var target in groups[i].Targets)
+            {
+                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments);
+                if (optGap is not null || string.IsNullOrWhiteSpace(optText))
+                    return false;
+                branchParts.Add($"{target.Name}: {optText}");
+            }
+            caseSummaries.Add($"Case {i + 1}: [{string.Join(" | ", branchParts)}]");
+        }
+
+        summary = $"random outcome ({groups.Count} cases): {string.Join("; ", caseSummaries)}";
+        return true;
+    }
+
+    private static bool TryDescribeLiveFieldDelegateOption(
+        EventModel activeEvent,
+        EventOption? option,
+        NativeRuleBody body,
+        int depth,
+        HashSet<EnchantmentModel>? enchantments,
+        out string? summary,
+        out string? gap)
+    {
+        summary = null;
+        gap = null;
+        if (depth >= 2)
+            return false;
+
+        // Match an option that invokes a Func<Task> field on a live struct/object field of activeEvent
+        // (e.g. EndlessConveyor._currentDish.action()) with optional conditional PlayerCmd.LoseGold.
+        var invokeStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(Func<Task>)
+            && s.Call.Method.Name == "Invoke");
+        if (invokeStep is null)
+            return false;
+
+        if (!TryFindOwnerMemberAndDelegateField(activeEvent.GetType(), invokeStep.Call.Receiver, out var ownerField, out var ownerGetter, out var actionField))
+            return false;
+
+        object? containerValue;
+        try
+        {
+            containerValue = ownerField is not null
+                ? ownerField.GetValue(activeEvent)
+                : ownerGetter?.Invoke(activeEvent, null);
+        }
+        catch
+        {
+            return false;
+        }
+        if (containerValue is null)
+            return false;
+
+        if (actionField.GetValue(containerValue) is not Func<Task> liveAction)
+            return false;
+
+        var idField = containerValue.GetType()
+            .GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .FirstOrDefault(f => f.FieldType == typeof(string) && f.Name.Equals("id", StringComparison.OrdinalIgnoreCase));
+        var currentId = idField?.GetValue(containerValue) as string;
+        if (string.IsNullOrEmpty(currentId))
+            return false;
+
+        // Inspect optional conditional PlayerCmd.LoseGold for free-item exception ID (e.g. _currentDish.id != "GOLDEN_FYSH").
+        var parts = new List<string>();
+        var loseGoldStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(PlayerCmd)
+            && s.Call.Method.Name == nameof(PlayerCmd.LoseGold));
+        if (loseGoldStep is not null)
+        {
+            var goldText = ResolveEventGoldAmount(activeEvent, loseGoldStep.Call.Arguments.ElementAtOrDefault(0));
+            var costLabel = goldText is not null ? $"{goldText} Gold" : "Gold";
+            if (TryExtractInequalityStringConstant(loseGoldStep.Conditions, out var freeId))
+            {
+                if (string.Equals(currentId, freeId, StringComparison.Ordinal))
+                    parts.Add($"free ({freeId} skips the {costLabel} cost)");
+                else
+                    parts.Add($"lose {costLabel}");
+            }
+            else if (loseGoldStep.Conditions.Length == 0)
+            {
+                parts.Add($"lose {costLabel}");
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        var (actionSummary, actionGap) = DescribeOptionMethod(activeEvent, option, liveAction.Method, depth + 1, enchantments: enchantments);
+        if (actionGap is not null || string.IsNullOrWhiteSpace(actionSummary))
+        {
+            summary = null;
+            gap = actionGap ?? "unresolved-live-delegate-action";
+            return true;
+        }
+
+        parts.Add(actionSummary);
+
+        // If the option re-enters SetEventState after rolling a new item, note that the next item is unknown.
+        if (body.Calls.Any(s => typeof(EventModel).IsAssignableFrom(s.Call.Method.DeclaringType) && s.Call.Method.Name == "SetEventState"))
+            parts.Add("rolls a new unknown dish (can grab again or leave)");
+
+        summary = string.Join(", then ", parts);
+        gap = null;
+        return true;
+
+        static bool TryFindOwnerMemberAndDelegateField(
+            Type eventType,
+            Value? receiver,
+            out FieldInfo? fieldOnEvent,
+            out MethodInfo? getterOnEvent,
+            out FieldInfo delegateField)
+        {
+            fieldOnEvent = null;
+            getterOnEvent = null;
+            delegateField = null!;
+            if (receiver is not Field { Member: var df, Receiver: var ownerExpr }
+                || df.FieldType != typeof(Func<Task>))
+            {
+                return false;
+            }
+            delegateField = df;
+            if (ownerExpr is Field { Member: var of, Receiver: Input { Name: "this" } } && of.DeclaringType == eventType)
+            {
+                fieldOnEvent = of;
+                return true;
+            }
+            if (ownerExpr is Call { Method: MethodInfo gm, Receiver: Input { Name: "this" }, Arguments.Length: 0 }
+                && gm.DeclaringType == eventType && gm.Name.StartsWith("get_", StringComparison.Ordinal))
+            {
+                getterOnEvent = gm;
+                return true;
+            }
+            return false;
+        }
+
+        static bool TryExtractInequalityStringConstant(Test[] conditions, out string value)
+        {
+            value = "";
+            foreach (var raw in conditions)
+            {
+                var expr = raw.Value;
+                var expected = raw.Expected;
+                while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+                {
+                    expr = inner;
+                    expected = !expected;
+                }
+                if (expr is Call { Method.DeclaringType: var dt, Method.Name: var mn, Arguments: [var a0, var a1] }
+                    && dt == typeof(string)
+                    && ((mn == "op_Inequality" && expected) || (mn == "op_Equality" && !expected)))
+                {
+                    if (a1 is Constant { Data: string s1 })
+                    {
+                        value = s1;
+                        return true;
+                    }
+                    if (a0 is Constant { Data: string s0 })
+                    {
+                        value = s0;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
     }
 
     private static string? ExtractEventDynamicKey(Value? expr) => expr switch

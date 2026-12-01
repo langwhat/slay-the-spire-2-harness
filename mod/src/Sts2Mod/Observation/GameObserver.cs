@@ -489,6 +489,8 @@ internal sealed class GameObserver(
     private readonly HashSet<(string Owner, string AfflictionId)> _emittedAfflictionRules = [];
     private static readonly FieldInfo? GridEnchantment = typeof(NDeckEnchantSelectScreen)
         .GetField("_enchantment", BindingFlags.Instance | BindingFlags.NonPublic);
+    private static readonly FieldInfo? GridEnchantmentAmount = typeof(NDeckEnchantSelectScreen)
+        .GetField("_enchantmentAmount", BindingFlags.Instance | BindingFlags.NonPublic);
     private static bool _reportedMissingGridEnchantment;
 
     public ImmutableDictionary<string, UpgradePreview> InspectionUpgrades =>
@@ -557,7 +559,10 @@ internal sealed class GameObserver(
                 player.PotionSlots.Count(potion => potion is null),
                 actor.Block,
                 new ResourceBalances(pcs.Energy, pcs.Stars),
-                ObservePowers(actor)),
+                ObservePowers(actor))
+            {
+                Facing = ObservePlayerFacing(actor),
+            },
             player.Relics.Select(registry.GetRef).ToImmutableArray(),
             player.Potions.Select(registry.GetRef).ToImmutableArray(),
             [],
@@ -690,8 +695,8 @@ internal sealed class GameObserver(
             screen = RunScreen.Selection;
             if (hasActiveEvent)
                 currentEvent = ObserveEvent(publishControls: false);
-            if (currentEvent is not null && overlay is NDeckEnchantSelectScreen enchantScreen)
-                selection = ObserveEventEnchantment(enchantScreen, currentEvent.Ref, selection);
+            if (overlay is NDeckEnchantSelectScreen enchantScreen)
+                selection = ObserveEnchantmentSelection(enchantScreen, currentEvent?.Ref ?? "selection", selection);
         }
         // The native map covers the overlay stack, which can still retain settled rewards.
         else if (NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true } map)
@@ -1714,28 +1719,76 @@ internal sealed class GameObserver(
             selected is null ? [] : Refs(selected));
     }
 
-    private SelectionView ObserveEventEnchantment(NDeckEnchantSelectScreen screen, string eventRef, SelectionView selection)
+    internal static PlayerFacing? ObservePlayerFacing(Creature actor) =>
+        actor.GetPower<SurroundedPower>()?.Facing switch
+        {
+            SurroundedPower.Direction.Left => PlayerFacing.Left,
+            SurroundedPower.Direction.Right => PlayerFacing.Right,
+            _ => null,
+        };
+
+    private SelectionView ObserveEnchantmentSelection(NDeckEnchantSelectScreen screen, string owner, SelectionView selection)
     {
         if (GridEnchantment?.GetValue(screen) is not EnchantmentModel enchantment)
         {
             if (!_reportedMissingGridEnchantment)
             {
-                GD.PushWarning("[sts2agent] Unresolved enchantment on the active event selection screen.");
+                if (MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                    GD.PushWarning("[sts2agent] Unresolved enchantment on the active enchantment selection screen.");
                 _reportedMissingGridEnchantment = true;
             }
             return selection;
         }
 
-        if (!EventMechanismReader.ChosenOptionOffersEnchantment(RunManager.Instance.EventSynchronizer.GetLocalEvent(), enchantment))
-            return selection;
+        var amount = GridEnchantmentAmount?.GetValue(screen) is int rawAmount ? rawAmount : 1;
+        var renderedDescription = screen.GetNodeOrNull<RichTextLabel>("%EnchantmentDescription")?.GetParsedText();
+        return ApplyEnchantmentSelectionPreview(enchantment, amount, renderedDescription, owner, selection);
+    }
 
-        var source = new NamedDefinition(enchantment.Title.GetFormattedText(), enchantment.Id.ToString());
-        // The screen formats this offer's description with its current amount.
-        var prompt = screen.GetNodeOrNull<RichTextLabel>("%EnchantmentDescription")?.GetParsedText() is { Length: > 0 } description
+    internal SelectionView ApplyEnchantmentSelectionPreview(
+        EnchantmentModel enchantment,
+        int enchantmentAmount,
+        string? renderedDescription,
+        string owner,
+        SelectionView selection)
+    {
+        var enchantmentId = enchantment.Id.ToString();
+        string title;
+        try
+        {
+            title = enchantment.Title.GetFormattedText();
+            if (string.IsNullOrEmpty(title))
+                title = enchantmentId;
+        }
+        catch
+        {
+            title = enchantmentId;
+        }
+        var source = new NamedDefinition(title, enchantmentId);
+        var description = !string.IsNullOrEmpty(renderedDescription)
+            ? renderedDescription
+            : FormatEnchantmentPreviewDescription(enchantment, enchantmentAmount);
+        var prompt = !string.IsNullOrEmpty(description)
             ? $"{selection.Prompt}\n{description}"
             : selection.Prompt;
-        AddEnchantmentMechanism(eventRef, enchantment);
+        AddEnchantmentMechanism(owner, enchantment, title);
         return selection with { Prompt = prompt, Source = source };
+    }
+
+    private static string? FormatEnchantmentPreviewDescription(EnchantmentModel enchantment, int amount)
+    {
+        try
+        {
+            var mutable = enchantment.IsCanonical ? enchantment.ToMutable() : enchantment;
+            mutable.Amount = amount;
+            mutable.RecalculateValues();
+            var formatted = mutable.DynamicDescription.GetFormattedText();
+            return string.IsNullOrEmpty(formatted) ? null : formatted;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void ObserveRestSite(NRestSiteRoom rest)
