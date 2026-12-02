@@ -110,6 +110,18 @@ def test_startup_records_supplied_material_settings_and_serves_documents(
             )
         if request.url.path == "/control":
             return httpx.Response(200, json={"mode": "paused"})
+        if request.url.path == "/run/bootstrap":
+            return httpx.Response(
+                400,
+                json={
+                    "status": "rejected",
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "Unknown HTTP route or method.",
+                        "fields": ["route"],
+                    },
+                },
+            )
         assert request.url.path == "/action"
         step = native.StepRequest.model_validate_json(request.content)
         observation = terminal(observation)

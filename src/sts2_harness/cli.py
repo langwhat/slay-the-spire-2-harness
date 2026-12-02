@@ -20,9 +20,9 @@ from sts2_harness.entry_materials import EntryMaterials
 from sts2_harness.external_http import run_external
 from sts2_harness.game import ControlWriteError, OperationKind
 from sts2_harness.headless import (
-    DEFAULT_HEADLESS_MAX_FPS,
     HeadlessError,
     HeadlessOptions,
+    PresentationMode,
     StandardRunRecipe,
     run_headless,
 )
@@ -124,6 +124,17 @@ def _build_parser() -> _Parser:
     parser.add_argument("--port", type=int)
     parser.add_argument("--max-fps", type=int, default=None)
     parser.add_argument(
+        "--presentation",
+        choices=[mode.value for mode in PresentationMode],
+        default=None,
+        help="Headless presentation speed (default: instant).",
+    )
+    parser.add_argument(
+        "--no-shadow-ahead",
+        action="store_true",
+        help="Disable the headless instant shadow worker for sts2 start.",
+    )
+    parser.add_argument(
         "--character", choices=[item.value for item in StandardCharacter], default="SILENT"
     )
     parser.add_argument("--ascension", type=int, default=0)
@@ -223,10 +234,25 @@ def _headless_options(arguments: argparse.Namespace) -> HeadlessOptions:
     except ValidationError:
         raise ConfigurationError("Invalid standard headless run recipe.") from None
     headless_output: Path = arguments.output
-    max_fps: int = DEFAULT_HEADLESS_MAX_FPS if arguments.max_fps is None else arguments.max_fps
-    if max_fps <= 0:
+    presentation_arg: str | None = arguments.presentation
+    presentation = (
+        PresentationMode(presentation_arg)
+        if presentation_arg is not None
+        else PresentationMode.INSTANT
+    )
+    max_fps: int | None = arguments.max_fps
+    if max_fps is not None and max_fps <= 0:
         raise ConfigurationError("The headless FPS limit must be positive.")
-    return HeadlessOptions(game, template, headless_output, instance, port, recipe, max_fps=max_fps)
+    return HeadlessOptions(
+        game,
+        template,
+        headless_output,
+        instance,
+        port,
+        recipe,
+        max_fps=max_fps,
+        presentation=presentation,
+    )
 
 
 def _print_configuration_summary(config: Configuration) -> None:
@@ -266,6 +292,10 @@ def main(argv: Sequence[str] | None = None, *, materials: EntryMaterials | None 
             raise ConfigurationError("Minimal mode requires start or headless.")
         if arguments.max_fps is not None and command != "headless":
             raise ConfigurationError("--max-fps requires headless.")
+        if arguments.presentation is not None and command != "headless":
+            raise ConfigurationError("--presentation requires headless.")
+        if arguments.no_shadow_ahead and command != "start":
+            raise ConfigurationError("--no-shadow-ahead requires start.")
         if command == "journal":
             return _inspect_evidence(arguments)
         # argparse is confined to this input boundary; extract concrete values immediately.
@@ -274,6 +304,8 @@ def main(argv: Sequence[str] | None = None, *, materials: EntryMaterials | None 
         overrides = _overrides(settings)
         if minimal:
             overrides["STS2_MINIMAL"] = "true"
+        if arguments.no_shadow_ahead:
+            overrides["STS2_SHADOW_AHEAD"] = "false"
         config = load_configuration(Path(env_file), os.environ, overrides)
         input_port: int | None = arguments.input_port if config.user_input else None
         if command == "headless":
@@ -284,10 +316,11 @@ def main(argv: Sequence[str] | None = None, *, materials: EntryMaterials | None 
                 raise ConfigurationError("Entry materials require builtin driving.")
             mod_url: str = arguments.mod_url
             output_directory: Path = arguments.output
+            game_override: Path | None = arguments.game
             tool_port: int = arguments.tool_port
             asyncio.run(
                 _start(
-                    InteractiveOptions(mod_url, output_directory),
+                    InteractiveOptions(mod_url, output_directory, game=game_override),
                     config,
                     tool_port,
                     materials,

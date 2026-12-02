@@ -1041,6 +1041,18 @@ def test_visual_open_fallback_on_timeout_and_interactive_wiring(
                         status=native.ResultStatus.COMPLETED, observation=current
                     ).to_json(),
                 )
+            if request.url.path == "/run/bootstrap":
+                return httpx.Response(
+                    400,
+                    json={
+                        "status": "rejected",
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "Unknown HTTP route or method.",
+                            "fields": ["route"],
+                        },
+                    },
+                )
             assert request.url.path == "/action"
             wire = native.StepRequest.model_validate_json(request.content)
             if isinstance(wire.step, native.Select):
@@ -1716,6 +1728,18 @@ def test_display_reason_sanitizes_internal_ids_and_refs_while_preserving_raw_jou
                         status=native.ResultStatus.COMPLETED, observation=current
                     ).to_json(),
                 )
+            if request.url.path == "/run/bootstrap":
+                return httpx.Response(
+                    400,
+                    json={
+                        "status": "rejected",
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "Unknown HTTP route or method.",
+                            "fields": ["route"],
+                        },
+                    },
+                )
             assert request.url.path == "/action"
             wire = native.StepRequest.model_validate_json(request.content)
             if isinstance(wire.step, native.Select):
@@ -1873,6 +1897,18 @@ def test_model_failure_and_cancellation_after_preview_post_record_and_replay_cle
                     content=native.StateCompleted(
                         status=native.ResultStatus.COMPLETED, observation=current
                     ).to_json(),
+                )
+            if request.url.path == "/run/bootstrap":
+                return httpx.Response(
+                    400,
+                    json={
+                        "status": "rejected",
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "Unknown HTTP route or method.",
+                            "fields": ["route"],
+                        },
+                    },
                 )
             assert request.url.path == "/action"
             wire = native.StepRequest.model_validate_json(request.content)
@@ -2471,6 +2507,18 @@ def test_canonical_viewer_reasons_and_card_choice_display_reason_contract(tmp_pa
                     content=native.StateCompleted(
                         status=native.ResultStatus.COMPLETED, observation=current
                     ).to_json(),
+                )
+            if request.url.path == "/run/bootstrap":
+                return httpx.Response(
+                    400,
+                    json={
+                        "status": "rejected",
+                        "error": {
+                            "code": "invalid_request",
+                            "message": "Unknown HTTP route or method.",
+                            "fields": ["route"],
+                        },
+                    },
                 )
             assert request.url.path == "/action"
             wire = native.StepRequest.model_validate_json(request.content)

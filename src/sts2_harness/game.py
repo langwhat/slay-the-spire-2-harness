@@ -21,6 +21,8 @@ from sts2_harness.results import Reason, ReasonCode
 
 _INPUT_READINESS_SECONDS = 10.0
 _SETTLE_CONFIRMATION_SECONDS = 30.0
+_LONG_POLL_MAX_MS = 5000
+_LONG_POLL_MIN_ELAPSED_SECONDS = 0.05
 
 
 class RunEndReason(StrEnum):
@@ -334,6 +336,7 @@ class LiveGame:
         on_status: Callable[[native.Status, bool], None] | None = None,
         settle_confirmation_seconds: float | None = None,
         present_card_rewards: bool = False,
+        event_driven_settle: bool = True,
     ) -> None:
         if not namespace:
             raise ValueError("A game session namespace is required.")
@@ -349,6 +352,7 @@ class LiveGame:
         self._stop_requested = stop_requested
         self._on_status = on_status
         self._present_card_rewards = present_card_rewards
+        self._long_poll_supported = event_driven_settle
         self._prefetched_reward_open: (
             tuple[native.RouteKey, str, list[bool], asyncio.Task[RewardOpenResult]] | None
         ) = None
@@ -615,13 +619,65 @@ class LiveGame:
         result = await self._attempt(Endpoint.INSPECT, self._client.inspect(query))
         return result
 
-    async def _status(self, *, waiting: bool = False) -> native.Status:
-        result = await self._attempt(Endpoint.STATUS, self._client.status())
+    async def _status(
+        self,
+        *,
+        waiting: bool = False,
+        wait_op: str | None = None,
+        wait_ready_after: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> native.Status:
+        result, _ = await self._status_timed(
+            waiting=waiting,
+            wait_op=wait_op,
+            wait_ready_after=wait_ready_after,
+            timeout_ms=timeout_ms,
+        )
+        return result
+
+    async def _status_timed(
+        self,
+        *,
+        waiting: bool = False,
+        wait_op: str | None = None,
+        wait_ready_after: int | None = None,
+        timeout_ms: int | None = None,
+        notify_any_run: bool = False,
+    ) -> tuple[native.Status, float]:
+        clock = asyncio.get_running_loop().time
+        use_long_poll = self._long_poll_supported and (
+            wait_op is not None or wait_ready_after is not None
+        )
+        started = clock()
+        if use_long_poll:
+            try:
+                raw = await self._client.status(
+                    wait_op=wait_op,
+                    wait_ready_after=wait_ready_after,
+                    timeout_ms=timeout_ms,
+                )
+            except ClientUnavailable as error:
+                self._received(
+                    NativeAttempt(endpoint=Endpoint.STATUS, reply=IOFailure(reason=error.reason))
+                )
+                raise
+            if isinstance(raw, native.InvalidRequestReply):
+                # Older Mod rejecting query parameters on /status: downgrade to plain polling.
+                self._long_poll_supported = False
+                result = await self._attempt(Endpoint.STATUS, self._client.status())
+                elapsed = 0.0
+            else:
+                self._received(NativeAttempt(endpoint=Endpoint.STATUS, reply=raw))
+                result = raw
+                elapsed = clock() - started
+        else:
+            result = await self._attempt(Endpoint.STATUS, self._client.status())
+            elapsed = 0.0
         if not isinstance(result, native.Status):
             raise GameReadError(result.error.message)
-        if self._on_status is not None and self._same_run(result.location):
+        if self._on_status is not None and (notify_any_run or self._same_run(result.location)):
             self._on_status(result, waiting)
-        return result
+        return result, elapsed
 
     def _same_run(self, location: native.Location) -> bool:
         return (
@@ -635,9 +691,17 @@ class LiveGame:
     async def _admit(self) -> bool:
         clock = asyncio.get_running_loop().time
         waiting_since = clock()
+        wait_ready = False
         while True:
             self._check_stop()
-            status = await self._status(waiting=True)
+            if wait_ready and self._long_poll_supported:
+                remaining = _INPUT_READINESS_SECONDS - (clock() - waiting_since)
+                timeout_ms = max(1, min(_LONG_POLL_MAX_MS, int(max(remaining, 0.1) * 1000)))
+                status, elapsed = await self._status_timed(
+                    waiting=True, wait_ready_after=-1, timeout_ms=timeout_ms
+                )
+            else:
+                status, elapsed = await self._status_timed(waiting=True)
             status = await self._ensure_presentation(status)
             if status.location.run_id is None:
                 raise GameLifetimeEnded(status.location)
@@ -650,16 +714,22 @@ class LiveGame:
                 if not self._wait_for_start:
                     return False
                 waiting_since = clock()
-            elif status.input_readiness in (
+                wait_ready = False
+                await self._wait(1.0)
+                continue
+            if status.input_readiness in (
                 native.InputReadiness.READY,
                 native.InputReadiness.SELECTION,
             ):
                 return True
-            elif clock() - waiting_since >= _INPUT_READINESS_SECONDS:
+            if clock() - waiting_since >= _INPUT_READINESS_SECONDS:
                 raise GameReadError(
                     f"Native input stayed {status.input_readiness.value} while running."
                 )
-            await self._wait(1.0 if status.control_intent is native.ControlIntent.PAUSED else 0.1)
+            was_long_poll = wait_ready and self._long_poll_supported
+            wait_ready = True
+            if not was_long_poll or elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                await self._wait(0.1)
 
     async def _fresh_observation(self) -> native.Observation:
         observation = await self._observe()
@@ -675,8 +745,16 @@ class LiveGame:
             )
         ):
             self._check_stop()
-            await self._wait(0.1)
-            status = await self._status()
+            remaining = deadline - clock()
+            if self._long_poll_supported:
+                timeout_ms = max(1, min(_LONG_POLL_MAX_MS, int(max(remaining, 0.1) * 1000)))
+                status, elapsed = await self._status_timed(
+                    wait_ready_after=observation.stamp.observation_sequence,
+                    timeout_ms=timeout_ms,
+                )
+            else:
+                await self._wait(0.1)
+                status, elapsed = await self._status_timed()
             status = await self._ensure_presentation(status)
             if status.location.run_id is None:
                 raise GameLifetimeEnded(status.location)
@@ -690,6 +768,8 @@ class LiveGame:
                     raise GameReadError(
                         f"Native input stayed {status.input_readiness.value} after admission."
                     )
+                if self._long_poll_supported and elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                    await self._wait(0.1)
                 continue
             observation = await self._observe()
             if (
@@ -700,6 +780,13 @@ class LiveGame:
                 not in (native.InputReadiness.READY, native.InputReadiness.SELECTION)
             ):
                 raise GameReadError("Native input and observation did not agree after admission.")
+            if (
+                self._long_poll_supported
+                and observation.input_readiness
+                not in (native.InputReadiness.READY, native.InputReadiness.SELECTION)
+                and elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS
+            ):
+                await self._wait(0.1)
         return observation
 
     async def _ensure_presentation(
@@ -890,22 +977,25 @@ class LiveGame:
         if reply is not None and not isinstance(reply, native.ReceiptPending):
             return reply
         while True:
-            if clock() >= confirmation_deadline:
+            remaining = confirmation_deadline - clock()
+            if remaining <= 0:
                 return None
+            timeout_ms = max(1, min(_LONG_POLL_MAX_MS, int(remaining * 1000)))
             try:
-                status = await self._attempt(Endpoint.STATUS, self._client.status())
-            except ClientUnavailable:
+                status, elapsed = await self._status_timed(
+                    wait_op=request.operation_id,
+                    timeout_ms=timeout_ms,
+                    notify_any_run=True,
+                )
+            except (ClientUnavailable, GameReadError):
                 return None
-            if not isinstance(status, native.Status):
-                return None
-            if self._on_status is not None:
-                self._on_status(status, False)
             receipt = status.receipt
             if receipt is None or receipt.operation_id != request.operation_id:
                 return None
             if not isinstance(receipt, native.ReceiptPending):
                 return receipt
-            await self._wait(0.1)
+            if not self._long_poll_supported or elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                await self._wait(0.1)
 
     async def _present(
         self, request: native.PresentRequest

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from sts2_harness.client import ModClient
 from sts2_harness.diagnostics import Diagnostics
-from sts2_harness.game import LiveGame
+from sts2_harness.game import GameIO, LiveGame
 from sts2_harness.journal import ArchiveError, Journal, Manifest, RecordedGame
 from sts2_harness.knowledge import Documents
 from sts2_harness.llm.client import Llm
@@ -28,6 +28,7 @@ from sts2_harness.session import (
     RunSession,
     SessionDependencies,
 )
+from sts2_harness.shadow_ahead import LookaheadPolicy, ShadowAheadGame, ShadowSpawner
 from sts2_harness.user_input_values import UserInputSource
 
 
@@ -49,6 +50,8 @@ async def live_session(
     user_input: UserInputSource | None = None,
     display_reasons: bool = False,
     present_card_rewards: bool = False,
+    shadow_spawner: ShadowSpawner | None = None,
+    lookahead_policy: LookaheadPolicy = LookaheadPolicy.OVERLAP_1,
 ) -> AsyncGenerator[RunSession]:
     if model is None and (
         run_factory is None
@@ -78,21 +81,39 @@ async def live_session(
                 journal.close()
 
         resources.callback(close_recording)
-        game = RecordedGame(
-            LiveGame(
+        gui_live = LiveGame(
+            client,
+            namespace=manifest.recording_id,
+            game_instance_id=manifest.game_instance_id,
+            run_id=manifest.run_id,
+            wait_for_start=True,
+            audit=journal,
+            wait=wait,
+            stop_requested=stop_requested,
+            on_status=diagnostics.native_status if diagnostics is not None else None,
+            present_card_rewards=present_card_rewards,
+        )
+        raw_game: GameIO
+        if shadow_spawner is not None:
+            shadow_game = ShadowAheadGame(
                 client,
-                namespace=manifest.recording_id,
-                game_instance_id=manifest.game_instance_id,
-                run_id=manifest.run_id,
-                wait_for_start=True,
-                audit=journal,
+                gui_live,
+                shadow_spawner,
+                gui_instance_id=manifest.game_instance_id,
+                gui_run_id=manifest.run_id,
+                policy=lookahead_policy,
+                diagnostics=journal.diagnostics,
+                output_directory=archive_path.parent,
                 wait=wait,
                 stop_requested=stop_requested,
-                on_status=diagnostics.native_status if diagnostics is not None else None,
-                present_card_rewards=present_card_rewards,
-            ),
-            journal,
-        )
+            )
+            resources.push_async_callback(shadow_game.aclose)
+            raw_game = shadow_game
+            display_hook = shadow_game.display_for_viewer if display_reasons else None
+        else:
+            raw_game = gui_live
+            display_hook = client.display if display_reasons else None
+        game = RecordedGame(raw_game, journal)
 
         def model_client(purpose: ModelPurpose, stream: str) -> ModelClient:
             if model is None:
@@ -105,7 +126,7 @@ async def live_session(
             RecordedDocuments(documents if documents is not None else FileDocuments(), journal),
             model_client,
             journal.record_card_choice,
-            display=client.display if display_reasons else None,
+            display=display_hook,
             viewer_reason=journal.record_viewer_reason,
         )
         async with RunSession(

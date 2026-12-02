@@ -32,6 +32,8 @@ from sts2_harness.llm.client import Llm
 from sts2_harness.llm.messages import ModelUnavailable
 from sts2_harness.results import Reason, ReasonCode
 from sts2_harness.session import RunSession
+from sts2_harness.shadow_ahead import LookaheadPolicy, ShadowSpawner
+from sts2_harness.shadow_spawner import LocalShadowSpawner
 from sts2_harness.user_input_values import UserInputSource
 
 
@@ -39,6 +41,7 @@ from sts2_harness.user_input_values import UserInputSource
 class InteractiveOptions:
     mod_url: str
     output_directory: Path
+    game: Path | None = None
 
 
 type SessionFactory = Callable[
@@ -56,6 +59,8 @@ async def run_interactive(
     materials: EntryMaterials | None = None,
     wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
     user_input: UserInputSource | None = None,
+    shadow_spawner: ShadowSpawner | None = None,
+    lookahead_policy: LookaheadPolicy = LookaheadPolicy.OVERLAP_1,
 ) -> None:
     if configuration.driver is not Driver.BUILTIN:
         raise ConfigurationError("Resident external driving is not implemented.")
@@ -201,6 +206,17 @@ async def run_interactive(
                 )
                 diagnostics.bind_recording(recording_id, location, archive)
 
+                effective_spawner: ShadowSpawner | None = None
+                if configuration.shadow_ahead:
+                    effective_spawner = (
+                        shadow_spawner
+                        if shadow_spawner is not None
+                        else LocalShadowSpawner(
+                            output_directory=directory,
+                            game_override=options.game,
+                            stop_requested=stop_requested.is_set,
+                        )
+                    )
                 session_resource = (
                     session_factory(manifest, archive, diagnostics)
                     if session_factory is not None
@@ -220,6 +236,8 @@ async def run_interactive(
                         user_input=user_input,
                         display_reasons=True,
                         present_card_rewards=True,
+                        shadow_spawner=effective_spawner,
+                        lookahead_policy=lookahead_policy,
                     )
                 )
                 async with session_resource as session:

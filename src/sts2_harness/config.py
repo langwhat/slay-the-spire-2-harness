@@ -65,6 +65,7 @@ class Configuration:
     model: ModelConfiguration | None
     user_input: bool = False
     minimal: bool = False
+    shadow_ahead: bool = True
 
 
 _KEYS = frozenset(
@@ -121,6 +122,7 @@ def load_configuration(
         "STS2_DRIVER",
         "STS2_USER_INPUT",
         "STS2_MINIMAL",
+        "STS2_SHADOW_AHEAD",
         *(f"LLM_{key}" for key in _KEYS if key != "DRIVER"),
     }
     if any(name.startswith(("LLM_", "STS2_")) and name not in known_names for name in defaults):
@@ -147,13 +149,19 @@ def load_configuration(
     raw_minimal = values.get("STS2_MINIMAL", "")
     if raw_minimal not in ("", "true", "false"):
         raise ConfigurationError("Invalid STS2_MINIMAL; choose true or false.")
+    raw_shadow_ahead = values.get("STS2_SHADOW_AHEAD", "")
+    if raw_shadow_ahead not in ("", "true", "false"):
+        raise ConfigurationError("Invalid STS2_SHADOW_AHEAD; choose true or false.")
     if driver is Driver.EXTERNAL:
         if user_input:
             raise ConfigurationError("User input requires builtin driving.")
         if raw_minimal == "true":
             raise ConfigurationError("Minimal mode requires builtin driving.")
-        return Configuration(driver, None, minimal=False)
+        if raw_shadow_ahead == "true":
+            raise ConfigurationError("Shadow-ahead mode requires builtin driving.")
+        return Configuration(driver, None, minimal=False, shadow_ahead=False)
     minimal = raw_minimal != "false"
+    shadow_ahead = raw_shadow_ahead != "false"
     try:
         protocol = Protocol(get("PROTOCOL", Protocol.RESPONSES))
         auth_kind = AuthKind(
@@ -232,6 +240,7 @@ def load_configuration(
         ),
         user_input,
         minimal,
+        shadow_ahead,
     )
 
 

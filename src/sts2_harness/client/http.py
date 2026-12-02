@@ -4,6 +4,7 @@ import json
 from enum import StrEnum
 from types import TracebackType
 from typing import Self
+from urllib.parse import urlencode
 
 import httpx2 as httpx
 from pydantic import MISSING, TypeAdapter, ValidationError
@@ -42,6 +43,7 @@ from sts2_harness.client.models import (
     RewardOpenReply,
     RewardOpenRequest,
     RouteKey,
+    RunBootstrapReply,
     SearchData,
     StateReply,
     Status,
@@ -63,6 +65,7 @@ type RewardCloseResult = RewardCloseReply | InvalidRequestReply | TechnicalError
 
 type StatusResult = Status | InvalidRequestReply | TechnicalError
 type StateResult = StateReply | InvalidRequestReply | TechnicalError
+type RunBootstrapResult = RunBootstrapReply | InvalidRequestReply | TechnicalError
 type InspectResult = InspectReply | InvalidRequestReply | TechnicalError
 type CatalogResult = CatalogReply | InvalidRequestReply | TechnicalError
 type QueryResult = StateResult | InspectResult
@@ -76,6 +79,7 @@ _REWARD_OPEN = TypeAdapter(RewardOpenReply)
 _REWARD_CLOSE = TypeAdapter(RewardCloseReply)
 _STATUS = TypeAdapter(Status)
 _STATE = TypeAdapter(StateReply)
+_RUN_BOOTSTRAP = TypeAdapter(RunBootstrapReply)
 _INSPECT = TypeAdapter(InspectReply)
 _CATALOG = TypeAdapter(CatalogReply)
 _INVALID = TypeAdapter(InvalidRequestReply)
@@ -181,11 +185,37 @@ class ModClient:
             timeout_seconds=timeout_seconds,
         )
 
-    async def status(self) -> StatusResult:
-        return await self._request("GET", "/status", _STATUS)
+    async def status(
+        self,
+        *,
+        wait_op: str | None = None,
+        wait_ready_after: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> StatusResult:
+        if wait_op is not None and wait_ready_after is not None:
+            raise ValueError("wait_op and wait_ready_after are mutually exclusive.")
+        if wait_op is None and wait_ready_after is None:
+            return await self._request("GET", "/status", _STATUS)
+        params: dict[str, str] = {}
+        if wait_op is not None:
+            params["wait_op"] = wait_op
+        if wait_ready_after is not None:
+            params["wait_ready_after"] = str(wait_ready_after)
+        effective_timeout_ms = 5000 if timeout_ms is None else max(1, min(timeout_ms, 5000))
+        params["timeout_ms"] = str(effective_timeout_ms)
+        path = f"/status?{urlencode(params)}"
+        return await self._request(
+            "GET",
+            path,
+            _STATUS,
+            timeout_seconds=max(effective_timeout_ms / 1000.0 + 5.0, 10.0),
+        )
 
     async def state(self) -> StateResult:
         return await self._request("GET", "/state", _STATE)
+
+    async def run_bootstrap(self) -> RunBootstrapResult:
+        return await self._request("GET", "/run/bootstrap", _RUN_BOOTSTRAP)
 
     async def inspect(self, query: InspectQuery) -> InspectResult:
         result = await self._request("POST", "/inspect", _INSPECT, InspectRequest(query=query))

@@ -18,6 +18,7 @@ Run `uv run sts2 check-config` to validate settings offline. It prints only safe
 | `STS2_DRIVER` | `builtin`. `external` runs the [external tool service](running.md#external-gameplay-tools) and needs no model settings. |
 | `STS2_USER_INPUT` | `false`. `true` enables [live user input](running.md#live-user-input). |
 | `STS2_MINIMAL` | `true` for builtin driving (`false` for `external`). Set `false` to switch from [minimal mode](#minimal-mode) to full mode. |
+| `STS2_SHADOW_AHEAD` | `true` for builtin driving (`false` for `external`). Enables the headless instant shadow worker for `sts2 start` (`--no-shadow-ahead` sets `false`). |
 | `LLM_PROTOCOL` | `responses`. Also `chat-completions` or `messages`. |
 | `LLM_MODEL` | Required for builtin driving. |
 | `LLM_BASE_URL` | `https://api.openai.com/v1`; `https://api.anthropic.com` for Messages. |

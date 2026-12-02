@@ -50,25 +50,54 @@ class HeadlessError(Exception):
     """An isolated launch could not be verified; no other game may be adopted."""
 
 
+class PresentationMode(StrEnum):
+    INSTANT = "instant"
+    NORMAL = "normal"
+
+
 class StandardRunRecipe(native.WireModel):
     character: StandardCharacter = StandardCharacter.SILENT
     ascension: Annotated[int, Field(ge=0, le=10)] = 0
     seed: native.Nonempty | None = None
+    continue_existing_run: bool = False
 
 
 DEFAULT_HEADLESS_MAX_FPS = 30
+DEFAULT_HEADLESS_INSTANT_MAX_FPS = 60
+
+
+@dataclass(frozen=True)
+class CopiedProfileFiles:
+    """Read-only source paths copied into an isolated Shadow headless user directory."""
+
+    settings_path: Path | None = None
+    progress_path: Path | None = None
+    prefs_path: Path | None = None
+    current_run_save_path: Path | None = None
 
 
 @dataclass(frozen=True)
 class HeadlessOptions:
     game: Path
-    template_manifest: Path
+    template_manifest: Path | None
     output: Path = Path("runs")
     instance_directory: Path | None = None
     port: int | None = None
     recipe: StandardRunRecipe = StandardRunRecipe()
     startup_timeout_seconds: float = 90.0
-    max_fps: int = DEFAULT_HEADLESS_MAX_FPS
+    max_fps: int | None = None
+    presentation: PresentationMode = PresentationMode.INSTANT
+    copied_profile: CopiedProfileFiles | None = None
+
+    @property
+    def effective_max_fps(self) -> int:
+        if self.max_fps is not None:
+            return self.max_fps
+        return (
+            DEFAULT_HEADLESS_INSTANT_MAX_FPS
+            if self.presentation is PresentationMode.INSTANT
+            else DEFAULT_HEADLESS_MAX_FPS
+        )
 
 
 class BootstrapAttempt(native.WireModel):
@@ -115,6 +144,34 @@ def _candidate_port(requested: int | None) -> int:
 class HeadlessLaunchMode(StrEnum):
     RECIPE = "recipe"
     FRESH_MENU = "fresh_menu"
+    CONTINUE_SAVE = "continue_save"
+
+
+def _copy_profile_files(
+    source: CopiedProfileFiles,
+    user_directory: Path,
+    *,
+    include_run_save: bool,
+) -> None:
+    user_directory.mkdir(parents=True)
+    pairs: list[tuple[Path | None, str]] = [
+        (source.settings_path, "default/1/settings.save"),
+        (source.progress_path, "default/1/modded/profile1/saves/progress.save"),
+        (source.prefs_path, "default/1/modded/profile1/saves/prefs.save"),
+    ]
+    if include_run_save:
+        if source.current_run_save_path is None or not source.current_run_save_path.is_file():
+            raise HeadlessError("Continue launch requires a readable current_run.save file.")
+        pairs.append(
+            (source.current_run_save_path, "default/1/modded/profile1/saves/current_run.save")
+        )
+    for src, relative in pairs:
+        if src is None or not src.is_file():
+            continue
+        destination = user_directory / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, destination)
+        destination.chmod(0o600)
 
 
 class OwnedHeadlessInstance:
@@ -163,7 +220,8 @@ class OwnedHeadlessInstance:
                 raise HeadlessError("The Mod port must be between 1 and 65535.")
             if self.options.startup_timeout_seconds <= 0:
                 raise HeadlessError("The native startup timeout must be positive.")
-            if self.options.max_fps <= 0:
+            effective_max_fps = self.options.effective_max_fps
+            if effective_max_fps <= 0:
                 raise HeadlessError("The headless FPS limit must be positive.")
             game = self.options.game.resolve(strict=True)
             resources = game.parent.parent / "Resources"
@@ -181,9 +239,20 @@ class OwnedHeadlessInstance:
                 (mod / "mod_manifest.json").read_bytes()
             ).version
             self.mod_sha256 = digest(mod / "sts2agent.dll")
-            template = NativeTemplate(self.options.template_manifest)
-            if digest(assembly) != template.evidence.game_assembly_sha256:
-                raise HeadlessError("The native template belongs to a different game assembly.")
+            template: NativeTemplate | None = None
+            if self.options.copied_profile is not None:
+                if self.options.template_manifest is not None:
+                    raise HeadlessError(
+                        "Provide either template_manifest or copied_profile, not both."
+                    )
+            else:
+                if self.options.template_manifest is None:
+                    raise HeadlessError(
+                        "Headless startup requires a native template manifest or copied profile."
+                    )
+                template = NativeTemplate(self.options.template_manifest)
+                if digest(assembly) != template.evidence.game_assembly_sha256:
+                    raise HeadlessError("The native template belongs to a different game assembly.")
             initial_port = _candidate_port(self.options.port)
             output = self.options.output.resolve()
             output.mkdir(parents=True, exist_ok=True)
@@ -199,7 +268,15 @@ class OwnedHeadlessInstance:
             )
             self.diagnostics.lifecycle(Lifecycle.WAITING_GAME)
             self.user_directory = self.directory / "appdata/SlayTheSpire2"
-            self.template = template.copy_to(self.user_directory, output / "templates")
+            if template is not None:
+                self.template = template.copy_to(self.user_directory, output / "templates")
+            else:
+                assert self.options.copied_profile is not None
+                _copy_profile_files(
+                    self.options.copied_profile,
+                    self.user_directory,
+                    include_run_save=self._mode is HeadlessLaunchMode.CONTINUE_SAVE,
+                )
             home = self.directory / "home"
             home.mkdir()
             engine = self.directory / "engine"
@@ -207,7 +284,7 @@ class OwnedHeadlessInstance:
             name = "STS2-Harness-" + uuid4().hex
             (engine / "game.pck").symlink_to(packs[0])
             max_fps_setting = (
-                "" if self._development_replay else f"run/max_fps={self.options.max_fps}\n"
+                "" if self._development_replay else f"run/max_fps={effective_max_fps}\n"
             )
             (engine / "override.cfg").write_text(
                 '[application]\nrun/main_scene="res://harness_audio/game.tscn"\n'
@@ -289,8 +366,13 @@ class OwnedHeadlessInstance:
             ):
                 raise HeadlessError("The native probe did not prepare headless audio isolation.")
             start = self.directory / "start.json"
-            if self._mode is HeadlessLaunchMode.RECIPE:
-                start.write_text(self.options.recipe.model_dump_json(), encoding="utf-8")
+            if self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE):
+                recipe = (
+                    self.options.recipe.model_copy(update={"continue_existing_run": True})
+                    if self._mode is HeadlessLaunchMode.CONTINUE_SAVE
+                    else self.options.recipe
+                )
+                start.write_text(recipe.model_dump_json(), encoding="utf-8")
                 self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
             if self._development_checkpoints:
                 self.environment["STS2_ALLOW_CHECKPOINTS"] = "true"
@@ -300,6 +382,8 @@ class OwnedHeadlessInstance:
                     self.environment["STS2AGENT_REPLAY_PRESENTATION"] = "instant"
                 if self._replay_time_scale is not None:
                     self.environment["STS2AGENT_REPLAY_TIME_SCALE"] = str(self._replay_time_scale)
+            elif self.options.presentation is PresentationMode.INSTANT:
+                self.environment["STS2AGENT_PRESENTATION"] = PresentationMode.INSTANT.value
             self.environment["STS2AGENT_GRACEFUL_HEADLESS_EXIT"] = "1"
             self._outputs = tuple(
                 BoundedChildOutput(self.directory, stream) for stream in ChildStream
@@ -337,7 +421,15 @@ class OwnedHeadlessInstance:
                         ) from None
                     start.with_name(start.name + ".result.json").unlink(missing_ok=True)
                     shutil.rmtree(self.user_directory)
-                    template.copy_to(self.user_directory, output / "templates")
+                    if template is not None:
+                        template.copy_to(self.user_directory, output / "templates")
+                    else:
+                        assert self.options.copied_profile is not None
+                        _copy_profile_files(
+                            self.options.copied_profile,
+                            self.user_directory,
+                            include_run_save=self._mode is HeadlessLaunchMode.CONTINUE_SAVE,
+                        )
             raise AssertionError("Native launch attempts exhausted.")
         except SessionStopped:
             if self.diagnostics is not None:
@@ -391,13 +483,16 @@ class OwnedHeadlessInstance:
                 owners = {int(value) for value in stdout.split()}
                 if owners and owners != {self.process.pid}:
                     raise _PortCollision()
-                if not owners or (self._mode is HeadlessLaunchMode.RECIPE and not receipt.exists()):
+                if not owners or (
+                    self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE)
+                    and not receipt.exists()
+                ):
                     previous = None
                     previous_menu = None
                     await asyncio.sleep(0.1)
                     continue
                 try:
-                    if self._mode is HeadlessLaunchMode.RECIPE:
+                    if self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE):
                         self.receipt = NativeStartReceipt.model_validate_json(receipt.read_bytes())
                     status = await client.status()
                     self.bootstrap(Endpoint.STATUS, status)

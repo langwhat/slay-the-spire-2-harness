@@ -211,6 +211,18 @@ class Campaign:
                     "error": {"code": "action_unavailable", "message": "Presentation unavailable."},
                 },
             )
+        if request.url.path == "/run/bootstrap":
+            return httpx.Response(
+                400,
+                json={
+                    "status": "rejected",
+                    "error": {
+                        "code": "invalid_request",
+                        "message": "Unknown HTTP route or method.",
+                        "fields": ["route"],
+                    },
+                },
+            )
         assert request.url.path == "/action"
         step = native.StepRequest.model_validate_json(request.content)
         self.actions.append(step)
