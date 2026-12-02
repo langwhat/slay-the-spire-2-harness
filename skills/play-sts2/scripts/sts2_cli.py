@@ -1027,12 +1027,16 @@ def _active_selection_offer_info(state: JsonObj, sel: JsonObj) -> tuple[set[str]
             of_contents = {_str(c) for c in _as_list(of.get("contents")) if c is not None}
             if of_contents and of_contents == cand_set:
                 matched.append(of)
-    if not matched and state.get("screen") == "rewards":
+    if not matched and not sel_offer_ref and state.get("screen") == "rewards":
         card_offers = [
             of for of in offers if of.get("kind") == "card" and of.get("requires_selection") is True
         ]
         if len(card_offers) == 1:
-            matched.append(card_offers[0])
+            of_contents = {
+                _str(c) for c in _as_list(card_offers[0].get("contents")) if c is not None
+            }
+            if not of_contents or not cand_set or of_contents == cand_set:
+                matched.append(card_offers[0])
 
     active_offer_refs: set[str] = set()
     active_action_refs: set[str] = set()
@@ -1699,7 +1703,7 @@ def render_reply(
     if sel and not combat_exit and not run_entered_combat:
         src = _as_dict(sel.get("source"))
         src_s = f" source={src.get('name')}({src.get('definition_id')})" if src else ""
-        min_n = _int(sel.get("min"), 0)
+        min_n = _int(sel.get("min"), -1)
         hint_parts = ['{"kind":"select","refs":[...]}']
         if min_n == 0:
             hint_parts.append('{"kind":"select","refs":[]} to skip/close')

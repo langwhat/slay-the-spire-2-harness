@@ -1362,6 +1362,80 @@ def test_active_selection_renders_before_blocked_actions_and_hides_open_offer_in
     assert "reroll_card_reward" not in rendered_mand
     assert "ACTIONS" not in rendered_mand
 
+    # Non-matching offer_ref or mismatched candidates must not tag an unrelated can_reroll offer,
+    # and a missing min must not advertise select [].
+    unrelated_by_ref = _base_run_payload(
+        offers=[
+            {
+                "ref": "offer-card-1",
+                "kind": "card",
+                "contents": ["card-opt-1"],
+                "actions": ["act-open-card"],
+                "requires_selection": True,
+                "can_reroll": True,
+            }
+        ],
+        actions=[
+            {
+                "ref": "act-open-card",
+                "label": "Choose a Card",
+                "enabled": True,
+                "subject": "offer-card-1",
+            }
+        ],
+        selection={
+            "prompt": "Choose a deck card to upgrade",
+            "source": None,
+            "max": 1,
+            "candidates": ["card-1"],
+            "selected": [],
+            "offer_ref": "offer-other",
+        },
+        objects={"card-opt-1": card_a},
+        descriptions={"card-opt-1": "Deal 9 damage. Draw 1 card."},
+    )
+    rendered_unrelated_ref = _render_reply(unrelated_by_ref, {})
+    assert "[OPEN IN SELECTION]" not in rendered_unrelated_ref
+    assert "reroll_card_reward" not in rendered_unrelated_ref
+    assert "to skip/close" not in rendered_unrelated_ref
+    assert "act-open-card |" in rendered_unrelated_ref
+
+    mismatched_cands = _base_run_payload(
+        offers=[
+            {
+                "ref": "offer-card-1",
+                "kind": "card",
+                "contents": ["card-opt-1"],
+                "actions": ["act-open-card"],
+                "requires_selection": True,
+                "can_reroll": True,
+            }
+        ],
+        actions=[
+            {
+                "ref": "act-open-card",
+                "label": "Choose a Card",
+                "enabled": True,
+                "subject": "offer-card-1",
+            }
+        ],
+        selection={
+            "prompt": "Choose a deck card to remove",
+            "source": None,
+            "min": None,
+            "max": 1,
+            "candidates": ["card-1"],
+            "selected": [],
+        },
+        objects={"card-opt-1": card_a},
+        descriptions={"card-opt-1": "Deal 9 damage. Draw 1 card."},
+    )
+    rendered_mismatched = _render_reply(mismatched_cands, {})
+    assert "[OPEN IN SELECTION]" not in rendered_mismatched
+    assert "reroll_card_reward" not in rendered_mismatched
+    assert "to skip/close" not in rendered_mismatched
+    assert "act-open-card |" in rendered_mismatched
+
 
 def test_paused_control_unavailable_and_non_ready_control_visibility() -> None:
     paused = _base_run_payload(
