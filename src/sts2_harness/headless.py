@@ -41,6 +41,7 @@ from sts2_harness.journal import (
 from sts2_harness.live_session import live_session
 from sts2_harness.llm.client import Llm
 from sts2_harness.llm.messages import ModelUnavailable
+from sts2_harness.mirror_correspondence import is_fresh_room_entry_run_save
 from sts2_harness.native_template import NativeTemplate, TemplateError, TemplateEvidence, digest
 from sts2_harness.session import RunSession
 from sts2_harness.user_input_values import UserInputSource
@@ -174,6 +175,12 @@ def snapshot_profile_files(
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, destination)
         destination.chmod(0o444)
+    if include_run_save:
+        copied_run_save = snapshot_directory / f"{profile_saves}/current_run.save"
+        if not is_fresh_room_entry_run_save(copied_run_save):
+            raise HeadlessError(
+                "Copied current_run.save is not a clean room-entry save (pre_finished_room set)."
+            )
 
 
 def restore_profile_snapshot(snapshot_directory: Path, user_directory: Path) -> None:
@@ -621,14 +628,22 @@ class OwnedHeadlessInstance:
         try:
             await asyncio.wait((op_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
             if stop_task.done() and not op_task.done():
-                op_task.cancel()
-                await asyncio.gather(op_task, return_exceptions=True)
                 raise SessionStopped()
             return op_task.result()
         finally:
             if not stop_task.done():
                 stop_task.cancel()
-            await asyncio.gather(stop_task, return_exceptions=True)
+            if not op_task.done():
+                op_task.cancel()
+            cleanup = asyncio.gather(op_task, stop_task, return_exceptions=True)
+            cancellation: asyncio.CancelledError | None = None
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as error:
+                    cancellation = error
+            if cancellation is not None:
+                raise cancellation
 
     async def _probe_output(self, process: asyncio.subprocess.Process) -> bytes:
         assert process.stdout is not None and process.stderr is not None

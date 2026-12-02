@@ -271,11 +271,19 @@ async def _await_with_stop[T](
     try:
         await asyncio.wait((op_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
         if stop_task.done() and not op_task.done():
-            op_task.cancel()
-            await asyncio.gather(op_task, return_exceptions=True)
             raise SessionStopped()
         return op_task.result()
     finally:
         if not stop_task.done():
             stop_task.cancel()
-        await asyncio.gather(stop_task, return_exceptions=True)
+        if not op_task.done():
+            op_task.cancel()
+        cleanup = asyncio.gather(op_task, stop_task, return_exceptions=True)
+        cancellation: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            try:
+                await asyncio.shield(cleanup)
+            except asyncio.CancelledError as error:
+                cancellation = error
+        if cancellation is not None:
+            raise cancellation

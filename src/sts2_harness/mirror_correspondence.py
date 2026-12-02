@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from pydantic import JsonValue, TypeAdapter
 
@@ -99,6 +100,19 @@ def is_transient_mismatch(field_path: str | None) -> bool:
 
 def _value(observation: native.Observation) -> JsonValue:
     return _JSON.validate_json(observation.to_json())
+
+
+def is_fresh_room_entry_run_save(path: Path) -> bool:
+    """Return True iff path is a readable JSON run save without a stale pre_finished_room."""
+    if not path.is_file():
+        return False
+    try:
+        parsed = _JSON.validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    return parsed.get("pre_finished_room") is None
 
 
 def canonical_digest(observation: native.Observation) -> str:

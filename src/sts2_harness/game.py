@@ -777,7 +777,15 @@ class LiveGame:
                         ) from None
                     raise
             else:
-                status, elapsed = await self._status_timed(waiting=True)
+                remaining = readiness_deadline - clock()
+                if remaining <= 0:
+                    raise GameReadError(
+                        f"Native input stayed {last_readiness.value} while running."
+                    )
+                status, elapsed = await self._status_timed(
+                    waiting=True,
+                    deadline=readiness_deadline,
+                )
             last_readiness = status.input_readiness
             status = await self._ensure_presentation(status)
             if status.location.run_id is None:

@@ -38,6 +38,7 @@ from sts2_harness.mirror_correspondence import (
     CorrespondenceMatch,
     MirrorCorrespondence,
     canonical_digest,
+    is_fresh_room_entry_run_save,
     is_transient_mismatch,
     translate_step,
 )
@@ -71,13 +72,6 @@ class QueuedDisplay:
 
 
 @dataclass(frozen=True, slots=True)
-class QueuedPresentation:
-    shadow_before: native.Observation
-    edges: tuple[native.PresentationEdge, ...]
-    displays_before: tuple[QueuedDisplay, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
 class QueuedStep:
     batch_id: int
     shadow_before: native.Observation
@@ -87,7 +81,7 @@ class QueuedStep:
     displays_before: tuple[QueuedDisplay, ...] = ()
 
 
-type MirrorItem = QueuedStep | QueuedPresentation
+type MirrorItem = QueuedStep
 
 
 class ShadowHandle(Protocol):
@@ -107,21 +101,6 @@ class ShadowSpawner(Protocol):
     async def spawn_new_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None: ...
 
     async def spawn_continue_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None: ...
-
-
-def _synthetic_presented_ok(
-    route: native.RouteKey, edges: tuple[native.PresentationEdge, ...], number: int
-) -> GameReply[Presented]:
-    operation_id = f"shadow-present:{number}"
-    request = native.PresentRequest(operation_id=operation_id, expected_route=route, edges=edges)
-    receipt = native.PresentationCompleted(
-        operation_id=operation_id,
-        status=native.ResultStatus.COMPLETED,
-        drawing=native.PresentationDrawing.SHOWN,
-        restoration=native.PresentationRestoration.RESTORED,
-        gate=native.PresentationGate.OPEN,
-    )
-    return GameReply[Presented](outcome=Presented(request=request, receipt=receipt))
 
 
 def _rejected_presentation_route_changed(
@@ -299,6 +278,7 @@ class ShadowAheadGame:
         self._gui_ended: bool = False
         self._gui_ended_location: native.Location | None = None
         self._gui_paused_in_mirror: bool = False
+        self._confirmed_terminal_item: QueuedStep | None = None
 
     @property
     def mode(self) -> MirrorMode:
@@ -357,7 +337,17 @@ class ShadowAheadGame:
         if task is not None:
             if not task.done():
                 task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            cancellation: asyncio.CancelledError | None = None
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError as error:
+                    if not task.done():
+                        cancellation = error
+                except Exception:
+                    break
+            if cancellation is not None:
+                raise cancellation
 
     async def _run_locked_open_card_reward(
         self, route: native.RouteKey, offer: str
@@ -377,7 +367,16 @@ class ShadowAheadGame:
                     )
                 )
             gui_route, gui_offer = translated
-            return await self._gui.open_card_reward(gui_route, gui_offer)
+            try:
+                return await self._gui.open_card_reward(gui_route, gui_offer)
+            except asyncio.CancelledError:
+                # Drain any shielded in-flight /rewards/open inside LiveGame BEFORE releasing
+                # _gui_mutation_lock so no concurrent GUI mutation can overlap it.
+                drain = asyncio.create_task(self._gui.cancel_open_card_reward())
+                while not drain.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.shield(drain)
+                raise
 
     async def open_card_reward(
         self, route: native.RouteKey, offer: str
@@ -462,6 +461,10 @@ class ShadowAheadGame:
                 self._synthetic_counter += 1
                 return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
             return await self._gui.present(route, edges)
+        if self._gui_ended:
+            loc = self._gui_ended_location
+            await self._close_shadow()
+            return GameReply[Presented](outcome=LifetimeEnded(location=loc))
         if self._diverged_reason is not None:
             await self._fallback_to_direct_gui(self._diverged_reason)
             self._synthetic_counter += 1
@@ -469,30 +472,62 @@ class ShadowAheadGame:
         assert self._shadow is not None
         shadow_obs = await self._read_shadow_observation()
         if shadow_obs is None:
+            await self._drain_on_shadow_failure()
             await self._fallback_to_direct_gui("shadow_observe_failed_before_present")
             self._synthetic_counter += 1
             return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
-        displays = tuple(self._pending_displays)
-        self._pending_displays.clear()
 
-        # When foreground GUI is idle and unpaused, execute map presentation directly and return
-        # its true outcome so locked/failed presentations surface immediately instead of stalling.
-        if self._can_preview_on_gui():
-            direct_reply = await self._present_directly_on_idle_gui(
+        # Drain queued mirror steps and execute map presentation synchronously against GUI so
+        # callers always receive the real Presented result instead of a synthetic success.
+        clock = asyncio.get_running_loop().time
+        busy_deadline = clock() + 10.0
+        while True:
+            if self._stop_requested is not None and self._stop_requested():
+                raise SessionStopped
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                return GameReply[Presented](outcome=LifetimeEnded(location=loc))
+            if self._diverged_reason is not None:
+                await self._fallback_to_direct_gui(self._diverged_reason)
+                self._synthetic_counter += 1
+                return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
+            if self._gui_paused_in_mirror:
+                resumed = await self._wait_pause_resume_and_reconcile()
+                if not resumed or self.mode is MirrorMode.DIRECT_GUI:
+                    self._synthetic_counter += 1
+                    return _rejected_presentation_route_changed(
+                        route, edges, self._synthetic_counter
+                    )
+                busy_deadline = clock() + 10.0
+                continue
+            if (
+                not self._gui_idle.is_set()
+                or bool(self._pending_items)
+                or self._active_item is not None
+            ):
+                await self._wait_mirror_progress()
+                busy_deadline = clock() + 10.0
+                continue
+
+            displays = tuple(self._pending_displays)
+            self._pending_displays.clear()
+            direct_reply, retry_state = await self._present_directly_on_idle_gui(
                 route, edges, shadow_obs, displays
             )
             if direct_reply is not None:
                 return direct_reply
-
-        await self._enqueue_mirror_item(
-            QueuedPresentation(
-                shadow_before=shadow_obs,
-                edges=edges,
-                displays_before=displays,
-            )
-        )
-        self._synthetic_counter += 1
-        return _synthetic_presented_ok(route, edges, self._synthetic_counter)
+            # Restore unsent displays if GUI was paused/busy and we need to retry.
+            if displays:
+                self._pending_displays[:0] = list(displays)
+            if retry_state == "paused":
+                self._gui_paused_in_mirror = True
+                continue
+            if retry_state == "failed" or clock() >= busy_deadline:
+                await self._fallback_to_direct_gui("gui_unavailable_for_present")
+                self._synthetic_counter += 1
+                return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
+            await self._wait(0.05)
 
     async def _present_directly_on_idle_gui(
         self,
@@ -500,7 +535,7 @@ class ShadowAheadGame:
         edges: tuple[native.PresentationEdge, ...],
         shadow_obs: native.Observation,
         displays: tuple[QueuedDisplay, ...],
-    ) -> GameReply[Presented] | None:
+    ) -> tuple[GameReply[Presented] | None, str]:
         mismatch_reason: str | None = None
         ended_location: native.Location | None = None
         ended = False
@@ -512,10 +547,10 @@ class ShadowAheadGame:
                 or not self._mirror_resume_gate.is_set()
                 or self._corr is None
             ):
-                return None
+                return None, "busy"
             gui_status = await self._read_gui_status()
             if isinstance(gui_status, GameReply):
-                return None
+                return None, "failed"
             if (
                 gui_status.location.run_id is None
                 or not self._same_gui_run(gui_status.location)
@@ -523,16 +558,22 @@ class ShadowAheadGame:
             ):
                 ended = True
                 ended_location = gui_status.location
+            elif gui_status.control_intent is native.ControlIntent.PAUSED:
+                return None, "paused"
             elif (
-                gui_status.control_intent is native.ControlIntent.PAUSED
-                or gui_status.input_readiness
-                not in (native.InputReadiness.READY, native.InputReadiness.SELECTION)
+                gui_status.presentation is not None
+                and gui_status.presentation.phase is native.PresentationPhase.SETTLED_UNVERIFIED
             ):
-                return None
+                mismatch_reason = "present_gate_locked"
+            elif gui_status.input_readiness not in (
+                native.InputReadiness.READY,
+                native.InputReadiness.SELECTION,
+            ):
+                return None, "busy"
             else:
                 gui_obs = await self._read_gui_observation()
                 if gui_obs is None:
-                    return None
+                    return None, "busy"
                 check = self._corr.compare(
                     shadow_obs,
                     gui_obs,
@@ -564,29 +605,38 @@ class ShadowAheadGame:
         if ended:
             await self._mark_gui_ended(ended_location)
             await self._close_shadow()
-            return GameReply[Presented](outcome=LifetimeEnded(location=ended_location))
+            return GameReply[Presented](outcome=LifetimeEnded(location=ended_location)), "done"
         if mismatch_reason is not None:
             await self._fallback_to_direct_gui(mismatch_reason)
             self._synthetic_counter += 1
-            return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
+            return (
+                _rejected_presentation_route_changed(route, edges, self._synthetic_counter),
+                "done",
+            )
         if route_invalid:
             self._synthetic_counter += 1
-            return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
+            return (
+                _rejected_presentation_route_changed(route, edges, self._synthetic_counter),
+                "done",
+            )
         assert reply is not None
         if isinstance(reply.outcome, LifetimeEnded):
             await self._mark_gui_ended(reply.outcome.location)
             await self._close_shadow()
-            return reply
+            return reply, "done"
         failure_reason = self._presentation_failure_reason(reply)
         if failure_reason is not None:
             await self._fallback_to_direct_gui(failure_reason)
         if isinstance(reply.outcome, Presented):
             request = reply.outcome.request.model_copy(update={"expected_route": route})
-            return GameReply[Presented](
-                outcome=Presented(request=request, receipt=reply.outcome.receipt),
-                observations=(),
+            return (
+                GameReply[Presented](
+                    outcome=Presented(request=request, receipt=reply.outcome.receipt),
+                    observations=(),
+                ),
+                "done",
             )
-        return reply
+        return reply, "done"
 
     @staticmethod
     def _presentation_failure_reason(reply: GameReply[Presented]) -> str | None:
@@ -701,6 +751,11 @@ class ShadowAheadGame:
         assert self._shadow is not None
         reply = await self._shadow.live.observe()
         if not isinstance(reply.outcome, Observed):
+            await self._drain_on_shadow_failure()
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                return GameReply[Observed](outcome=LifetimeEnded(location=loc))
             await self._fallback_to_direct_gui(f"shadow_observe_failed:{reply.outcome.kind}")
             return await self._gui.observe()
         return self._virtualize_observed(reply)
@@ -734,6 +789,11 @@ class ShadowAheadGame:
             elif isinstance(result, (native.ReadError, native.TechnicalError)):
                 inspect_unavailable_reason = f"shadow_inspect_unavailable:{result.error.code.value}"
         if inspect_unavailable_reason is not None:
+            await self._drain_on_shadow_failure()
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                return GameReply[Inspected](outcome=LifetimeEnded(location=loc))
             await self._fallback_to_direct_gui(inspect_unavailable_reason)
             if query.area in (native.InspectArea.MAP, native.InspectArea.COMBAT_HISTORY):
                 return await self._gui.inspect(query)
@@ -764,6 +824,11 @@ class ShadowAheadGame:
             elif isinstance(result, native.TechnicalError):
                 catalog_unavailable_reason = f"shadow_catalog_unavailable:{result.error.code.value}"
         if catalog_unavailable_reason is not None:
+            await self._drain_on_shadow_failure()
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                return GameReply[Cataloged](outcome=LifetimeEnded(location=loc))
             await self._fallback_to_direct_gui(catalog_unavailable_reason)
             return await self._gui.catalog(request)
         return reply
@@ -785,12 +850,15 @@ class ShadowAheadGame:
                 return _rejected_route_changed(route, step, self._synthetic_counter)
             return await self._gui.settle(route, step)
 
-        if self._batch_gate_pending:
+        # Always run the live GUI gate on the first step of EVERY batch (including Batch 1)
+        # so an idle pause right after admit() cannot let a Shadow action slip through.
+        if self._batch_gate_pending or not self._settled_in_current_batch:
             gate_result = await self._wait_batch_gate(route, step)
             if gate_result is not None:
                 return gate_result
-            self._active_batch_id += 1
-            self._batch_gate_pending = False
+            if self._batch_gate_pending:
+                self._active_batch_id += 1
+                self._batch_gate_pending = False
 
         assert self._shadow is not None
         shadow_route = self._to_shadow_route(route)
@@ -831,30 +899,25 @@ class ShadowAheadGame:
             self._settled_in_current_batch = True
             self._last_settled_step = step
             boundary = reply.outcome.receipt.boundary
-            shadow_after = (
-                None
-                if boundary is native.InputReadiness.TERMINAL
-                else await self._read_shadow_observation()
-            )
+            shadow_after = await self._read_shadow_observation()
             displays = tuple(self._pending_displays)
             self._pending_displays.clear()
             batch_id = self._active_batch_id if self._active_batch_id > 0 else 1
             if self._active_batch_id == 0:
                 self._active_batch_id = 1
-            await self._enqueue_mirror_item(
-                QueuedStep(
-                    batch_id=batch_id,
-                    shadow_before=shadow_before,
-                    shadow_after=shadow_after,
-                    step=step,
-                    shadow_boundary=boundary,
-                    displays_before=displays,
-                )
+            queued_step = QueuedStep(
+                batch_id=batch_id,
+                shadow_before=shadow_before,
+                shadow_after=shadow_after,
+                step=step,
+                shadow_boundary=boundary,
+                displays_before=displays,
             )
+            await self._enqueue_mirror_item(queued_step)
             if boundary is native.InputReadiness.TERMINAL:
                 # Virtualize before _close_shadow() clears the Shadow-to-GUI node map.
                 virtualized_terminal = self._virtualize_settlement(reply)
-                drain = await self._drain_gui_until_terminal()
+                drain = await self._drain_gui_until_terminal(queued_step)
                 if drain is TerminalDrainOutcome.CONFIRMED_TERMINAL:
                     await self._close_shadow()
                     return virtualized_terminal
@@ -931,11 +994,13 @@ class ShadowAheadGame:
     def _can_mode_b_room_entry_bootstrap(
         self, bootstrap: native.RunBootstrap, gui_obs: native.Observation
     ) -> bool:
+        save_path = bootstrap.profile_files.current_run_save_path
         if not (
             bootstrap.save_idle
             and bootstrap.action_queue_empty
             and bootstrap.has_run_save
-            and bootstrap.profile_files.current_run_save_path is not None
+            and save_path is not None
+            and is_fresh_room_entry_run_save(Path(save_path))
         ):
             return False
         state = gui_obs.state
@@ -1040,6 +1105,7 @@ class ShadowAheadGame:
             self._gui_ended = False
             self._gui_ended_location = None
             self._gui_paused_in_mirror = False
+            self._confirmed_terminal_item = None
             self._unloaded_room_shadow_node_id = (
                 handle.opening.location.node_id if match.allowed_unloaded_room else None
             )
@@ -1097,8 +1163,7 @@ class ShadowAheadGame:
         if isinstance(self._active_item, QueuedStep):
             batches.add(self._active_item.batch_id)
         for item in self._pending_items:
-            if isinstance(item, QueuedStep):
-                batches.add(item.batch_id)
+            batches.add(item.batch_id)
         return len(batches)
 
     def _allow_unloaded_for(self, shadow_obs: native.Observation) -> bool:
@@ -1145,10 +1210,7 @@ class ShadowAheadGame:
 
                     requeue = False
                     try:
-                        if isinstance(item, QueuedPresentation):
-                            await self._execute_mirrored_presentation(item, ready_obs)
-                        else:
-                            requeue = await self._execute_mirrored_step(item, ready_obs)
+                        requeue = await self._execute_mirrored_step(item, ready_obs)
                     finally:
                         if requeue:
                             self._pending_items.appendleft(item)
@@ -1164,10 +1226,7 @@ class ShadowAheadGame:
                     await self._notify_mirror_state()
                     return
 
-                if isinstance(item, QueuedStep) and not any(
-                    isinstance(queued, QueuedStep) and queued.batch_id == item.batch_id
-                    for queued in self._pending_items
-                ):
+                if not any(queued.batch_id == item.batch_id for queued in self._pending_items):
                     self._gui_completed_batch_id = max(
                         self._gui_completed_batch_id, item.batch_id
                     )
@@ -1298,46 +1357,6 @@ class ShadowAheadGame:
             return None
         return state_reply.observation
 
-    async def _execute_mirrored_presentation(
-        self, item: QueuedPresentation, gui_obs: native.Observation
-    ) -> None:
-        assert self._corr is not None
-        check = self._corr.compare(
-            item.shadow_before,
-            gui_obs,
-            allow_unloaded_room=self._allow_unloaded_for(item.shadow_before),
-            commit=False,
-        )
-        if not check.matched:
-            await self._trigger_divergence(
-                f"present:{check.field_path or 'state_mismatch'}", item, gui_obs
-            )
-            return
-        for cue in item.displays_before:
-            with suppress(ClientUnavailable):
-                await self._gui_client.display(cue.text)
-        loc = gui_obs.location
-        if (
-            loc.run_id is None
-            or loc.node_id is None
-            or loc.owner is not native.DecisionOwner.RUN
-            or not isinstance(gui_obs.state, native.RunState)
-        ):
-            return
-        gui_route = native.RouteKey(
-            game_instance_id=loc.game_instance_id,
-            run_id=loc.run_id,
-            node_id=loc.node_id,
-            owner=loc.owner,
-        )
-        reply = await self._mirror_gui.present(gui_route, item.edges)
-        if isinstance(reply.outcome, LifetimeEnded):
-            await self._mark_gui_ended(reply.outcome.location)
-            return
-        failure_reason = self._presentation_failure_reason(reply)
-        if failure_reason is not None:
-            await self._trigger_divergence(failure_reason, item, gui_obs)
-
     async def _execute_mirrored_step(
         self, item: QueuedStep, gui_obs: native.Observation
     ) -> bool:
@@ -1428,11 +1447,12 @@ class ShadowAheadGame:
             await self._trigger_divergence("receipt.boundary", item, current_gui_obs)
             return False
 
+        if receipt.boundary is native.InputReadiness.TERMINAL:
+            self._confirmed_terminal_item = item
+            return False
+
         # Verify settled GUI post-state matches Shadow's post-state when available.
-        if (
-            item.shadow_after is not None
-            and receipt.boundary is not native.InputReadiness.TERMINAL
-        ):
+        if item.shadow_after is not None:
             gui_after = await self._read_gui_observation()
             if gui_after is not None:
                 self._last_gui_location = gui_after.location
@@ -1696,8 +1716,8 @@ class ShadowAheadGame:
                 break
             await self._wait_mirror_progress(timeout=min(0.2, max(0.01, deadline - clock())))
 
-    async def _drain_gui_until_terminal(self) -> TerminalDrainOutcome:
-        """Bounded drain requiring Foreground GUI to confirm TERMINAL on the same run identity."""
+    async def _drain_gui_until_terminal(self, terminal_item: QueuedStep) -> TerminalDrainOutcome:
+        """Bounded drain requiring GUI to settle terminal_item and match TERMINAL outcome."""
         clock = asyncio.get_running_loop().time
         deadline = clock() + self._terminal_drain_timeout_seconds
 
@@ -1723,6 +1743,14 @@ class ShadowAheadGame:
                     await self._wait_mirror_progress(timeout=min(0.2, remaining))
 
                 if self._diverged_reason is not None:
+                    return TerminalDrainOutcome.DIVERGED
+                # GUI MUST have actually executed and settled the mirrored terminal step!
+                if self._confirmed_terminal_item is not terminal_item:
+                    if self._gui_ended and (
+                        self._gui_ended_location is None
+                        or not self._same_gui_run(self._gui_ended_location)
+                    ):
+                        return TerminalDrainOutcome.LIFETIME_CHANGED
                     return TerminalDrainOutcome.DIVERGED
 
                 while True:
@@ -1762,6 +1790,18 @@ class ShadowAheadGame:
                         self._gui_ended_location = status.location
                         return TerminalDrainOutcome.LIFETIME_CHANGED
                     if status.input_readiness is native.InputReadiness.TERMINAL:
+                        if (
+                            terminal_item.shadow_after is not None
+                            and isinstance(terminal_item.shadow_after.state, native.TerminalState)
+                        ):
+                            gui_terminal = await self._read_gui_observation()
+                            if (
+                                gui_terminal is None
+                                or not isinstance(gui_terminal.state, native.TerminalState)
+                                or gui_terminal.state.result
+                                is not terminal_item.shadow_after.state.result
+                            ):
+                                return TerminalDrainOutcome.DIVERGED
                         return TerminalDrainOutcome.CONFIRMED_TERMINAL
                     rem_sleep = deadline - clock()
                     if rem_sleep <= 0:
@@ -1805,6 +1845,7 @@ class ShadowAheadGame:
             self._mirror_resume_gate.set()
             self._diverged_reason = None
             self._gui_paused_in_mirror = False
+            self._confirmed_terminal_item = None
             self._batch_gate_pending = False
             self._settled_in_current_batch = False
             self._last_settled_step = None
