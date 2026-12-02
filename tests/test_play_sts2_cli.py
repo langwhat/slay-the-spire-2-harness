@@ -1748,7 +1748,8 @@ def test_auto_proceeds_after_explicit_card_reward_skip_with_strict_guardrails(
         is None
     )
 
-    # 3. Guardrail: NEVER auto-proceed when a second unopened card reward (Prayer Wheel) remains.
+    # 3. Guardrail: NEVER auto-proceed when a second card reward (Prayer Wheel) remains—
+    # even if BOTH card offers were previously opened in opened_card_offers!
     with_second_card = _base_run_payload(
         offers=[
             card_offer,
@@ -1781,8 +1782,42 @@ def test_auto_proceeds_after_explicit_card_reward_skip_with_strict_guardrails(
         )
         is None
     )
+    assert (
+        _next_auto(
+            with_second_card,
+            opened_shops=set(),
+            opened_card_offers={
+                "game-1:run-1:node-1:offer-card-1",
+                "game-1:run-1:node-1:offer-card-2",
+            },
+            allow_stateful_auto=True,
+            skip_card_open=True,
+        )
+        is None
+    )
 
-    # 4. Guardrail: plain state inspect (skip_card_open=False) must not auto-proceed.
+    # 3b. Guardrail: NEVER auto-proceed when an extra non-offer enabled action exists.
+    with_extra_action = _base_run_payload(
+        offers=[card_offer],
+        actions=[
+            card_act,
+            {"ref": "act-extra", "label": "Special", "enabled": True},
+            proceed_act,
+        ],
+    )
+    assert (
+        _next_auto(
+            with_extra_action,
+            opened_shops=set(),
+            opened_card_offers={"game-1:run-1:node-1:offer-card-1"},
+            allow_stateful_auto=True,
+            skip_card_open=True,
+        )
+        is None
+    )
+
+    # 4. Guardrail: plain state inspect (skip_card_open=False) must not auto-proceed,
+    # and combat_act with an empty select must not set skip_card_open for post-battle rewards.
     assert (
         _next_auto(
             rewards_after_skip,
@@ -1793,6 +1828,17 @@ def test_auto_proceeds_after_explicit_card_reward_skip_with_strict_guardrails(
         )
         is None
     )
+    parsed_flags = cast(Callable[..., tuple[bool, bool, set[str]]], _NS["_parsed_arg_flags"])
+    assert parsed_flags("combat_act", '{"steps":[{"kind":"select","refs":[]}]}') == (
+        False,
+        False,
+        set(),
+    )
+    assert parsed_flags("run_act", '{"steps":[{"kind":"select","refs":[]}]}') == (
+        False,
+        True,
+        set(),
+    )
 
 
 def test_auto_advances_architect_single_option_epilogue_and_guards_real_events() -> None:
@@ -1801,7 +1847,7 @@ def test_auto_advances_architect_single_option_epilogue_and_guards_real_events()
         event_id: str,
         act: int = 3,
         bosses_left: int = 0,
-        act_did: str = "ACT.GLORY",
+        act_did: str | None = "ACT.GLORY",
         actions: Sequence[Mapping[str, object]],
     ) -> JsonObj:
         payload = _base_run_payload(
@@ -1814,7 +1860,8 @@ def test_auto_advances_architect_single_option_epilogue_and_guards_real_events()
         state = cast(JsonObj, payload["state"])
         prog = cast(JsonObj, state["progress"])
         prog["bosses_left"] = bosses_left
-        prog["definition_id"] = act_did
+        if act_did is not None:
+            prog["definition_id"] = act_did
         state["event"] = {
             "ref": "ev-1",
             "definition_id": event_id,
@@ -1890,6 +1937,36 @@ def test_auto_advances_architect_single_option_epilogue_and_guards_real_events()
         )
         is None
     )
+
+    # Guardrail: Architect missing act definition_id, wrong act, or priced option must NOT click.
+    for bad_arch in (
+        _event_payload(
+            event_id="EVENT.THE_ARCHITECT",
+            act_did=None,
+            actions=[{"ref": "act-cont", "label": "Continue", "enabled": True}],
+        ),
+        _event_payload(
+            event_id="EVENT.THE_ARCHITECT",
+            act=2,
+            actions=[{"ref": "act-cont", "label": "Continue", "enabled": True}],
+        ),
+        _event_payload(
+            event_id="EVENT.THE_ARCHITECT",
+            actions=[
+                {"ref": "act-cont", "label": "Pay", "enabled": True, "cost": {"gold": 50}},
+            ],
+        ),
+    ):
+        assert (
+            _next_auto(
+                bad_arch,
+                opened_shops=set(),
+                opened_card_offers=set(),
+                allow_stateful_auto=True,
+                skip_card_open=False,
+            )
+            is None
+        )
 
 
 def test_rotate_recommended_differentiates_combat_and_run_sessions() -> None:
@@ -1970,7 +2047,7 @@ def test_run_notes_local_prevalidation_rejects_before_http(
             ),
             (
                 "run_notes",
-                {"mode": "write", "core": ["   "]},
+                {"mode": "write", "core": [""]},
                 "core entries must be non-empty strings",
             ),
             (
@@ -2000,6 +2077,23 @@ def test_run_notes_local_prevalidation_rejects_before_http(
             )
             assert rc_bad == 2
             assert expected_msg in capsys.readouterr().err
+
+        # Malformed JSON, duplicate keys, and non-object JSON also rejected locally for run_notes.
+        for raw_bad, expected_err in (
+            ('{"mode":"write","plan":"a","plan":"b"}', "duplicate JSON key"),
+            ("{not-json", "invalid JSON"),
+            ("[]", "payload must be a JSON object"),
+        ):
+            rc_raw_bad = _cmd_call(
+                url,
+                "run_notes",
+                raw_bad,
+                session="notes",
+                full=False,
+                raw=False,
+            )
+            assert rc_raw_bad == 2
+            assert expected_err in capsys.readouterr().err
         assert requests_log == []
 
         # Valid write and read proceed normally over HTTP.

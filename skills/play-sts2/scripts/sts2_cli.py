@@ -803,47 +803,37 @@ def _next_auto_step(
                     None,
                 )
 
-    # 2b. After an explicit card-reward skip (select []), if every remaining offer on the
-    # rewards screen is an already-declined card offer and the only other enabled action is
-    # proceed, click proceed in the same --auto call.
-    if allow_stateful_auto and skip_card_open and screen == "rewards" and offers:
-        declined_offer_refs: set[str] = set()
-        declined_action_refs: set[str] = set()
-        all_declined_cards = True
-        for of in offers:
-            if of.get("kind") != "card" or of.get("requires_selection") is not True:
-                all_declined_cards = False
-                break
+    # 2b. After an explicit card-reward skip (select []), if the rewards screen has only a
+    # single already-declined card offer and the only other enabled action is proceed, click
+    # proceed in the same --auto call. Require len(offers) == 1 so multi-offer screens
+    # (e.g., two card offers that were both opened earlier) can never be abandoned.
+    if allow_stateful_auto and skip_card_open and screen == "rewards" and len(offers) == 1:
+        of = offers[0]
+        if of.get("kind") == "card" and of.get("requires_selection") is True:
             of_ref = _str(of.get("ref"))
             parent_ref = _str(of.get("parent_offer_ref"))
             logical_ref = parent_ref or of_ref
-            if f"{nkey}:{logical_ref}" not in opened_card_offers:
-                all_declined_cards = False
-                break
-            if of_ref:
-                declined_offer_refs.add(of_ref)
-            if parent_ref:
-                declined_offer_refs.add(parent_ref)
-            for a_ref in _as_list(of.get("actions")):
-                if a_ref is not None:
-                    declined_action_refs.add(_str(a_ref))
-        if all_declined_cards:
-            proceed_acts = [a for a in enabled if a.get("operation") == "proceed"]
-            other_acts = [a for a in enabled if a.get("operation") != "proceed"]
-            if len(proceed_acts) == 1 and all(
-                _str(a.get("ref")) in declined_action_refs
-                or (
-                    _str(a.get("subject")) != ""
-                    and _str(a.get("subject")) in declined_offer_refs
-                )
-                for a in other_acts
-            ):
-                act = proceed_acts[0]
-                return (
-                    {"kind": "interact", "action": _str(act.get("ref"))},
-                    f"proceed after card skip: {_str(act.get('label'))}",
-                    None,
-                )
+            if f"{nkey}:{logical_ref}" in opened_card_offers:
+                declined_offer_refs: set[str] = {r for r in (of_ref, parent_ref) if r}
+                declined_action_refs: set[str] = {
+                    _str(a_ref) for a_ref in _as_list(of.get("actions")) if a_ref is not None
+                }
+                proceed_acts = [a for a in enabled if a.get("operation") == "proceed"]
+                other_acts = [a for a in enabled if a.get("operation") != "proceed"]
+                if len(proceed_acts) == 1 and all(
+                    _str(a.get("ref")) in declined_action_refs
+                    or (
+                        _str(a.get("subject")) != ""
+                        and _str(a.get("subject")) in declined_offer_refs
+                    )
+                    for a in other_acts
+                ):
+                    act = proceed_acts[0]
+                    return (
+                        {"kind": "interact", "action": _str(act.get("ref"))},
+                        f"proceed after card skip: {_str(act.get('label'))}",
+                        None,
+                    )
 
     if offers:
         return None
@@ -933,13 +923,22 @@ def _next_auto_step(
     # 7. Post-final-boss Architect epilogue: single-option pure-continue dialogue pages whose
     # native EventOptions omit operation="proceed" until WinRun completes the run.
     ev = _as_dict(state.get("event"))
+    act_num = prog.get("act")
+    acts_num = prog.get("acts")
+    bosses_left = prog.get("bosses_left")
     if (
         screen == "event"
         and room_type == "event"
         and ev.get("definition_id") == _ARCHITECT_EVENT_ID
-        and prog.get("bosses_left") == 0
-        and prog.get("act") == prog.get("acts")
-        and prog.get("definition_id") in (None, _GLORY_ACT_ID)
+        and isinstance(act_num, int)
+        and not isinstance(act_num, bool)
+        and isinstance(acts_num, int)
+        and not isinstance(acts_num, bool)
+        and act_num == acts_num
+        and isinstance(bosses_left, int)
+        and not isinstance(bosses_left, bool)
+        and bosses_left == 0
+        and prog.get("definition_id") == _GLORY_ACT_ID
         and len(enabled) == 1
     ):
         act = enabled[0]
@@ -2038,7 +2037,9 @@ def _parsed_arg_flags(
     steps = [_as_dict(s) for s in _as_list(parsed.get("steps"))]
     if confirmed_steps is not None:
         steps = steps[: max(0, confirmed_steps)]
-    has_empty_select = any(s.get("kind") == "select" and not _as_list(s.get("refs")) for s in steps)
+    has_empty_select = tool_name == "run_act" and any(
+        s.get("kind") == "select" and not _as_list(s.get("refs")) for s in steps
+    )
     skipped_interacts: set[str] = set()
     if tool_name == "run_act":
         # Record interact actions preceding an empty select in the confirmed prefix so
@@ -2086,7 +2087,7 @@ def _validate_notes_fields(fields: JsonObj, *, prefix: str) -> str | None:
             )
         seen_core: set[str] = set()
         for item in core_items:
-            if not isinstance(item, str) or not item.strip():
+            if not isinstance(item, str) or len(item) == 0:
                 return f"{prefix}: core entries must be non-empty strings"
             if item in seen_core:
                 return f"{prefix}: core entries must be distinct (duplicate {item!r})"
@@ -2094,14 +2095,27 @@ def _validate_notes_fields(fields: JsonObj, *, prefix: str) -> str | None:
     return None
 
 
+def _unique_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
+
 def _validate_notes_payload(tool_name: str, arg_text: str) -> str | None:
     if tool_name not in ("run_notes", "run_act"):
         return None
     try:
-        parsed_raw: object = json.loads(arg_text)
-    except json.JSONDecodeError:
+        parsed_raw: object = json.loads(arg_text, object_pairs_hook=_unique_object_pairs)
+    except (json.JSONDecodeError, ValueError) as err:
+        if tool_name == "run_notes":
+            return f"run_notes rejected locally: invalid JSON ({err})"
         return None
     if not isinstance(parsed_raw, dict):
+        if tool_name == "run_notes":
+            return "run_notes rejected locally: payload must be a JSON object"
         return None
     parsed = _as_dict(cast(object, parsed_raw))
     if tool_name == "run_notes":
