@@ -481,17 +481,27 @@ def test_headless_writes_default_and_custom_max_fps_and_rejects_nonpositive(
     import configparser
 
     from sts2_harness.headless import (
+        DEFAULT_HEADLESS_INSTANT_MAX_FPS,
         DEFAULT_HEADLESS_MAX_FPS,
         HeadlessError,
         HeadlessOptions,
         OwnedHeadlessInstance,
+        PresentationMode,
         StandardRunRecipe,
     )
     from sts2_harness.journal import StandardCharacter
 
     game, template = game_fixture(tmp_path)
     recipe = StandardRunRecipe(character=StandardCharacter.IRONCLAD)
-    assert HeadlessOptions(game, template).max_fps == DEFAULT_HEADLESS_MAX_FPS == 30
+    assert HeadlessOptions(game, template).presentation is PresentationMode.INSTANT
+    assert (
+        HeadlessOptions(game, template).effective_max_fps == DEFAULT_HEADLESS_INSTANT_MAX_FPS == 60
+    )
+    assert (
+        HeadlessOptions(game, template, presentation=PresentationMode.NORMAL).effective_max_fps
+        == DEFAULT_HEADLESS_MAX_FPS
+        == 30
+    )
 
     def read_override_max_fps(instance_dir: Path) -> str | None:
         parser = configparser.ConfigParser()
@@ -502,16 +512,31 @@ def test_headless_writes_default_and_custom_max_fps_and_rejects_nonpositive(
         default_dir = tmp_path / "default-fps"
         async with OwnedHeadlessInstance(
             HeadlessOptions(game, template, tmp_path / "runs", default_dir, recipe=recipe)
-        ):
-            assert read_override_max_fps(default_dir) == "30"
+        ) as inst:
+            assert read_override_max_fps(default_dir) == "60"
+            assert inst.environment.get("STS2AGENT_PRESENTATION") == "instant"
+
+        normal_dir = tmp_path / "normal-fps"
+        async with OwnedHeadlessInstance(
+            HeadlessOptions(
+                game,
+                template,
+                tmp_path / "runs",
+                normal_dir,
+                recipe=recipe,
+                presentation=PresentationMode.NORMAL,
+            )
+        ) as normal_inst:
+            assert read_override_max_fps(normal_dir) == "30"
+            assert "STS2AGENT_PRESENTATION" not in normal_inst.environment
 
         custom_dir = tmp_path / "custom-fps"
         async with OwnedHeadlessInstance(
             HeadlessOptions(
-                game, template, tmp_path / "runs", custom_dir, recipe=recipe, max_fps=60
+                game, template, tmp_path / "runs", custom_dir, recipe=recipe, max_fps=45
             )
         ):
-            assert read_override_max_fps(custom_dir) == "60"
+            assert read_override_max_fps(custom_dir) == "45"
 
         replay_dir = tmp_path / "replay-fps"
         async with OwnedHeadlessInstance(

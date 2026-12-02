@@ -1,6 +1,7 @@
 using System.IO;
 using System.Net;
 using System.Text;
+using Sts2Mod.Core.Execution;
 
 namespace Sts2Mod.Core.Transport;
 
@@ -10,7 +11,10 @@ namespace Sts2Mod.Core.Transport;
 public interface IModHttpHandlers
 {
     HttpReply GetStatus();
+    Task<HttpReply> GetStatusAsync(StatusWaitQuery waitQuery, CancellationToken cancellationToken) =>
+        Task.FromResult(GetStatus());
     HttpReply GetState();
+    HttpReply GetRunBootstrap() => new(400, InvalidRequestReply.Json("Run bootstrap metadata is unavailable.", "route"));
     Task<HttpReply> Inspect(string body);
     Task<HttpReply> Catalog(string body);
     HttpReply SubmitAction(string body);
@@ -114,7 +118,12 @@ public sealed class LoopbackHttpServer : IDisposable
         try
         {
             var request = context.Request;
-            var path = request.Url is { Query.Length: 0 } url ? url.AbsolutePath : "";
+            var rawPath = request.Url?.AbsolutePath ?? "";
+            var rawQuery = request.Url?.Query ?? "";
+            var hasQuery = rawQuery.Length > 0;
+            var path = !hasQuery || (request.HttpMethod == "GET" && rawPath == "/status")
+                ? rawPath
+                : "";
             var body = "{}";
 
             if (request.HttpMethod == "POST")
@@ -150,24 +159,43 @@ public sealed class LoopbackHttpServer : IDisposable
                     body = Encoding.UTF8.GetString(bytes.ToArray());
             }
 
-            var result = (request.HttpMethod, path) switch
+            HttpReply result;
+            if (request.HttpMethod == "GET" && path == "/status")
             {
-                ("GET", "/status") => _handlers.GetStatus(),
-                ("GET", "/state") => _handlers.GetState(),
-                ("POST", "/inspect") => await _handlers.Inspect(body).ConfigureAwait(false),
-                ("POST", "/catalog") => await _handlers.Catalog(body).ConfigureAwait(false),
-                ("POST", "/action") => _handlers.SubmitAction(body),
-                ("POST", "/control") => _handlers.SetControl(body),
-                ("POST", "/display") => _handlers.SubmitDisplay(body),
-                ("POST", "/rewards/open") => await _handlers.OpenCardReward(body).ConfigureAwait(false),
-                ("POST", "/rewards/close") => await _handlers.CloseCardReward(body).ConfigureAwait(false),
-                ("POST", "/map/present") => await _handlers.PresentMap(body).ConfigureAwait(false),
-                ("POST", "/map/restore/verify") => await _handlers.VerifyMapRestoration(body).ConfigureAwait(false),
-                ("GET", "/operator/checkpoint/identity") => _handlers.GetCheckpointIdentity(),
-                ("POST", "/operator/checkpoint") => _handlers.SubmitCheckpoint(body),
-                ("POST", "/operator/eval/scenario") => await _handlers.PrepareLaboratoryScenario(body).ConfigureAwait(false),
-                _ => new HttpReply(400, InvalidRequestReply.Json("Unknown HTTP route or method.", "route")),
-            };
+                if (!StatusWaitQuery.TryParse(rawQuery, out var waitQuery, out var queryError))
+                {
+                    result = new HttpReply(400, InvalidRequestReply.Json(queryError ?? "Invalid status query.", "query"));
+                }
+                else if (waitQuery is not null)
+                {
+                    result = await _handlers.GetStatusAsync(waitQuery, _stop.Token).ConfigureAwait(false);
+                }
+                else
+                {
+                    result = _handlers.GetStatus();
+                }
+            }
+            else
+            {
+                result = (request.HttpMethod, path) switch
+                {
+                    ("GET", "/state") => _handlers.GetState(),
+                    ("GET", "/run/bootstrap") => _handlers.GetRunBootstrap(),
+                    ("POST", "/inspect") => await _handlers.Inspect(body).ConfigureAwait(false),
+                    ("POST", "/catalog") => await _handlers.Catalog(body).ConfigureAwait(false),
+                    ("POST", "/action") => _handlers.SubmitAction(body),
+                    ("POST", "/control") => _handlers.SetControl(body),
+                    ("POST", "/display") => _handlers.SubmitDisplay(body),
+                    ("POST", "/rewards/open") => await _handlers.OpenCardReward(body).ConfigureAwait(false),
+                    ("POST", "/rewards/close") => await _handlers.CloseCardReward(body).ConfigureAwait(false),
+                    ("POST", "/map/present") => await _handlers.PresentMap(body).ConfigureAwait(false),
+                    ("POST", "/map/restore/verify") => await _handlers.VerifyMapRestoration(body).ConfigureAwait(false),
+                    ("GET", "/operator/checkpoint/identity") => _handlers.GetCheckpointIdentity(),
+                    ("POST", "/operator/checkpoint") => _handlers.SubmitCheckpoint(body),
+                    ("POST", "/operator/eval/scenario") => await _handlers.PrepareLaboratoryScenario(body).ConfigureAwait(false),
+                    _ => new HttpReply(400, InvalidRequestReply.Json("Unknown HTTP route or method.", "route")),
+                };
+            }
 
             await WriteAsync(context.Response, result.StatusCode, result.Json).ConfigureAwait(false);
         }

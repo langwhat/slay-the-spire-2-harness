@@ -39,7 +39,8 @@ The core runs its own model/tool loop, orchestration, role contexts, and skill d
 | `notes`, `route_plan` | Run-scoped strategy notes and the partial route plan. |
 | `knowledge`, `materials`, `entry_materials` | Native catalog queries and supplementary documents. |
 | `execution` | `Execution.run_unit`, pause handling, action submission, and settlement. |
-| `client`, `game` | Typed Mod HTTP client and game operations. |
+| `client`, `game` | Typed Mod HTTP client (including event-driven long-poll `/status`) and `GameIO` operations. |
+| `shadow_ahead`, `shadow_spawner`, `mirror_correspondence` | Optional `GameIO` wrapper pairing a headless instant shadow worker (`OVERLAP_1`) with a verified foreground native-speed GUI mirror. |
 | `journal`, `model_journal`, `diagnostics` | Recording to SQLite, and bounded diagnostic logs. |
 | `external`, `external_http`, `raw` | External driving: the local HTTP tool service for outside agents. |
 | `user_input` | Optional live viewer input delivered into the current role's context. |
@@ -214,8 +215,8 @@ The service allows one call at a time, keeps run-scoped notes, and follows the s
 
 ## Startup
 
-- **Ordinary.** `sts2 start` attaches to the user's running Mod-enabled game. It waits without model calls until the game is reachable, sets Pause, and waits for the in-game Start control. It stays resident across runs, and each run gets fresh notes, contexts, and an archive directory. It never launches or stops the user's game.
-- **Developer headless.** `sts2 headless` owns one game process per instance, with its own profile, port, and archive directory. Several instances can run at once. Each instance writes a `status.json` with its paths, port, identities, and safe model settings.
+- **Ordinary.** `sts2 start` attaches to the user's running Mod-enabled game. It waits without model calls until the game is reachable, sets Pause, and waits for the in-game Start control. It stays resident across runs, and each run gets fresh notes, contexts, and an archive directory. It never launches or stops the user's game. By default on macOS (`STS2_SHADOW_AHEAD=true`), `live_session` wraps the `GameIO` seam in `ShadowAheadGame`, overlapping LLM thinking on an isolated headless instant worker with native-speed foreground GUI playback and falling back cleanly to direct GUI control whenever Shadow is unavailable or diverges.
+- **Developer headless.** `sts2 headless` owns one game process per instance, with its own profile, port, and archive directory. Several instances can run at once. Headless runs default to `--presentation instant` (60 FPS) with `--presentation normal` (30 FPS) available. Each instance writes a `status.json` with its paths, port, identities, and safe model settings.
 
 Configuration is loaded once per process. Changing it means restarting that instance. See [running.md](running.md).
 

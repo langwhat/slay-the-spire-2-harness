@@ -8,7 +8,7 @@ import shutil
 import socket
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -41,6 +41,7 @@ from sts2_harness.journal import (
 from sts2_harness.live_session import live_session
 from sts2_harness.llm.client import Llm
 from sts2_harness.llm.messages import ModelUnavailable
+from sts2_harness.mirror_correspondence import is_fresh_room_entry_run_save
 from sts2_harness.native_template import NativeTemplate, TemplateError, TemplateEvidence, digest
 from sts2_harness.session import RunSession
 from sts2_harness.user_input_values import UserInputSource
@@ -50,25 +51,55 @@ class HeadlessError(Exception):
     """An isolated launch could not be verified; no other game may be adopted."""
 
 
+class PresentationMode(StrEnum):
+    INSTANT = "instant"
+    NORMAL = "normal"
+
+
 class StandardRunRecipe(native.WireModel):
     character: StandardCharacter = StandardCharacter.SILENT
     ascension: Annotated[int, Field(ge=0, le=10)] = 0
     seed: native.Nonempty | None = None
+    continue_existing_run: bool = False
 
 
 DEFAULT_HEADLESS_MAX_FPS = 30
+DEFAULT_HEADLESS_INSTANT_MAX_FPS = 60
+
+
+@dataclass(frozen=True)
+class CopiedProfileFiles:
+    """Read-only source paths copied into an isolated Shadow headless user directory."""
+
+    settings_path: Path | None = None
+    progress_path: Path | None = None
+    prefs_path: Path | None = None
+    current_run_save_path: Path | None = None
+    profile_id: int = 1
 
 
 @dataclass(frozen=True)
 class HeadlessOptions:
     game: Path
-    template_manifest: Path
+    template_manifest: Path | None
     output: Path = Path("runs")
     instance_directory: Path | None = None
     port: int | None = None
     recipe: StandardRunRecipe = StandardRunRecipe()
     startup_timeout_seconds: float = 90.0
-    max_fps: int = DEFAULT_HEADLESS_MAX_FPS
+    max_fps: int | None = None
+    presentation: PresentationMode = PresentationMode.INSTANT
+    copied_profile: CopiedProfileFiles | None = None
+
+    @property
+    def effective_max_fps(self) -> int:
+        if self.max_fps is not None:
+            return self.max_fps
+        return (
+            DEFAULT_HEADLESS_INSTANT_MAX_FPS
+            if self.presentation is PresentationMode.INSTANT
+            else DEFAULT_HEADLESS_MAX_FPS
+        )
 
 
 class BootstrapAttempt(native.WireModel):
@@ -115,6 +146,53 @@ def _candidate_port(requested: int | None) -> int:
 class HeadlessLaunchMode(StrEnum):
     RECIPE = "recipe"
     FRESH_MENU = "fresh_menu"
+    CONTINUE_SAVE = "continue_save"
+
+
+def snapshot_profile_files(
+    source: CopiedProfileFiles,
+    snapshot_directory: Path,
+    *,
+    include_run_save: bool,
+) -> None:
+    if source.profile_id < 1:
+        raise HeadlessError("Copied profile ID must be positive.")
+    profile_saves = f"default/1/modded/profile{source.profile_id}/saves"
+    snapshot_directory.mkdir(parents=True)
+    pairs: list[tuple[Path | None, str]] = [
+        (source.settings_path, "default/1/settings.save"),
+        (source.progress_path, f"{profile_saves}/progress.save"),
+        (source.prefs_path, f"{profile_saves}/prefs.save"),
+    ]
+    if include_run_save:
+        if source.current_run_save_path is None or not source.current_run_save_path.is_file():
+            raise HeadlessError("Continue launch requires a readable current_run.save file.")
+        pairs.append((source.current_run_save_path, f"{profile_saves}/current_run.save"))
+    for src, relative in pairs:
+        if src is None or not src.is_file():
+            continue
+        destination = snapshot_directory / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, destination)
+        destination.chmod(0o444)
+    if include_run_save:
+        copied_run_save = snapshot_directory / f"{profile_saves}/current_run.save"
+        if not is_fresh_room_entry_run_save(copied_run_save):
+            raise HeadlessError(
+                "Copied current_run.save is not a clean room-entry save (pre_finished_room set)."
+            )
+
+
+def restore_profile_snapshot(snapshot_directory: Path, user_directory: Path) -> None:
+    user_directory.mkdir(parents=True)
+    for source in snapshot_directory.rglob("*"):
+        if not source.is_file():
+            continue
+        relative = source.relative_to(snapshot_directory)
+        destination = user_directory / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
+        destination.chmod(0o600)
 
 
 class OwnedHeadlessInstance:
@@ -163,7 +241,8 @@ class OwnedHeadlessInstance:
                 raise HeadlessError("The Mod port must be between 1 and 65535.")
             if self.options.startup_timeout_seconds <= 0:
                 raise HeadlessError("The native startup timeout must be positive.")
-            if self.options.max_fps <= 0:
+            effective_max_fps = self.options.effective_max_fps
+            if effective_max_fps <= 0:
                 raise HeadlessError("The headless FPS limit must be positive.")
             game = self.options.game.resolve(strict=True)
             resources = game.parent.parent / "Resources"
@@ -181,9 +260,20 @@ class OwnedHeadlessInstance:
                 (mod / "mod_manifest.json").read_bytes()
             ).version
             self.mod_sha256 = digest(mod / "sts2agent.dll")
-            template = NativeTemplate(self.options.template_manifest)
-            if digest(assembly) != template.evidence.game_assembly_sha256:
-                raise HeadlessError("The native template belongs to a different game assembly.")
+            template: NativeTemplate | None = None
+            if self.options.copied_profile is not None:
+                if self.options.template_manifest is not None:
+                    raise HeadlessError(
+                        "Provide either template_manifest or copied_profile, not both."
+                    )
+            else:
+                if self.options.template_manifest is None:
+                    raise HeadlessError(
+                        "Headless startup requires a native template manifest or copied profile."
+                    )
+                template = NativeTemplate(self.options.template_manifest)
+                if digest(assembly) != template.evidence.game_assembly_sha256:
+                    raise HeadlessError("The native template belongs to a different game assembly.")
             initial_port = _candidate_port(self.options.port)
             output = self.options.output.resolve()
             output.mkdir(parents=True, exist_ok=True)
@@ -199,7 +289,18 @@ class OwnedHeadlessInstance:
             )
             self.diagnostics.lifecycle(Lifecycle.WAITING_GAME)
             self.user_directory = self.directory / "appdata/SlayTheSpire2"
-            self.template = template.copy_to(self.user_directory, output / "templates")
+            profile_snapshot: Path | None = None
+            if template is not None:
+                self.template = template.copy_to(self.user_directory, output / "templates")
+            else:
+                assert self.options.copied_profile is not None
+                profile_snapshot = self.directory / "profile-snapshot"
+                snapshot_profile_files(
+                    self.options.copied_profile,
+                    profile_snapshot,
+                    include_run_save=self._mode is HeadlessLaunchMode.CONTINUE_SAVE,
+                )
+                restore_profile_snapshot(profile_snapshot, self.user_directory)
             home = self.directory / "home"
             home.mkdir()
             engine = self.directory / "engine"
@@ -207,7 +308,7 @@ class OwnedHeadlessInstance:
             name = "STS2-Harness-" + uuid4().hex
             (engine / "game.pck").symlink_to(packs[0])
             max_fps_setting = (
-                "" if self._development_replay else f"run/max_fps={self.options.max_fps}\n"
+                "" if self._development_replay else f"run/max_fps={effective_max_fps}\n"
             )
             (engine / "override.cfg").write_text(
                 '[application]\nrun/main_scene="res://harness_audio/game.tscn"\n'
@@ -289,8 +390,16 @@ class OwnedHeadlessInstance:
             ):
                 raise HeadlessError("The native probe did not prepare headless audio isolation.")
             start = self.directory / "start.json"
-            if self._mode is HeadlessLaunchMode.RECIPE:
-                start.write_text(self.options.recipe.model_dump_json(), encoding="utf-8")
+            if self._mode is HeadlessLaunchMode.CONTINUE_SAVE:
+                recipe = self.options.recipe.model_copy(update={"continue_existing_run": True})
+                start.write_text(recipe.model_dump_json(), encoding="utf-8")
+                self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
+            elif self._mode is HeadlessLaunchMode.RECIPE:
+                # Omit continue_existing_run so start.json stays compatible with baseline Mods.
+                start.write_text(
+                    self.options.recipe.model_dump_json(exclude={"continue_existing_run"}),
+                    encoding="utf-8",
+                )
                 self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
             if self._development_checkpoints:
                 self.environment["STS2_ALLOW_CHECKPOINTS"] = "true"
@@ -300,6 +409,8 @@ class OwnedHeadlessInstance:
                     self.environment["STS2AGENT_REPLAY_PRESENTATION"] = "instant"
                 if self._replay_time_scale is not None:
                     self.environment["STS2AGENT_REPLAY_TIME_SCALE"] = str(self._replay_time_scale)
+            elif self.options.presentation is PresentationMode.INSTANT:
+                self.environment["STS2AGENT_PRESENTATION"] = PresentationMode.INSTANT.value
             self.environment["STS2AGENT_GRACEFUL_HEADLESS_EXIT"] = "1"
             self._outputs = tuple(
                 BoundedChildOutput(self.directory, stream) for stream in ChildStream
@@ -337,7 +448,11 @@ class OwnedHeadlessInstance:
                         ) from None
                     start.with_name(start.name + ".result.json").unlink(missing_ok=True)
                     shutil.rmtree(self.user_directory)
-                    template.copy_to(self.user_directory, output / "templates")
+                    if template is not None:
+                        template.copy_to(self.user_directory, output / "templates")
+                    else:
+                        assert profile_snapshot is not None
+                        restore_profile_snapshot(profile_snapshot, self.user_directory)
             raise AssertionError("Native launch attempts exhausted.")
         except SessionStopped:
             if self.diagnostics is not None:
@@ -387,25 +502,28 @@ class OwnedHeadlessInstance:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout, _ = await listener.communicate()
+                stdout, _ = await self._await_with_stop(listener.communicate())
                 owners = {int(value) for value in stdout.split()}
                 if owners and owners != {self.process.pid}:
                     raise _PortCollision()
-                if not owners or (self._mode is HeadlessLaunchMode.RECIPE and not receipt.exists()):
+                if not owners or (
+                    self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE)
+                    and not receipt.exists()
+                ):
                     previous = None
                     previous_menu = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 try:
-                    if self._mode is HeadlessLaunchMode.RECIPE:
+                    if self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE):
                         self.receipt = NativeStartReceipt.model_validate_json(receipt.read_bytes())
-                    status = await client.status()
+                    status = await self._await_with_stop(client.status())
                     self.bootstrap(Endpoint.STATUS, status)
                 except ClientUnavailable as error:
                     self.bootstrap(Endpoint.STATUS, error=error.reason)
                     previous = None
                     previous_menu = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 if self._mode is HeadlessLaunchMode.FRESH_MENU:
                     if not isinstance(status, native.Status):
@@ -426,15 +544,15 @@ class OwnedHeadlessInstance:
                         raise HeadlessError(
                             "Checkpoint loading requires an owned fresh paused menu."
                         )
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 try:
-                    state = await client.state()
+                    state = await self._await_with_stop(client.state())
                     self.bootstrap(Endpoint.STATE, state)
                 except ClientUnavailable as error:
                     self.bootstrap(Endpoint.STATE, error=error.reason)
                     previous = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 if not isinstance(status, native.Status) or not isinstance(
                     state, native.StateCompleted
@@ -451,14 +569,19 @@ class OwnedHeadlessInstance:
                     raise HeadlessError("The controlled native start is not ready for run input.")
                 if native.InputReadiness.BUSY in readiness:
                     previous = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 assert self.receipt is not None
+                state_ok = (
+                    isinstance(observation.state, (native.RunState, native.CombatState))
+                    if self._mode is HeadlessLaunchMode.CONTINUE_SAVE
+                    else isinstance(observation.state, native.RunState)
+                )
                 if (
                     status.control_intent is not native.ControlIntent.PAUSED
                     or status.location != observation.location
                     or observation.location.run_id is None
-                    or not isinstance(observation.state, native.RunState)
+                    or not state_ok
                     or observation.state.player.definition_id
                     != f"CHARACTER.{recipe.character.value}"
                     or observation.run_rules.ascension != recipe.ascension
@@ -478,7 +601,7 @@ class OwnedHeadlessInstance:
                     )
                     return
                 previous = observation
-                await asyncio.sleep(0.1)
+                await self._await_with_stop(asyncio.sleep(0.1))
 
     def bootstrap(
         self,
@@ -492,6 +615,36 @@ class OwnedHeadlessInstance:
                 BootstrapAttempt(endpoint=endpoint, reply=reply, error=error).to_json() + "\n"
             )
 
+    async def _await_with_stop[T](self, operation: Awaitable[T]) -> T:
+        if self._stop_requested is None:
+            return await operation
+        if self._stop_requested.is_set():
+            close = getattr(operation, "close", None)
+            if callable(close):
+                close()
+            raise SessionStopped()
+        op_task = asyncio.ensure_future(operation)
+        stop_task = asyncio.create_task(self._stop_requested.wait())
+        try:
+            await asyncio.wait((op_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+            if stop_task.done() and not op_task.done():
+                raise SessionStopped()
+            return op_task.result()
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            if not op_task.done():
+                op_task.cancel()
+            cleanup = asyncio.gather(op_task, stop_task, return_exceptions=True)
+            cancellation: asyncio.CancelledError | None = None
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError as error:
+                    cancellation = error
+            if cancellation is not None:
+                raise cancellation
+
     async def _probe_output(self, process: asyncio.subprocess.Process) -> bytes:
         assert process.stdout is not None and process.stderr is not None
         overflow = asyncio.Event()
@@ -501,14 +654,28 @@ class OwnedHeadlessInstance:
         )
         exited = asyncio.create_task(process.wait())
         exceeded = asyncio.create_task(overflow.wait())
+        stopped = (
+            asyncio.create_task(self._stop_requested.wait())
+            if self._stop_requested is not None
+            else None
+        )
+        waiters: tuple[asyncio.Task[object], ...] = (
+            (exited, exceeded, stopped) if stopped is not None else (exited, exceeded)
+        )
         captures = self._captures
         try:
-            await asyncio.wait((exited, exceeded), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
             exited.cancel()
             exceeded.cancel()
-            await asyncio.gather(exited, exceeded, return_exceptions=True)
+            if stopped is not None:
+                stopped.cancel()
+                await asyncio.gather(exited, exceeded, stopped, return_exceptions=True)
+            else:
+                await asyncio.gather(exited, exceeded, return_exceptions=True)
             await self._stop_child()
+        if self._stop_requested is not None and self._stop_requested.is_set():
+            raise SessionStopped()
         if overflow.is_set():
             raise HeadlessError("The native isolation probe exceeded its output limit.")
         return captures[0].result()

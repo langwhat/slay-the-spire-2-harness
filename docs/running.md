@@ -18,6 +18,10 @@ Options:
 
 - `--mod-url URL` sets the Mod address (default `http://127.0.0.1:17877`).
 - `--output DIRECTORY` sets where runs are written (default `runs`).
+- `--no-shadow-ahead` (or `STS2_SHADOW_AHEAD=false`) disables the Shadow-Ahead headless instant worker and drives the foreground GUI directly.
+- `--game EXECUTABLE` optionally overrides the macOS game executable path discovered for Shadow-Ahead.
+
+By default on macOS, `sts2 start` enables **Shadow-Ahead** (`OVERLAP_1`): it spawns an isolated headless instant worker using read-only copies of your profile files so the model can think ahead for the next decision while your foreground GUI plays the current batch at native animation speed with full `ViewerPacing`, map ink, card reward preview, and reason overlays. Every mirrored step is verified against the foreground GUI's canonical state with cross-process reference translation; on manual clicks, divergence, non-standard modes, or unsupported platforms it falls back cleanly to direct GUI control and automatically resynchronizes at the next fresh room entry.
 
 The output directory holds:
 
@@ -83,7 +87,7 @@ The game executable must be inside its installed macOS app bundle. The resource 
 
 ### Directories and ports
 
-By default the launcher creates `runs/headless-*` and picks a free port. Use `--instance NEW_DIRECTORY`, `--output DIRECTORY`, and `--port PORT` to choose them yourself; an existing directory or an occupied explicit port is an error.
+By default the launcher creates `runs/headless-*`, picks a free port, and runs with `--presentation instant` at 60 FPS (`STS2AGENT_PRESENTATION=instant`) plus event-driven long-poll step settlement. Use `--presentation normal` for native animation pacing at 30 FPS, `--max-fps N` to override the FPS cap in either mode, and `--instance NEW_DIRECTORY`, `--output DIRECTORY`, and `--port PORT` to choose directories and ports explicitly; an existing directory or an occupied explicit port is an error.
 
 Startup is complete when all of these hold:
 

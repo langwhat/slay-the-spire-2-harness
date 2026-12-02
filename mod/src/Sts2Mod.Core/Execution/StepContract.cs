@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Sts2Mod.Core.Control;
@@ -184,4 +185,116 @@ public sealed record NativeStepStatus(
 {
     public int? Ascension { get; init; }
     public PresentationStatus? Presentation { get; init; }
+}
+
+/// <summary>
+/// Validated optional long-poll query parameters for <c>GET /status</c>.
+/// </summary>
+public sealed record StatusWaitQuery(
+    string? WaitOp,
+    long? WaitReadyAfter,
+    int TimeoutMs = StatusWaitQuery.DefaultTimeoutMs)
+{
+    public const int DefaultTimeoutMs = 5000;
+    public const int MaxTimeoutMs = 5000;
+
+    public static bool TryParse(string? rawQuery, out StatusWaitQuery? parsed, out string? errorMessage)
+    {
+        parsed = null;
+        errorMessage = null;
+        if (string.IsNullOrEmpty(rawQuery))
+            return true;
+
+        var trimmed = rawQuery[0] == '?' ? rawQuery[1..] : rawQuery;
+        if (trimmed.Length == 0)
+        {
+            errorMessage = "Empty query string is not permitted.";
+            return false;
+        }
+
+        string? waitOp = null;
+        long? waitReadyAfter = null;
+        int? timeoutMs = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        foreach (var segment in trimmed.Split('&'))
+        {
+            var separator = segment.IndexOf('=');
+            if (separator <= 0 || separator == segment.Length - 1)
+            {
+                errorMessage = "Status query parameters must use key=value syntax.";
+                return false;
+            }
+
+            string key;
+            string value;
+            try
+            {
+                key = Uri.UnescapeDataString(segment[..separator]);
+                value = Uri.UnescapeDataString(segment[(separator + 1)..]);
+            }
+            catch (UriFormatException)
+            {
+                errorMessage = "Malformed percent-encoding in status query.";
+                return false;
+            }
+
+            if (!seen.Add(key))
+            {
+                errorMessage = "Duplicate query parameters are not permitted.";
+                return false;
+            }
+
+            switch (key)
+            {
+                case "wait_op":
+                    if (string.IsNullOrWhiteSpace(value))
+                    {
+                        errorMessage = "wait_op must be a nonempty operation ID.";
+                        return false;
+                    }
+                    waitOp = value;
+                    break;
+
+                case "wait_ready_after":
+                    if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var sequence)
+                        || sequence < -1)
+                    {
+                        errorMessage = "wait_ready_after must be an integer >= -1.";
+                        return false;
+                    }
+                    waitReadyAfter = sequence;
+                    break;
+
+                case "timeout_ms":
+                    if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out var timeout)
+                        || timeout is < 1 or > MaxTimeoutMs)
+                    {
+                        errorMessage = $"timeout_ms must be between 1 and {MaxTimeoutMs}.";
+                        return false;
+                    }
+                    timeoutMs = timeout;
+                    break;
+
+                default:
+                    errorMessage = "Unsupported query parameter for /status.";
+                    return false;
+            }
+        }
+
+        if (waitOp is not null && waitReadyAfter is not null)
+        {
+            errorMessage = "wait_op and wait_ready_after cannot be combined.";
+            return false;
+        }
+
+        if (waitOp is null && waitReadyAfter is null)
+        {
+            errorMessage = "Status wait query requires wait_op or wait_ready_after.";
+            return false;
+        }
+
+        parsed = new StatusWaitQuery(waitOp, waitReadyAfter, timeoutMs ?? DefaultTimeoutMs);
+        return true;
+    }
 }

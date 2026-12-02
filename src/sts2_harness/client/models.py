@@ -1716,3 +1716,45 @@ class RewardCloseStatus(StrEnum):
 
 class RewardCloseReply(WireModel):
     status: RewardCloseStatus
+
+
+class ProfileFiles(WireModel):
+    settings_path: str | None = None
+    progress_path: str | None = None
+    prefs_path: str | None = None
+    current_run_save_path: str | None = None
+
+
+class RunBootstrap(WireModel):
+    """Read-only host metadata for spawning a Shadow worker; never exposed in Observation."""
+
+    game_instance_id: Nonempty
+    run_id: Nonempty
+    canonical_seed: Nonempty
+    game_mode: Nonempty
+    is_custom_game: bool
+    character: Nonempty
+    ascension: int
+    act: int
+    floor: int
+    executable_path: Nonempty
+    profile_files: ProfileFiles
+    save_idle: bool
+    action_queue_empty: bool
+    has_run_save: bool
+    profile_id: Annotated[int, Field(ge=1)] = 1
+
+
+class RunBootstrapCompleted(WireModel):
+    status: Literal[ResultStatus.COMPLETED]
+    bootstrap: RunBootstrap
+
+
+class RunBootstrapFailed(WireModel):
+    status: Literal[ResultStatus.FAILED]
+    error: ReadCause
+
+
+type RunBootstrapReply = Annotated[
+    RunBootstrapCompleted | RunBootstrapFailed, Field(discriminator="status")
+]

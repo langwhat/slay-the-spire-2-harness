@@ -89,6 +89,9 @@ internal sealed class GameStepDispatcher
     public HttpReply StatusJson() =>
         new(200, JsonContract.Serialize(_gateway.Status()));
 
+    public async Task<HttpReply> StatusJsonAsync(StatusWaitQuery waitQuery, CancellationToken cancellationToken) =>
+        new(200, JsonContract.Serialize(await _gateway.WaitStatusAsync(waitQuery, cancellationToken).ConfigureAwait(false)));
+
     public void ClearOnRunReset()
     {
         _rewardOpen.Reset();

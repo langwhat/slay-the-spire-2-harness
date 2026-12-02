@@ -76,9 +76,9 @@ def test_journal_displays_recorded_core_identity(
 def test_headless_max_fps_cli_options_and_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from sts2_harness.headless import HeadlessOptions
+    from sts2_harness.headless import HeadlessOptions, PresentationMode
 
-    seen: list[int] = []
+    seen: list[tuple[PresentationMode, int]] = []
 
     async def fake_headless(
         options: HeadlessOptions,
@@ -87,7 +87,7 @@ def test_headless_max_fps_cli_options_and_validation(
         input_port: int | None,
     ) -> None:
         del configuration, materials, input_port
-        seen.append(options.max_fps)
+        seen.append((options.presentation, options.effective_max_fps))
 
     monkeypatch.setattr(cli, "_headless", fake_headless)
     env_file = str(tmp_path / ".env")
@@ -103,8 +103,15 @@ def test_headless_max_fps_cli_options_and_validation(
         str(tmp_path / "template.manifest.json"),
     ]
     assert cli.main(base) == 0
-    assert cli.main([*base, "--max-fps", "60"]) == 0
-    assert seen == [30, 60]
+    assert cli.main([*base, "--presentation", "normal"]) == 0
+    assert cli.main([*base, "--max-fps", "45"]) == 0
+    assert cli.main([*base, "--presentation", "normal", "--max-fps", "60"]) == 0
+    assert seen == [
+        (PresentationMode.INSTANT, 60),
+        (PresentationMode.NORMAL, 30),
+        (PresentationMode.INSTANT, 45),
+        (PresentationMode.NORMAL, 60),
+    ]
 
     for bad in ("0", "-1"):
         assert cli.main([*base, "--max-fps", bad]) == 2
@@ -117,3 +124,13 @@ def test_headless_max_fps_cli_options_and_validation(
     ):
         assert cli.main(non_headless) == 2
         assert "--max-fps requires headless" in capsys.readouterr().err
+
+    for non_headless_pres in (
+        ["start", "--env-file", env_file, "--presentation", "normal"],
+        ["check-config", "--env-file", env_file, "--presentation", "instant"],
+    ):
+        assert cli.main(non_headless_pres) == 2
+        assert "--presentation requires headless" in capsys.readouterr().err
+
+    assert cli.main(["headless", "--env-file", env_file, "--no-shadow-ahead"]) == 2
+    assert "--no-shadow-ahead requires start" in capsys.readouterr().err

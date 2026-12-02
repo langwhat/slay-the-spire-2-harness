@@ -65,6 +65,7 @@ def test_external_without_credentials(tmp_path: Path) -> None:
         "driver": "external",
         "model_configured": False,
         "minimal": False,
+        "shadow_ahead": False,
     }
 
 
@@ -101,6 +102,7 @@ def test_minimal_environment_precedence_and_cli_override(tmp_path: Path) -> None
         "driver": "external",
         "model_configured": False,
         "minimal": False,
+        "shadow_ahead": False,
     }
     forced = cli(
         tmp_path,

@@ -16,11 +16,14 @@ from sts2_harness.client.http import (
     InspectResult,
     RewardCloseResult,
     RewardOpenResult,
+    StatusResult,
 )
 from sts2_harness.results import Reason, ReasonCode
 
 _INPUT_READINESS_SECONDS = 10.0
 _SETTLE_CONFIRMATION_SECONDS = 30.0
+_LONG_POLL_MAX_MS = 5000
+_LONG_POLL_MIN_ELAPSED_SECONDS = 0.05
 
 
 class RunEndReason(StrEnum):
@@ -334,6 +337,7 @@ class LiveGame:
         on_status: Callable[[native.Status, bool], None] | None = None,
         settle_confirmation_seconds: float | None = None,
         present_card_rewards: bool = False,
+        event_driven_settle: bool = True,
     ) -> None:
         if not namespace:
             raise ValueError("A game session namespace is required.")
@@ -349,6 +353,7 @@ class LiveGame:
         self._stop_requested = stop_requested
         self._on_status = on_status
         self._present_card_rewards = present_card_rewards
+        self._long_poll_supported = event_driven_settle
         self._prefetched_reward_open: (
             tuple[native.RouteKey, str, list[bool], asyncio.Task[RewardOpenResult]] | None
         ) = None
@@ -615,13 +620,118 @@ class LiveGame:
         result = await self._attempt(Endpoint.INSPECT, self._client.inspect(query))
         return result
 
-    async def _status(self, *, waiting: bool = False) -> native.Status:
-        result = await self._attempt(Endpoint.STATUS, self._client.status())
+    async def _status(
+        self,
+        *,
+        waiting: bool = False,
+        wait_op: str | None = None,
+        wait_ready_after: int | None = None,
+        timeout_ms: int | None = None,
+    ) -> native.Status:
+        result, _ = await self._status_timed(
+            waiting=waiting,
+            wait_op=wait_op,
+            wait_ready_after=wait_ready_after,
+            timeout_ms=timeout_ms,
+        )
+        return result
+
+    async def _status_timed(
+        self,
+        *,
+        waiting: bool = False,
+        wait_op: str | None = None,
+        wait_ready_after: int | None = None,
+        timeout_ms: int | None = None,
+        deadline: float | None = None,
+        notify_any_run: bool = False,
+    ) -> tuple[native.Status, float]:
+        clock = asyncio.get_running_loop().time
+        use_long_poll = self._long_poll_supported and (
+            wait_op is not None or wait_ready_after is not None
+        )
+        started = clock()
+        remaining = None if deadline is None else deadline - started
+        if remaining is not None and remaining <= 0:
+            self._received(
+                NativeAttempt(
+                    endpoint=Endpoint.STATUS,
+                    reply=IOFailure(reason=ClientFailureKind.TIMEOUT),
+                )
+            )
+            raise ClientUnavailable(ClientFailureKind.TIMEOUT)
+
+        async def fetch() -> tuple[StatusResult, float]:
+            if use_long_poll:
+                bounded_ms = timeout_ms
+                if remaining is not None:
+                    rem_ms = max(1, min(_LONG_POLL_MAX_MS, int(remaining * 1000)))
+                    bounded_ms = rem_ms if bounded_ms is None else min(bounded_ms, rem_ms)
+                req_timeout = (
+                    min(remaining, (bounded_ms or _LONG_POLL_MAX_MS) / 1000.0 + 2.0)
+                    if remaining is not None
+                    else None
+                )
+                try:
+                    raw = await self._client.status(
+                        wait_op=wait_op,
+                        wait_ready_after=wait_ready_after,
+                        timeout_ms=bounded_ms,
+                        request_timeout_seconds=req_timeout,
+                    )
+                except ClientUnavailable as error:
+                    self._received(
+                        NativeAttempt(
+                            endpoint=Endpoint.STATUS,
+                            reply=IOFailure(reason=error.reason),
+                        )
+                    )
+                    raise
+                if isinstance(raw, native.InvalidRequestReply):
+                    # Older Mod rejecting query parameters on /status: downgrade to plain polling.
+                    self._long_poll_supported = False
+                    fallback_timeout = None if deadline is None else deadline - clock()
+                    if fallback_timeout is not None and fallback_timeout <= 0:
+                        self._received(
+                            NativeAttempt(
+                                endpoint=Endpoint.STATUS,
+                                reply=IOFailure(reason=ClientFailureKind.TIMEOUT),
+                            )
+                        )
+                        raise ClientUnavailable(ClientFailureKind.TIMEOUT)
+                    downgraded = await self._attempt(
+                        Endpoint.STATUS,
+                        self._client.status(request_timeout_seconds=fallback_timeout),
+                    )
+                    return downgraded, 0.0
+                self._received(NativeAttempt(endpoint=Endpoint.STATUS, reply=raw))
+                return raw, clock() - started
+            plain = await self._attempt(
+                Endpoint.STATUS,
+                self._client.status(request_timeout_seconds=remaining),
+            )
+            return plain, 0.0
+
+        if remaining is not None:
+            try:
+                async with asyncio.timeout(remaining):
+                    result, elapsed = await fetch()
+            except TimeoutError:
+                self._received(
+                    NativeAttempt(
+                        endpoint=Endpoint.STATUS,
+                        reply=IOFailure(reason=ClientFailureKind.TIMEOUT),
+                    )
+                )
+                raise ClientUnavailable(ClientFailureKind.TIMEOUT) from None
+        else:
+            result, elapsed = await fetch()
+
         if not isinstance(result, native.Status):
             raise GameReadError(result.error.message)
-        if self._on_status is not None and self._same_run(result.location):
+        if self._on_status is not None and (notify_any_run or self._same_run(result.location)):
             self._on_status(result, waiting)
-        return result
+        return result, elapsed
 
     def _same_run(self, location: native.Location) -> bool:
         return (
@@ -635,9 +745,48 @@ class LiveGame:
     async def _admit(self) -> bool:
         clock = asyncio.get_running_loop().time
         waiting_since = clock()
+        wait_ready = False
+        last_readiness = native.InputReadiness.BUSY
         while True:
             self._check_stop()
-            status = await self._status(waiting=True)
+            readiness_deadline = waiting_since + _INPUT_READINESS_SECONDS
+            if wait_ready:
+                remaining = readiness_deadline - clock()
+                if remaining <= 0:
+                    raise GameReadError(
+                        f"Native input stayed {last_readiness.value} while running."
+                    )
+                try:
+                    if self._long_poll_supported:
+                        timeout_ms = max(1, min(_LONG_POLL_MAX_MS, int(remaining * 1000)))
+                        status, elapsed = await self._status_timed(
+                            waiting=True,
+                            wait_ready_after=-1,
+                            timeout_ms=timeout_ms,
+                            deadline=readiness_deadline,
+                        )
+                    else:
+                        status, elapsed = await self._status_timed(
+                            waiting=True,
+                            deadline=readiness_deadline,
+                        )
+                except ClientUnavailable as error:
+                    if error.reason is ClientFailureKind.TIMEOUT and clock() >= readiness_deadline:
+                        raise GameReadError(
+                            f"Native input stayed {last_readiness.value} while running."
+                        ) from None
+                    raise
+            else:
+                remaining = readiness_deadline - clock()
+                if remaining <= 0:
+                    raise GameReadError(
+                        f"Native input stayed {last_readiness.value} while running."
+                    )
+                status, elapsed = await self._status_timed(
+                    waiting=True,
+                    deadline=readiness_deadline,
+                )
+            last_readiness = status.input_readiness
             status = await self._ensure_presentation(status)
             if status.location.run_id is None:
                 raise GameLifetimeEnded(status.location)
@@ -650,16 +799,27 @@ class LiveGame:
                 if not self._wait_for_start:
                     return False
                 waiting_since = clock()
-            elif status.input_readiness in (
+                wait_ready = False
+                await self._wait(1.0)
+                continue
+            if status.input_readiness in (
                 native.InputReadiness.READY,
                 native.InputReadiness.SELECTION,
             ):
                 return True
-            elif clock() - waiting_since >= _INPUT_READINESS_SECONDS:
+            remaining_after = readiness_deadline - clock()
+            if remaining_after <= 0:
                 raise GameReadError(
                     f"Native input stayed {status.input_readiness.value} while running."
                 )
-            await self._wait(1.0 if status.control_intent is native.ControlIntent.PAUSED else 0.1)
+            if not wait_ready and self._long_poll_supported:
+                # Immediately transition into long-poll without burning 100ms first.
+                wait_ready = True
+                continue
+            was_long_poll = wait_ready and self._long_poll_supported
+            wait_ready = True
+            if not was_long_poll or elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                await self._wait(min(0.1, remaining_after))
 
     async def _fresh_observation(self) -> native.Observation:
         observation = await self._observe()
@@ -675,8 +835,28 @@ class LiveGame:
             )
         ):
             self._check_stop()
-            await self._wait(0.1)
-            status = await self._status()
+            remaining = deadline - clock()
+            if remaining <= 0:
+                raise GameReadError(
+                    f"Native input stayed {observation.input_readiness.value} after admission."
+                )
+            try:
+                if self._long_poll_supported:
+                    timeout_ms = max(1, min(_LONG_POLL_MAX_MS, int(remaining * 1000)))
+                    status, elapsed = await self._status_timed(
+                        wait_ready_after=observation.stamp.observation_sequence,
+                        timeout_ms=timeout_ms,
+                        deadline=deadline,
+                    )
+                else:
+                    await self._wait(min(0.1, remaining))
+                    status, elapsed = await self._status_timed(deadline=deadline)
+            except ClientUnavailable as error:
+                if error.reason is ClientFailureKind.TIMEOUT and clock() >= deadline:
+                    raise GameReadError(
+                        f"Native input stayed {observation.input_readiness.value} after admission."
+                    ) from None
+                raise
             status = await self._ensure_presentation(status)
             if status.location.run_id is None:
                 raise GameLifetimeEnded(status.location)
@@ -686,12 +866,26 @@ class LiveGame:
                 native.InputReadiness.BUSY,
                 native.InputReadiness.UNAVAILABLE,
             ):
-                if clock() >= deadline:
+                remaining_after = deadline - clock()
+                if remaining_after <= 0:
                     raise GameReadError(
                         f"Native input stayed {status.input_readiness.value} after admission."
                     )
+                if self._long_poll_supported and elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                    await self._wait(min(0.1, remaining_after))
                 continue
-            observation = await self._observe()
+            observe_remaining = deadline - clock()
+            if observe_remaining <= 0:
+                raise GameReadError(
+                    f"Native input stayed {observation.input_readiness.value} after admission."
+                )
+            try:
+                async with asyncio.timeout(observe_remaining):
+                    observation = await self._observe()
+            except TimeoutError:
+                raise GameReadError(
+                    f"Native input stayed {observation.input_readiness.value} after admission."
+                ) from None
             if (
                 clock() >= deadline
                 and self._same_run(observation.location)
@@ -700,6 +894,15 @@ class LiveGame:
                 not in (native.InputReadiness.READY, native.InputReadiness.SELECTION)
             ):
                 raise GameReadError("Native input and observation did not agree after admission.")
+            remaining_after = deadline - clock()
+            if (
+                self._long_poll_supported
+                and observation.input_readiness
+                not in (native.InputReadiness.READY, native.InputReadiness.SELECTION)
+                and elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS
+                and remaining_after > 0
+            ):
+                await self._wait(min(0.1, remaining_after))
         return observation
 
     async def _ensure_presentation(
@@ -890,22 +1093,29 @@ class LiveGame:
         if reply is not None and not isinstance(reply, native.ReceiptPending):
             return reply
         while True:
-            if clock() >= confirmation_deadline:
+            remaining = confirmation_deadline - clock()
+            if remaining <= 0:
                 return None
+            timeout_ms = max(1, min(_LONG_POLL_MAX_MS, int(remaining * 1000)))
             try:
-                status = await self._attempt(Endpoint.STATUS, self._client.status())
-            except ClientUnavailable:
+                status, elapsed = await self._status_timed(
+                    wait_op=request.operation_id,
+                    timeout_ms=timeout_ms,
+                    deadline=confirmation_deadline,
+                    notify_any_run=True,
+                )
+            except (ClientUnavailable, GameReadError):
                 return None
-            if not isinstance(status, native.Status):
-                return None
-            if self._on_status is not None:
-                self._on_status(status, False)
             receipt = status.receipt
             if receipt is None or receipt.operation_id != request.operation_id:
                 return None
             if not isinstance(receipt, native.ReceiptPending):
                 return receipt
-            await self._wait(0.1)
+            if not self._long_poll_supported or elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                wait_remaining = confirmation_deadline - clock()
+                if wait_remaining <= 0:
+                    return None
+                await self._wait(min(0.1, wait_remaining))
 
     async def _present(
         self, request: native.PresentRequest

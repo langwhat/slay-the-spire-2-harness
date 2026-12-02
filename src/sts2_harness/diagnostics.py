@@ -79,6 +79,9 @@ class EventKind(StrEnum):
     NOTE_BUDGET_EXCEEDED = "note_budget_exceeded"
     MECHANISM_METRICS = "mechanism_metrics"
     MECHANISM_METRICS_SUMMARY = "mechanism_metrics_summary"
+    SHADOW_ATTACHED = "shadow_attached"
+    SHADOW_FALLBACK = "shadow_fallback"
+    SHADOW_DIVERGED = "shadow_diverged"
 
 
 class Event(native.WireModel):

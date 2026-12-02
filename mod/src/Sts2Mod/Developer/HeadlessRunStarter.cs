@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using Godot;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
@@ -39,6 +40,9 @@ internal sealed class HeadlessRunStarter
         AscensionFtueDismissed = 1 << 7,
         ConfirmReleased = 1 << 8,
     }
+
+    private static readonly FieldInfo? MainMenuContinueButtonField =
+        typeof(NMainMenu).GetField("_continueButton", BindingFlags.Instance | BindingFlags.NonPublic);
 
     private string? _startFilePath;
     private HeadlessRunConfiguration? _config;
@@ -93,15 +97,23 @@ internal sealed class HeadlessRunStarter
             var run = RunManager.Instance.DebugOnlyGetState();
             if (run is null
                 || string.IsNullOrWhiteSpace(run.Rng.StringSeed)
-                || ObservationHub.Current.Reply is not CompletedStateRead completed
-                || completed.Observation.State is not RunStateView state)
+                || ObservationHub.Current.Reply is not CompletedStateRead completed)
             {
                 return;
             }
 
+            var playerDefinitionId = completed.Observation.State switch
+            {
+                RunStateView runState => runState.Player.DefinitionId,
+                CombatStateView combatState when config.ContinueExistingRun => combatState.Player.DefinitionId,
+                _ => null,
+            };
+            if (playerDefinitionId is null)
+                return;
+
             var seed = run.Rng.StringSeed;
             var receipt = HeadlessStartReceipt.Completed(seed);
-            if (state.Player.DefinitionId != $"CHARACTER.{CharacterEntry(config.Character)}"
+            if (playerDefinitionId != $"CHARACTER.{CharacterEntry(config.Character)}"
                 || run.AscensionLevel != config.Ascension
                 || (!string.IsNullOrWhiteSpace(config.Seed)
                     && seed != SeedHelper.CanonicalizeSeed(config.Seed)))
@@ -124,6 +136,38 @@ internal sealed class HeadlessRunStarter
         var saveManager = SaveManager.Instance;
         if (!saveManager.IsProfileInitialized || Engine.GetMainLoop() is not SceneTree tree)
             return;
+
+        if (config.ContinueExistingRun)
+        {
+            if (!saveManager.HasRunSave)
+                throw new InvalidOperationException("Headless continue start requires an existing run save.");
+
+            if (NModalContainer.Instance?.OpenModal is NEarlyAccessDisclaimer continueDisclaimer)
+            {
+                if (!_stages.HasFlag(Stage.EarlyAccessDismissed))
+                {
+                    _stages |= Stage.EarlyAccessDismissed;
+                    TaskHelper.RunSafely(continueDisclaimer.CloseScreen());
+                }
+                return;
+            }
+
+            if (DismissVisibleFtues())
+                return;
+
+            var continueMainMenu = FindVisibleNode<NMainMenu>(tree.Root);
+            if (continueMainMenu is null)
+                return;
+
+            var continueButton = MainMenuContinueButtonField?.GetValue(continueMainMenu) as NMainMenuTextButton
+                                 ?? FindNamedNode<NMainMenuTextButton>(continueMainMenu, "ContinueButton");
+            if (continueButton is { Visible: true, IsEnabled: true })
+            {
+                _stages |= Stage.ConfirmReleased;
+                continueButton.EmitSignal(NClickableControl.SignalName.Released, continueButton);
+            }
+            return;
+        }
 
         if (saveManager.HasRunSave)
             throw new InvalidOperationException("Headless automatic run start found an unexpected existing run save.");

@@ -12,6 +12,7 @@ from sts2_harness.client.http import (
     QueryResult,
     RewardCloseResult,
     RewardOpenResult,
+    RunBootstrapResult,
     StateResult,
     StatusResult,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "QueryResult",
     "RewardCloseResult",
     "RewardOpenResult",
+    "RunBootstrapResult",
     "StateResult",
     "StatusResult",
 ]

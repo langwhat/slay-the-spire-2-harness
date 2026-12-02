@@ -3,6 +3,7 @@ using System.Net.Http;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Sts2Mod.Core.Execution;
 using Sts2Mod.Core.Transport;
 using Xunit;
 
@@ -13,11 +14,24 @@ public sealed class LoopbackHttpServerTests
     private sealed class FakeHandlers : IModHttpHandlers
     {
         public Func<HttpReply> OnStatus { get; set; } = static () => new(200, "{\"route\":\"status\"}");
+        public Func<StatusWaitQuery, CancellationToken, Task<HttpReply>> OnStatusWait { get; set; } =
+            static (query, _) => Task.FromResult(new HttpReply(
+                200,
+                JsonSerializer.Serialize(new
+                {
+                    route = "status_wait",
+                    wait_op = query.WaitOp,
+                    wait_ready_after = query.WaitReadyAfter,
+                    timeout_ms = query.TimeoutMs,
+                })));
         public Func<string, Task<HttpReply>> OnInspect { get; set; } =
             static body => Task.FromResult(new HttpReply(200, $"{{\"route\":\"inspect\",\"body\":{body}}}"));
 
         public HttpReply GetStatus() => OnStatus();
+        public Task<HttpReply> GetStatusAsync(StatusWaitQuery waitQuery, CancellationToken cancellationToken) =>
+            OnStatusWait(waitQuery, cancellationToken);
         public HttpReply GetState() => new(200, "{\"route\":\"state\"}");
+        public HttpReply GetRunBootstrap() => new(200, "{\"route\":\"run_bootstrap\"}");
         public Task<HttpReply> Inspect(string body) => OnInspect(body);
         public Task<HttpReply> Catalog(string body) => Task.FromResult(new HttpReply(200, "{\"route\":\"catalog\"}"));
         public HttpReply SubmitAction(string body) => new(200, "{\"route\":\"action\"}");
@@ -51,7 +65,17 @@ public sealed class LoopbackHttpServerTests
 
         Assert.Equal("{\"route\":\"status\"}", await client.GetStringAsync("/status"));
         Assert.Equal("{\"route\":\"state\"}", await client.GetStringAsync("/state"));
+        Assert.Equal("{\"route\":\"run_bootstrap\"}", await client.GetStringAsync("/run/bootstrap"));
         Assert.Equal("{\"route\":\"checkpoint_identity\"}", await client.GetStringAsync("/operator/checkpoint/identity"));
+
+        using var waitOpDoc = JsonDocument.Parse(await client.GetStringAsync("/status?wait_op=op%3A1&timeout_ms=1200"));
+        Assert.Equal("status_wait", waitOpDoc.RootElement.GetProperty("route").GetString());
+        Assert.Equal("op:1", waitOpDoc.RootElement.GetProperty("wait_op").GetString());
+        Assert.Equal(1200, waitOpDoc.RootElement.GetProperty("timeout_ms").GetInt32());
+
+        using var waitReadyDoc = JsonDocument.Parse(await client.GetStringAsync("/status?wait_ready_after=42"));
+        Assert.Equal(42, waitReadyDoc.RootElement.GetProperty("wait_ready_after").GetInt64());
+        Assert.Equal(StatusWaitQuery.DefaultTimeoutMs, waitReadyDoc.RootElement.GetProperty("timeout_ms").GetInt32());
 
         using var emptyInspect = await client.PostAsync("/inspect", new StringContent("", Encoding.UTF8, "application/json"));
         Assert.Equal(HttpStatusCode.OK, emptyInspect.StatusCode);
@@ -98,6 +122,19 @@ public sealed class LoopbackHttpServerTests
 
         using var withQuery = await client.GetAsync("/status?extra=1");
         Assert.Equal(HttpStatusCode.BadRequest, withQuery.StatusCode);
+
+        foreach (var badStatusQuery in new[]
+                 {
+                     "/status?wait_op=op1&wait_ready_after=1",
+                     "/status?timeout_ms=100",
+                     "/status?wait_op=op1&timeout_ms=99999",
+                     "/status?wait_ready_after=-2",
+                     "/state?wait_op=op1",
+                 })
+        {
+            using var badResponse = await client.GetAsync(badStatusQuery);
+            Assert.Equal(HttpStatusCode.BadRequest, badResponse.StatusCode);
+        }
 
         var largePayload = new string('x', 64);
         using var oversized = await client.PostAsync("/action", new StringContent(largePayload, Encoding.UTF8, "application/json"));
