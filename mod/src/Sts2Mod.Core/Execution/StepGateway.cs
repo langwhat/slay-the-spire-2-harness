@@ -276,6 +276,9 @@ public sealed class StepGateway
                 var status = StatusLocked();
                 if (IsWaitSatisfiedLocked(query, status))
                     return status;
+                // Record the observed effective readiness (including any external busy gate)
+                // so the next Advance() detects clearing even at the same observation sequence.
+                _lastEffectiveReadiness = status.InputReadiness;
 
                 if (waitingOnReceipt)
                 {

@@ -97,15 +97,23 @@ internal sealed class HeadlessRunStarter
             var run = RunManager.Instance.DebugOnlyGetState();
             if (run is null
                 || string.IsNullOrWhiteSpace(run.Rng.StringSeed)
-                || ObservationHub.Current.Reply is not CompletedStateRead completed
-                || completed.Observation.State is not RunStateView state)
+                || ObservationHub.Current.Reply is not CompletedStateRead completed)
             {
                 return;
             }
 
+            var playerDefinitionId = completed.Observation.State switch
+            {
+                RunStateView runState => runState.Player.DefinitionId,
+                CombatStateView combatState when config.ContinueExistingRun => combatState.Player.DefinitionId,
+                _ => null,
+            };
+            if (playerDefinitionId is null)
+                return;
+
             var seed = run.Rng.StringSeed;
             var receipt = HeadlessStartReceipt.Completed(seed);
-            if (state.Player.DefinitionId != $"CHARACTER.{CharacterEntry(config.Character)}"
+            if (playerDefinitionId != $"CHARACTER.{CharacterEntry(config.Character)}"
                 || run.AscensionLevel != config.Ascension
                 || (!string.IsNullOrWhiteSpace(config.Seed)
                     && seed != SeedHelper.CanonicalizeSeed(config.Seed)))
