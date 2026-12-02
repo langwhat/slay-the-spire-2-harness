@@ -160,7 +160,8 @@ internal static class EventMechanismReader
         EventModel activeEvent,
         IReadOnlyList<(string Title, EventOption Option)> visibleOptions,
         bool isFakeMerchant,
-        Action<EventOption, EnchantmentModel>? publishEnchantment = null)
+        Action<EventOption, EnchantmentModel>? publishEnchantment = null,
+        Action<EventOption, Type>? publishRelic = null)
     {
         var eventId = activeEvent.Id.ToString();
         try
@@ -175,6 +176,7 @@ internal static class EventMechanismReader
             if (!activeEvent.IsFinished && activeEvent is not MegaCrit.Sts2.Core.Models.Events.TheArchitect)
             {
                 var enchantments = new HashSet<EnchantmentModel>();
+                var relics = publishRelic is not null ? new HashSet<Type>() : null;
                 foreach (var (title, option) in visibleOptions)
                 {
                     if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
@@ -183,7 +185,8 @@ internal static class EventMechanismReader
                         continue;
 
                     enchantments.Clear();
-                    var (summary, gap) = DescribeOption(activeEvent, option, onChosen, enchantments);
+                    relics?.Clear();
+                    var (summary, gap) = DescribeOption(activeEvent, option, onChosen, enchantments, relics);
                     if (gap is not null)
                     {
                         gapCount++;
@@ -198,6 +201,11 @@ internal static class EventMechanismReader
                     lines.Add($"Option [{title}]: {summary}");
                     foreach (var enchantment in enchantments)
                         publishEnchantment?.Invoke(option, enchantment);
+                    if (relics is not null)
+                    {
+                        foreach (var relicType in relics)
+                            publishRelic?.Invoke(option, relicType);
+                    }
                 }
             }
 
@@ -301,7 +309,11 @@ internal static class EventMechanismReader
     }
 
     private static (string? Summary, string? Gap) DescribeOption(
-        EventModel activeEvent, EventOption option, Delegate onChosen, HashSet<EnchantmentModel> enchantments)
+        EventModel activeEvent,
+        EventOption option,
+        Delegate onChosen,
+        HashSet<EnchantmentModel> enchantments,
+        HashSet<Type>? referencedRelics = null)
     {
         var method = onChosen.Method;
         var closureTarget = onChosen.Target is { } target && !ReferenceEquals(target, activeEvent) ? target : null;
@@ -312,10 +324,10 @@ internal static class EventMechanismReader
                 .Select(step => step.Call.Method as MethodInfo)
                 .FirstOrDefault(m => m is not null && m.DeclaringType == activeEvent.GetType() && m.ReturnType == typeof(Task));
             if (forwarded is not null)
-                return DescribeOptionMethod(activeEvent, option, forwarded, enchantments: enchantments, closureTarget: closureTarget);
+                return DescribeOptionMethod(activeEvent, option, forwarded, enchantments: enchantments, closureTarget: closureTarget, referencedRelics: referencedRelics);
         }
 
-        return DescribeOptionMethod(activeEvent, option, method, enchantments: enchantments, closureTarget: closureTarget);
+        return DescribeOptionMethod(activeEvent, option, method, enchantments: enchantments, closureTarget: closureTarget, referencedRelics: referencedRelics);
     }
 
     internal static (string? Summary, string? Gap) DescribeOptionMethod(
@@ -328,7 +340,8 @@ internal static class EventMechanismReader
         HashSet<EnchantmentModel>? enchantments = null,
         object? closureTarget = null,
         IReadOnlyDictionary<string, int>? propertyEnumBindings = null,
-        HashSet<MethodInfo>? visited = null)
+        HashSet<MethodInfo>? visited = null,
+        HashSet<Type>? referencedRelics = null)
     {
         visited ??= new HashSet<MethodInfo>();
         if (!visited.Add(method))
@@ -341,12 +354,13 @@ internal static class EventMechanismReader
         // On live (mutable) event instances only, resolve a dynamic current-item delegate option
         // (such as EndlessConveyor.GrabSomethingOffTheBelt) while keeping canonical probes fail-closed.
         if (activeEvent.IsMutable
-            && TryDescribeLiveFieldDelegateOption(activeEvent, option, body, depth, enchantments, visited, out var liveSummary, out var liveGap))
+            && TryDescribeLiveFieldDelegateOption(activeEvent, option, body, depth, enchantments, visited, referencedRelics, out var liveSummary, out var liveGap))
         {
             return (liveSummary, liveGap);
         }
 
         var steps = new List<string>();
+        var localRelics = referencedRelics is not null ? new HashSet<Type>() : null;
         var hasSelection = inheritedSelection;
         var usesRandom = false;
         var hasUpgradedCardReward = false;
@@ -454,6 +468,7 @@ internal static class EventMechanismReader
                     && typeof(RelicModel).IsAssignableFrom(generic)
                     && TryDescribeSaveProgressThresholdObtain(group, generic, activeEvent, bindings) is { } badgeClause)
                 {
+                    localRelics?.Add(generic);
                     steps.Add(badgeClause);
                     continue;
                 }
@@ -483,7 +498,8 @@ internal static class EventMechanismReader
                 var (nested, nestedGap) = DescribeOptionMethod(
                     activeEvent, option, helper, depth + 1, childBindings, inheritedSelection: hasSelection,
                     enchantments: enchantments, closureTarget: closureTarget,
-                    propertyEnumBindings: localPropertyEnumBindings);
+                    propertyEnumBindings: localPropertyEnumBindings,
+                    referencedRelics: localRelics);
                 if (nestedGap is not null)
                     return (null, nestedGap);
                 if (nested is not null)
@@ -816,18 +832,22 @@ internal static class EventMechanismReader
                     var relicArg = call.Arguments.FirstOrDefault();
                     if (generic is not null && typeof(RelicModel).IsAssignableFrom(generic))
                     {
+                        localRelics?.Add(generic);
                         steps.Add(relicCount > 1
                             ? $"obtain {relicCount} copies of {NativeRuleText.ModelLabel(generic)} directly"
                             : $"obtain {NativeRuleText.ModelLabel(generic)} directly");
                     }
                     else if (TryResolveLiveBoundRelic(activeEvent, relicArg, bindings, closureTarget) is { } liveRelicType)
                     {
+                        localRelics?.Add(liveRelicType);
                         steps.Add(relicCount > 1
                             ? $"obtain {relicCount} copies of {NativeRuleText.ModelLabel(liveRelicType)} directly"
                             : $"obtain {NativeRuleText.ModelLabel(liveRelicType)} directly");
                     }
                     else if (TryResolveStaticRelicPool(activeEvent.GetType(), relicArg, bindings, out var poolRelics))
                     {
+                        foreach (var rt in poolRelics)
+                            localRelics?.Add(rt);
                         var labels = string.Join(", ", poolRelics.Select(NativeRuleText.ModelLabel));
                         steps.Add($"obtain {relicCount} random {(relicCount == 1 ? "relic" : "relics")} from [{labels}] directly");
                     }
@@ -906,20 +926,20 @@ internal static class EventMechanismReader
             // Pattern A: Single deterministic follow-up option (e.g. RoundTeaParty.PickFight -> ContinueFight,
             // DenseVegetation.Rest -> Fight) with no state mutation.
             if (!hasStateMutation && !usesRandom
-                && TryDescribeSingleFollowUpState(activeEvent, option, method, body, depth, enchantments, out var singleFollowUp))
+                && TryDescribeSingleFollowUpState(activeEvent, option, method, body, depth, enchantments, localRelics, out var singleFollowUp))
             {
                 steps.Add($"leads to: {singleFollowUp}");
             }
             // Pattern B: Static relic pool selection with optional Take(k) (e.g. DollRoom.TakeSomeTime / Examine).
             else if (!hasStateMutation
-                && TryDescribeStaticRelicPoolChoiceState(activeEvent.GetType(), body, out var poolChoiceSummary))
+                && TryDescribeStaticRelicPoolChoiceState(activeEvent.GetType(), body, localRelics, out var poolChoiceSummary))
             {
                 steps.Add(poolChoiceSummary);
                 usesRandom = false; // Pool choice text already states random subset when applicable.
             }
             // Pattern C: Enum-switched rider/variant staging (e.g. TinkerTime.ChooseRiderEffect).
             else if (TryDescribeEnumSwitchedChoiceState(
-                activeEvent, option, body, depth, enchantments, localPropertyEnumBindings, out var switchedSummary))
+                activeEvent, option, body, depth, enchantments, localPropertyEnumBindings, localRelics, out var switchedSummary))
             {
                 steps.Add(switchedSummary);
                 usesRandom = false;
@@ -927,7 +947,7 @@ internal static class EventMechanismReader
             // Pattern D: Pure zero-side-effect multi-option / multi-branch staging (e.g. Trial.Accept, Trial.Reject,
             // TinkerTime.ChooseCardType). Keeps ColossalFlower.ReachDeeper fail-closed (has steps + state mutations).
             else if (depth == 0 && steps.Count == 0 && !hasStateMutation
-                && TryDescribeMultiOptionStagingState(activeEvent, option, method, body, depth, enchantments, visited, out var multiSummary))
+                && TryDescribeMultiOptionStagingState(activeEvent, option, method, body, depth, enchantments, visited, referencedRelics, out var multiSummary))
             {
                 return (multiSummary, null);
             }
@@ -950,6 +970,9 @@ internal static class EventMechanismReader
             if (distinctSteps.Count == 0 || distinctSteps[^1] != step)
                 distinctSteps.Add(step);
         }
+
+        if (localRelics is not null)
+            referencedRelics!.UnionWith(localRelics);
 
         var prefix = usesRandom && !distinctSteps.Any(s => s.Contains("random", StringComparison.OrdinalIgnoreCase))
             ? "random outcome: "
@@ -2210,6 +2233,7 @@ internal static class EventMechanismReader
         NativeRuleBody body,
         int depth,
         HashSet<EnchantmentModel>? enchantments,
+        HashSet<Type>? referencedRelics,
         out string followUpSummary)
     {
         followUpSummary = "";
@@ -2236,11 +2260,14 @@ internal static class EventMechanismReader
             return false;
         }
 
+        var localRelics = referencedRelics is not null ? new HashSet<Type>() : null;
         var (nested, nestedGap) = DescribeOptionMethod(
-            activeEvent, option, targetMethod, depth + 1, enchantments: enchantments);
+            activeEvent, option, targetMethod, depth + 1, enchantments: enchantments, referencedRelics: localRelics);
         if (nestedGap is not null || string.IsNullOrWhiteSpace(nested))
             return false;
 
+        if (localRelics is not null)
+            referencedRelics!.UnionWith(localRelics);
         followUpSummary = nested;
         return true;
     }
@@ -2248,6 +2275,7 @@ internal static class EventMechanismReader
     private static bool TryDescribeStaticRelicPoolChoiceState(
         Type eventType,
         NativeRuleBody body,
+        HashSet<Type>? referencedRelics,
         out string summary)
     {
         summary = "";
@@ -2288,6 +2316,8 @@ internal static class EventMechanismReader
         if (!hasOptionCtor)
             return false;
 
+        foreach (var rt in poolRelics)
+            referencedRelics?.Add(rt);
         var labels = string.Join(", ", poolRelics.Select(NativeRuleText.ModelLabel));
         if (takeCount is { } subset && subset < poolRelics.Length)
             summary = $"choose 1 of {subset} random relics from [{labels}]";
@@ -2303,6 +2333,7 @@ internal static class EventMechanismReader
         int depth,
         HashSet<EnchantmentModel>? enchantments,
         IReadOnlyDictionary<string, int>? propertyEnumBindings,
+        HashSet<Type>? referencedRelics,
         out string summary)
     {
         summary = "";
@@ -2389,9 +2420,14 @@ internal static class EventMechanismReader
                 .FirstOrDefault(m => m is not null && m.DeclaringType == eventType && m.ReturnType == typeof(Task));
             if (targetMethod is not null)
             {
-                var (outcomeText, outcomeGap) = DescribeOptionMethod(activeEvent, option, targetMethod, depth + 1, enchantments: enchantments);
+                var localRelics = referencedRelics is not null ? new HashSet<Type>() : null;
+                var (outcomeText, outcomeGap) = DescribeOptionMethod(activeEvent, option, targetMethod, depth + 1, enchantments: enchantments, referencedRelics: localRelics);
                 if (outcomeGap is null && !string.IsNullOrWhiteSpace(outcomeText))
+                {
+                    if (localRelics is not null)
+                        referencedRelics!.UnionWith(localRelics);
                     finalOutcome = outcomeText;
+                }
             }
         }
 
@@ -2508,6 +2544,7 @@ internal static class EventMechanismReader
         int depth,
         HashSet<EnchantmentModel>? enchantments,
         HashSet<MethodInfo> visited,
+        HashSet<Type>? referencedRelics,
         out string summary)
     {
         summary = "";
@@ -2567,32 +2604,43 @@ internal static class EventMechanismReader
                 return false;
 
             var describedOptions = new List<string>(targets.Count);
+            var localRelics = referencedRelics is not null ? new HashSet<Type>() : null;
             foreach (var target in targets)
             {
                 var branchVisited = new HashSet<MethodInfo>(visited);
-                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments, visited: branchVisited);
+                var branchRelics = localRelics is not null ? new HashSet<Type>() : null;
+                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments, visited: branchVisited, referencedRelics: branchRelics);
                 if (optGap is not null)
                 {
                     // Avoid infinite/deep recursion on staging loops (e.g. Reject -> Accept where Accept is depth 1 multi-branch);
                     // if a branch target itself is another staging page, label it cleanly if it resolves at depth 0 (cycle-guarded by visited).
                     var rootVisited = new HashSet<MethodInfo>(visited);
+                    branchRelics?.Clear();
                     var (rootText, rootGap) = depth == 0 && optGap == "multi-stage-event-state"
-                        ? DescribeOptionMethod(activeEvent, option, target, 0, enchantments: enchantments, visited: rootVisited)
+                        ? DescribeOptionMethod(activeEvent, option, target, 0, enchantments: enchantments, visited: rootVisited, referencedRelics: branchRelics)
                         : (null, optGap);
                     if (rootGap is not null || string.IsNullOrWhiteSpace(rootText))
                         return false;
+                    if (branchRelics is not null)
+                        localRelics!.UnionWith(branchRelics);
                     describedOptions.Add($"{target.Name} ({rootText})");
                 }
                 else if (!string.IsNullOrWhiteSpace(optText))
                 {
+                    if (branchRelics is not null)
+                        localRelics!.UnionWith(branchRelics);
                     describedOptions.Add($"{target.Name} ({optText})");
                 }
                 else
                 {
+                    if (branchRelics is not null)
+                        localRelics!.UnionWith(branchRelics);
                     describedOptions.Add(target.Name);
                 }
             }
 
+            if (localRelics is not null)
+                referencedRelics!.UnionWith(localRelics);
             summary = takeRandomCount is { } k && k < targets.Count
                 ? $"choose 1 of {k} random options from: {string.Join("; ", describedOptions)}"
                 : $"offers follow-up choices: {string.Join("; ", describedOptions)}";
@@ -2601,13 +2649,14 @@ internal static class EventMechanismReader
 
         // Multiple mutually exclusive RNG branches (e.g. Trial.Accept's NextInt(3) switch).
         var caseSummaries = new List<string>(groups.Count);
+        var branchGroupRelics = referencedRelics is not null ? new HashSet<Type>() : null;
         for (var i = 0; i < groups.Count; i++)
         {
             var branchParts = new List<string>(groups[i].Targets.Count);
             foreach (var target in groups[i].Targets)
             {
                 var branchVisited = new HashSet<MethodInfo>(visited);
-                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments, visited: branchVisited);
+                var (optText, optGap) = DescribeOptionMethod(activeEvent, option, target, depth + 1, enchantments: enchantments, visited: branchVisited, referencedRelics: branchGroupRelics);
                 if (optGap is not null || string.IsNullOrWhiteSpace(optText))
                     return false;
                 branchParts.Add($"{target.Name}: {optText}");
@@ -2615,6 +2664,8 @@ internal static class EventMechanismReader
             caseSummaries.Add($"Case {i + 1}: [{string.Join(" | ", branchParts)}]");
         }
 
+        if (branchGroupRelics is not null)
+            referencedRelics!.UnionWith(branchGroupRelics);
         summary = $"random outcome ({groups.Count} cases): {string.Join("; ", caseSummaries)}";
         return true;
     }
@@ -2626,6 +2677,7 @@ internal static class EventMechanismReader
         int depth,
         HashSet<EnchantmentModel>? enchantments,
         HashSet<MethodInfo> visited,
+        HashSet<Type>? referencedRelics,
         out string? summary,
         out string? gap)
     {
@@ -2712,7 +2764,8 @@ internal static class EventMechanismReader
             }
         }
 
-        var (actionSummary, actionGap) = DescribeOptionMethod(activeEvent, option, liveAction.Method, depth + 1, enchantments: enchantments, visited: new HashSet<MethodInfo>(visited));
+        var localRelics = referencedRelics is not null ? new HashSet<Type>() : null;
+        var (actionSummary, actionGap) = DescribeOptionMethod(activeEvent, option, liveAction.Method, depth + 1, enchantments: enchantments, visited: new HashSet<MethodInfo>(visited), referencedRelics: localRelics);
         if (actionGap is not null || string.IsNullOrWhiteSpace(actionSummary))
         {
             summary = null;
@@ -2720,6 +2773,8 @@ internal static class EventMechanismReader
             return true;
         }
 
+        if (localRelics is not null)
+            referencedRelics!.UnionWith(localRelics);
         parts.Add(actionSummary);
 
         // If the option re-enters SetEventState after rolling a new offering, note that the next offering is unknown.

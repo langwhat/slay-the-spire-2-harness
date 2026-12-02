@@ -444,6 +444,163 @@ public sealed class EventEnchantFacingTests
         Assert.Equal("right", doc.RootElement.GetProperty("facing").GetString());
     }
 
+    [Fact]
+    public void EventReferencedRelics_PublishLocalizedDescriptionsOnceAndSkipHoverTipDuplicates()
+    {
+        var locTablesField = typeof(MegaCrit.Sts2.Core.Localization.LocManager).GetField("_tables", NonPublicInstance)!;
+        var locTables = (Dictionary<string, MegaCrit.Sts2.Core.Localization.LocTable>)locTablesField.GetValue(MegaCrit.Sts2.Core.Localization.LocManager.Instance)!;
+        var origRelicsTable = locTables["relics"];
+        try
+        {
+            locTables["relics"] = new MegaCrit.Sts2.Core.Localization.LocTable("relics", new Dictionary<string, string>
+            {
+                ["DAUGHTER_OF_THE_WIND.title"] = "Daughter of the Wind",
+                ["DAUGHTER_OF_THE_WIND.description"] = "Whenever you play an Attack, gain 1 Block.",
+                ["MR_STRUGGLES.title"] = "Mr. Struggles",
+                ["MR_STRUGGLES.description"] = "At the start of your turn, deal damage equal to the turn number to a random enemy.",
+                ["BING_BONG.title"] = "Bing Bong",
+                ["BING_BONG.description"] = "Whenever you add a card to your deck, add 1 additional copy.",
+            });
+
+            var dollRoom = (DollRoom)ModelDb.Event<DollRoom>().ToMutable();
+            static EventOption MakeOption(DollRoom ev, string methodName, string key)
+            {
+                var method = typeof(DollRoom).GetMethod(methodName, NonPublicInstance)!;
+                var del = (Func<Task>)Delegate.CreateDelegate(typeof(Func<Task>), ev, method);
+                return new EventOption(
+                    ev,
+                    del,
+                    new MegaCrit.Sts2.Core.Localization.LocString("events", "ABYSSAL_BATHS.pages.ALL.options.LINGER.title"),
+                    new MegaCrit.Sts2.Core.Localization.LocString("events", "ABYSSAL_BATHS.pages.ALL.options.LINGER.description"),
+                    key,
+                    Array.Empty<IHoverTip>());
+            }
+
+            var visibleOptions = new List<(string Title, EventOption Option)>
+            {
+                ("Choose Random", MakeOption(dollRoom, "ChooseRandom", "DOLL_ROOM.random")),
+                ("Take Some Time", MakeOption(dollRoom, "TakeSomeTime", "DOLL_ROOM.take_time")),
+                ("Examine", MakeOption(dollRoom, "Examine", "DOLL_ROOM.examine")),
+            };
+
+            // 1. All 3 static pool relics are published once each with event owner, despite all 3 options referencing them.
+            var mechanisms = new List<MechanismView>();
+            var emitted = new HashSet<string>(StringComparer.Ordinal);
+            var (text, completeness) = EventMechanismReader.ReadEventWithCompleteness(
+                dollRoom,
+                visibleOptions,
+                isFakeMerchant: false,
+                publishRelic: (_, relicType) => GameObserver.AddEventRelicMechanism(mechanisms, "ev1", relicType, emitted));
+
+            Assert.Equal(MechanismCompleteness.Complete, completeness);
+            Assert.NotNull(text);
+            Assert.Equal(3, mechanisms.Count);
+            Assert.All(mechanisms, m =>
+            {
+                Assert.Equal(MechanismKind.Relic, m.Kind);
+                Assert.Equal("ev1", m.Owner);
+            });
+            var byId = mechanisms.ToDictionary(m => m.DefinitionId!, StringComparer.Ordinal);
+            Assert.Equal(
+                new[] { "RELIC.BING_BONG", "RELIC.DAUGHTER_OF_THE_WIND", "RELIC.MR_STRUGGLES" },
+                byId.Keys.OrderBy(id => id, StringComparer.Ordinal).ToArray());
+            Assert.Equal("Daughter of the Wind", byId["RELIC.DAUGHTER_OF_THE_WIND"].Name);
+            Assert.Equal("Whenever you play an Attack, gain 1 Block.", byId["RELIC.DAUGHTER_OF_THE_WIND"].Text);
+            Assert.Equal("Mr. Struggles", byId["RELIC.MR_STRUGGLES"].Name);
+            Assert.Equal("At the start of your turn, deal damage equal to the turn number to a random enemy.", byId["RELIC.MR_STRUGGLES"].Text);
+            Assert.Equal("Bing Bong", byId["RELIC.BING_BONG"].Name);
+            Assert.Equal("Whenever you add a card to your deck, add 1 additional copy.", byId["RELIC.BING_BONG"].Text);
+
+            // 1b. DollRoom Stage 2 closure publishes ONLY the captured relic (Bing Bong).
+            var dollsField = typeof(DollRoom).GetField("_dolls", BindingFlags.Static | BindingFlags.NonPublic)!;
+            var dollsArray = (Array)dollsField.GetValue(null)!;
+            var bingBongChoice = dollsArray.GetValue(2)!;
+            var dollClosureType = typeof(DollRoom).GetNestedTypes(BindingFlags.NonPublic)
+                .Single(t => t.Name.StartsWith("<>c__DisplayClass", StringComparison.Ordinal)
+                    && t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic).Any(f => f.FieldType == bingBongChoice.GetType()));
+            var dollClosure = Activator.CreateInstance(dollClosureType, nonPublic: true)!;
+            dollClosureType.GetField("<>4__this")!.SetValue(dollClosure, dollRoom);
+            dollClosureType.GetField("choice")!.SetValue(dollClosure, bingBongChoice);
+            var dollFunc = dollClosureType.GetMethods(NonPublicInstance).Single(m => m.ReturnType == typeof(Task));
+            var dollDel = (Func<Task>)Delegate.CreateDelegate(typeof(Func<Task>), dollClosure, dollFunc);
+            var stage2Option = new EventOption(
+                dollRoom,
+                dollDel,
+                new MegaCrit.Sts2.Core.Localization.LocString("events", "ABYSSAL_BATHS.pages.ALL.options.LINGER.title"),
+                new MegaCrit.Sts2.Core.Localization.LocString("events", "ABYSSAL_BATHS.pages.ALL.options.LINGER.description"),
+                "DOLL_ROOM.stage2_publish",
+                Array.Empty<IHoverTip>());
+            var stage2Mechanisms = new List<MechanismView>();
+            var stage2Emitted = new HashSet<string>(StringComparer.Ordinal);
+            EventMechanismReader.ReadEventWithCompleteness(
+                dollRoom,
+                [("Bing Bong", stage2Option)],
+                isFakeMerchant: false,
+                publishRelic: (_, relicType) => GameObserver.AddEventRelicMechanism(stage2Mechanisms, "ev1", relicType, stage2Emitted));
+            var onlyBingBong = Assert.Single(stage2Mechanisms);
+            Assert.Equal("RELIC.BING_BONG", onlyBingBong.DefinitionId);
+            Assert.Equal("Bing Bong", onlyBingBong.Name);
+
+            // 2. Relics already emitted by option HoverTips are skipped without duplication.
+            var preseeded = new List<MechanismView>
+            {
+                new(MechanismKind.Relic, "RELIC.DAUGHTER_OF_THE_WIND", "Daughter of the Wind", "Hover tip text.", "opt1"),
+            };
+            var preseededIds = new HashSet<string>(
+                preseeded.Where(m => m.Kind == MechanismKind.Relic && m.DefinitionId is not null).Select(m => m.DefinitionId!),
+                StringComparer.Ordinal);
+            EventMechanismReader.ReadEventWithCompleteness(
+                dollRoom,
+                visibleOptions,
+                isFakeMerchant: false,
+                publishRelic: (_, relicType) => GameObserver.AddEventRelicMechanism(preseeded, "ev1", relicType, preseededIds));
+
+            Assert.Equal(3, preseeded.Count);
+            Assert.Single(preseeded, m => m.DefinitionId == "RELIC.DAUGHTER_OF_THE_WIND" && m.Owner == "opt1");
+            Assert.Single(preseeded, m => m.DefinitionId == "RELIC.MR_STRUGGLES" && m.Owner == "ev1");
+            Assert.Single(preseeded, m => m.DefinitionId == "RELIC.BING_BONG" && m.Owner == "ev1");
+
+            // 3. Direct generic obtain, live-bound relic, and conditional save-progress badge all record referenced relics.
+            var wongos = (WelcomeToWongos)ModelDb.Event<WelcomeToWongos>().ToMutable();
+            typeof(WelcomeToWongos).GetField("_featuredItem", NonPublicInstance)!.SetValue(wongos, ModelDb.Relic<LizardTail>());
+
+            var featuredRelics = new HashSet<Type>();
+            var (_, featuredGap) = EventMechanismReader.DescribeOptionMethod(
+                wongos, null, typeof(WelcomeToWongos).GetMethod("BuyFeaturedItem", NonPublicInstance)!, referencedRelics: featuredRelics);
+            Assert.Null(featuredGap);
+            Assert.Contains(typeof(LizardTail), featuredRelics);
+            Assert.Contains(typeof(WongoCustomerAppreciationBadge), featuredRelics);
+
+            var mysteryRelics = new HashSet<Type>();
+            var (_, mysteryGap) = EventMechanismReader.DescribeOptionMethod(
+                wongos, null, typeof(WelcomeToWongos).GetMethod("BuyMysteryBox", NonPublicInstance)!, referencedRelics: mysteryRelics);
+            Assert.Null(mysteryGap);
+            Assert.Contains(typeof(WongosMysteryTicket), mysteryRelics);
+            Assert.Contains(typeof(WongoCustomerAppreciationBadge), mysteryRelics);
+
+            // 4. Fail-closed isolation: an option that obtains a relic then hits an unresolved call does not leak relics.
+            var failingEvent = new SyntheticRelicEvent();
+            var leakedRelics = new HashSet<Type>();
+            var (_, failingGap) = EventMechanismReader.DescribeOptionMethod(
+                failingEvent, null, typeof(SyntheticRelicEvent).GetMethod(nameof(SyntheticRelicEvent.ObtainThenFail))!, referencedRelics: leakedRelics);
+            Assert.NotNull(failingGap);
+            Assert.Empty(leakedRelics);
+
+            // 5. Negative guards on AddEventRelicMechanism: abstract/non-relic types and missing loc text do not mutate state.
+            var guardList = new List<MechanismView>();
+            var guardIds = new HashSet<string>(StringComparer.Ordinal);
+            Assert.False(GameObserver.AddEventRelicMechanism(guardList, "ev1", typeof(RelicModel), guardIds));
+            Assert.False(GameObserver.AddEventRelicMechanism(guardList, "ev1", typeof(string), guardIds));
+            Assert.False(GameObserver.AddEventRelicMechanism(guardList, "ev1", typeof(LizardTail), guardIds));
+            Assert.Empty(guardList);
+            Assert.Empty(guardIds);
+        }
+        finally
+        {
+            locTables["relics"] = origRelicsTable;
+        }
+    }
+
     private static GameObserver CreateOfflineObserver()
     {
         var run = (RunState)RuntimeHelpers.GetUninitializedObject(typeof(RunState));
@@ -491,5 +648,13 @@ public sealed class EventEnchantFacingTests
     private sealed class SyntheticRelicEvent : EventModel
     {
         protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public async Task ObtainThenFail()
+        {
+            await RelicCmd.Obtain<BingBong>(Owner!);
+            _ = UnresolvedExternalCall();
+        }
+
+        private static Task<int> UnresolvedExternalCall() => Task.FromResult(1);
     }
 }

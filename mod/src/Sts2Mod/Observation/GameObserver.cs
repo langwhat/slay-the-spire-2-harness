@@ -1477,6 +1477,46 @@ internal sealed class GameObserver(
         }
     }
 
+    internal static bool AddEventRelicMechanism(
+        List<MechanismView> mechanisms,
+        string owner,
+        Type relicType,
+        HashSet<string> emittedRelicIds)
+    {
+        if (relicType.IsAbstract || !typeof(RelicModel).IsAssignableFrom(relicType))
+            return false;
+
+        try
+        {
+            var canonical = ModelDb.GetByIdOrNull<RelicModel>(ModelDb.GetId(relicType));
+            if (canonical is null || canonical.IsMock)
+                return false;
+
+            var relicId = canonical.Id.ToString();
+            if (emittedRelicIds.Contains(relicId))
+                return false;
+
+            var mutable = canonical.ToMutable();
+            var title = mutable.Title.GetFormattedText();
+            var description = mutable.DynamicDescription.GetFormattedText();
+            if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(description))
+                return false;
+
+            emittedRelicIds.Add(relicId);
+            mechanisms.Add(new MechanismView(
+                MechanismKind.Relic,
+                relicId,
+                title,
+                description,
+                owner));
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal static AbstractModel? ResolveHoverTipModel(HoverTip text)
     {
         if (text.CanonicalModel is { } canonical)
@@ -2153,9 +2193,15 @@ internal sealed class GameObserver(
             }
         }
 
+        var emittedEventRelicIds = new HashSet<string>(
+            _mechanisms
+                .Where(m => m.Kind == MechanismKind.Relic && m.DefinitionId is not null)
+                .Select(m => m.DefinitionId!),
+            StringComparer.Ordinal);
         var (eventRule, eventCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
             native, visibleOptions, NEventRoom.Instance?.CustomEventNode is NFakeMerchant,
-            (option, enchantment) => AddEnchantmentMechanism(registry.GetRef(option), enchantment));
+            (option, enchantment) => AddEnchantmentMechanism(registry.GetRef(option), enchantment),
+            (_, relicType) => AddEventRelicMechanism(_mechanisms, reference, relicType, emittedEventRelicIds));
         if (eventRule is not null || eventCompleteness == MechanismCompleteness.Unavailable)
         {
             _mechanisms.Add(new MechanismView(
