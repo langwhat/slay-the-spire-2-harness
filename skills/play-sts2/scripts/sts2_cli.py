@@ -27,6 +27,11 @@ from typing import cast
 
 DEFAULT_URL = os.environ.get("STS2_TOOL_URL", "http://127.0.0.1:17878")
 ROTATE_CALL_THRESHOLD = 24
+RUN_ROTATE_CALL_THRESHOLD = 60
+RUN_NOTES_CORE_MAX_ITEMS = 5
+RUN_NOTES_PLAN_MAX_CHARS = 300
+_GLORY_ACT_ID = "ACT.GLORY"
+_ARCHITECT_EVENT_ID = "EVENT.THE_ARCHITECT"
 JsonObj = dict[str, object]
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -774,7 +779,6 @@ def _next_auto_step(
                         f"open card reward: {_str(act.get('label'))}",
                         ("card", oref),
                     )
-        return None
 
     # 2. Event reward potions when all offered potions fit into empty slots.
     if (
@@ -798,7 +802,48 @@ def _next_auto_step(
                     f"claim event potion: {_str(act.get('label'))}",
                     None,
                 )
-        return None
+
+    # 2b. After an explicit card-reward skip (select []), if every remaining offer on the
+    # rewards screen is an already-declined card offer and the only other enabled action is
+    # proceed, click proceed in the same --auto call.
+    if allow_stateful_auto and skip_card_open and screen == "rewards" and offers:
+        declined_offer_refs: set[str] = set()
+        declined_action_refs: set[str] = set()
+        all_declined_cards = True
+        for of in offers:
+            if of.get("kind") != "card" or of.get("requires_selection") is not True:
+                all_declined_cards = False
+                break
+            of_ref = _str(of.get("ref"))
+            parent_ref = _str(of.get("parent_offer_ref"))
+            logical_ref = parent_ref or of_ref
+            if f"{nkey}:{logical_ref}" not in opened_card_offers:
+                all_declined_cards = False
+                break
+            if of_ref:
+                declined_offer_refs.add(of_ref)
+            if parent_ref:
+                declined_offer_refs.add(parent_ref)
+            for a_ref in _as_list(of.get("actions")):
+                if a_ref is not None:
+                    declined_action_refs.add(_str(a_ref))
+        if all_declined_cards:
+            proceed_acts = [a for a in enabled if a.get("operation") == "proceed"]
+            other_acts = [a for a in enabled if a.get("operation") != "proceed"]
+            if len(proceed_acts) == 1 and all(
+                _str(a.get("ref")) in declined_action_refs
+                or (
+                    _str(a.get("subject")) != ""
+                    and _str(a.get("subject")) in declined_offer_refs
+                )
+                for a in other_acts
+            ):
+                act = proceed_acts[0]
+                return (
+                    {"kind": "interact", "action": _str(act.get("ref"))},
+                    f"proceed after card skip: {_str(act.get('label'))}",
+                    None,
+                )
 
     if offers:
         return None
@@ -885,6 +930,32 @@ def _next_auto_step(
             None,
         )
 
+    # 7. Post-final-boss Architect epilogue: single-option pure-continue dialogue pages whose
+    # native EventOptions omit operation="proceed" until WinRun completes the run.
+    ev = _as_dict(state.get("event"))
+    if (
+        screen == "event"
+        and room_type == "event"
+        and ev.get("definition_id") == _ARCHITECT_EVENT_ID
+        and prog.get("bosses_left") == 0
+        and prog.get("act") == prog.get("acts")
+        and prog.get("definition_id") in (None, _GLORY_ACT_ID)
+        and len(enabled) == 1
+    ):
+        act = enabled[0]
+        op = act.get("operation")
+        if (
+            act.get("destination") is None
+            and act.get("cost") is None
+            and not _as_list(act.get("targets"))
+            and op in (None, "proceed")
+        ):
+            return (
+                {"kind": "interact", "action": _str(act.get("ref"))},
+                f"architect epilogue: {_str(act.get('label'))}",
+                None,
+            )
+
     return None
 
 
@@ -931,14 +1002,16 @@ def _run_auto_advance(
 
     caller_outcome = _as_dict(payload.get("outcome"))
     caller_completed_steps = caller_outcome.get("completed_steps")
+    initial_nkey = _node_key(_as_dict(payload.get("state")), payload)
 
     for _step_idx in range(max_steps):
+        cur_nkey = _node_key(_as_dict(current.get("state")), current)
         nxt = _next_auto_step(
             current,
             opened_shops=set(opened_shops_list),
             opened_card_offers=set(opened_card_offers_list),
             allow_stateful_auto=allow_stateful_auto,
-            skip_card_open=skip_card_open,
+            skip_card_open=skip_card_open and cur_nkey == initial_nkey,
         )
         if nxt is None:
             break
@@ -1066,6 +1139,7 @@ def render_reply(
     tool_name: str = "",
     force_map_topology: bool = False,
     handoff_trim: bool = False,
+    include_mechanisms: bool = True,
     auto_log: list[str] | None = None,
     caller_outcome: JsonObj | None = None,
 ) -> str:
@@ -1074,6 +1148,13 @@ def render_reply(
     lines: list[str] = []
     calls = _int(cache.get("calls")) + 1
     cache["calls"] = calls
+
+    state = _as_dict(payload.get("state"))
+    phase_for_rotate = _str(state.get("phase"))
+    is_combat_session = tool_name.startswith("combat_") or (
+        not tool_name and phase_for_rotate == "combat"
+    )
+    rotate_threshold = ROTATE_CALL_THRESHOLD if is_combat_session else RUN_ROTATE_CALL_THRESHOLD
 
     outcome = _as_dict(payload.get("outcome"))
     if auto_log and caller_outcome and caller_outcome != outcome:
@@ -1094,7 +1175,7 @@ def render_reply(
     if reason:
         out_bits.append(f"reason={reason.get('code')}: {_one_line(reason.get('message'))}")
     out_bits.append(f"session_calls={calls}")
-    if handoff_trim and calls >= ROTATE_CALL_THRESHOLD:
+    if handoff_trim and calls >= rotate_threshold:
         out_bits.append("ROTATE_RECOMMENDED")
     lines.append("OUTCOME: " + " ".join(out_bits))
     reason_code = _str(reason.get("code"))
@@ -1116,7 +1197,6 @@ def render_reply(
         if msg:
             lines.append(f"  suggestion: {msg}")
 
-    state = _as_dict(payload.get("state"))
     data = payload.get("data")
 
     if not state:
@@ -1514,7 +1594,8 @@ def render_reply(
         last_piles_hash = new_piles_hash
         last_piles_node = nkey
 
-    # Run sections (keep brief only in handoff mode when a combat_* call just exited battle)
+    # Run actionable sections (EVENT / OFFERS / SELECTION / ACTIONS / MAP come before DECK
+    # and lengthy MECHANISMS so tool-output truncation never clips actionable refs).
     sel = _as_dict(state.get("selection"))
     active_sel_offers, active_sel_actions, sel_can_reroll = _active_selection_offer_info(state, sel)
     sel_cand_set = {_str(c) for c in _as_list(sel.get("candidates")) if c is not None}
@@ -1579,7 +1660,112 @@ def render_reply(
                         )
                     )
 
-        # Permanent deck (full on first sight or --full; delta when changed afterward)
+    # Selection (always full, rendered before ACTIONS so active selection is unmistakable)
+    if sel and not combat_exit and not run_entered_combat:
+        src = _as_dict(sel.get("source"))
+        src_s = f" source={src.get('name')}({src.get('definition_id')})" if src else ""
+        min_n = _int(sel.get("min"), -1)
+        hint_parts = ['{"kind":"select","refs":[...]}']
+        if min_n == 0:
+            hint_parts.append('{"kind":"select","refs":[]} to skip/close')
+        if sel_can_reroll:
+            hint_parts.append('{"kind":"reroll_card_reward"} to reroll')
+        hint_s = " or ".join(hint_parts)
+        lines.append(
+            f"SELECTION ACTIVE (use {hint_s}): min={sel.get('min')} max={sel.get('max')} "
+            f'selected={sel.get("selected")}{src_s} prompt="{_one_line(sel.get("prompt"))}"'
+        )
+        for cref_raw in _as_list(sel.get("candidates")):
+            lines.extend(
+                _fmt_item_or_bundle(
+                    _str(cref_raw),
+                    objects,
+                    descriptions,
+                    mod_descriptions,
+                    upgrades,
+                    seen_defs,
+                    indent="  ",
+                )
+            )
+
+    # Actions (omit unavailable map moves and already-open selection actions unless --full)
+    actions = _as_list(state.get("actions"))
+    if actions and not combat_exit and not run_entered_combat:
+        offer_contents = {
+            _str(c)
+            for o in _as_list(state.get("offers"))
+            for c in _as_list(_as_dict(o).get("contents"))
+        }
+        action_lines: list[str] = []
+        omitted_map_moves = 0
+        for raw in actions:
+            ac = _as_dict(raw)
+            enabled = bool(ac.get("enabled", True))
+            if not full and not enabled and ac.get("destination") is not None:
+                omitted_map_moves += 1
+                continue
+            ac_ref = _str(ac.get("ref"))
+            subj = _str(ac.get("subject"))
+            if (
+                not full
+                and sel
+                and (ac_ref in active_sel_actions or (subj and subj in active_sel_offers))
+            ):
+                continue
+            bits = [f'{ac.get("ref")} | "{ac.get("label")}"']
+            if not enabled:
+                bits.append(f"DISABLED({_one_line(ac.get('reason'))})")
+            for k in ("operation", "destination", "subject"):
+                if ac.get(k) is not None:
+                    bits.append(f"{k}={ac.get(k)}")
+            acost = _fmt_cost(ac.get("cost"))
+            if acost:
+                bits.append(f"cost({acost})")
+            targs = _as_list(ac.get("targets"))
+            if targs:
+                bits.append("targets=" + ",".join(_str(t) for t in targs))
+            if subj and subj not in offer_contents:
+                sobj = _as_dict(objects.get(subj))
+                if sobj.get("definition_id"):
+                    bits.append(f"({sobj.get('definition_id')})")
+                if subj in descriptions:
+                    sdesc = _one_line(descriptions.get(subj))
+                    if sdesc:
+                        bits.append(f'"{sdesc}"')
+            action_lines.append("  " + " ".join(bits))
+        if action_lines or omitted_map_moves:
+            notes: list[str] = []
+            if sel:
+                notes.append("blocked until SELECTION resolves")
+            if omitted_map_moves:
+                notes.append(f"omitted {omitted_map_moves} unavailable map moves")
+            hdr_suffix = f" ({'; '.join(notes)})" if notes else ""
+            lines.append(f"ACTIONS{hdr_suffix}:")
+            lines.extend(action_lines)
+
+    # Map (deduplicate act topology across turns; rendered before DECK and MECHANISMS)
+    data_dict = _as_dict(data)
+    map_obj = top_map or _as_dict(data_dict.get("map"))
+    if map_obj and not combat_exit and not run_entered_combat:
+        topo_hash = _hash(
+            {
+                "bosses": map_obj.get("bosses"),
+                "elite_pool": map_obj.get("elite_pool"),
+                "nodes": map_obj.get("nodes"),
+            }
+        )
+        show_topo = (
+            full or force_map_topology or "map" in data_dict or topo_hash != last_map_topo_hash
+        )
+        if show_topo:
+            lines.extend(_fmt_map(map_obj))
+            last_map_topo_hash = topo_hash
+        else:
+            legal_s = json.dumps(map_obj.get("legal_destinations"), ensure_ascii=False)
+            lines.append(f"MAP: unchanged topology; legal_destinations={legal_s}")
+
+    # Permanent deck (full on first sight or --full; delta when changed afterward)
+    if phase == "run" and not combat_exit:
         deck_refs = [_str(r) for r in _as_list(state.get("deck"))]
         grouped_deck: dict[str, list[tuple[str, JsonObj]]] = {}
         upgraded_count = 0
@@ -1699,90 +1885,7 @@ def render_reply(
             cnt = f"{len(group)}x " if len(group) > 1 else ""
             lines.append(f"  {cnt}{ce0.get('name')}{up_s} ({ce0.get('definition_id')})")
 
-    # Selection (always full, rendered before ACTIONS so active selection is unmistakable)
-    if sel and not combat_exit and not run_entered_combat:
-        src = _as_dict(sel.get("source"))
-        src_s = f" source={src.get('name')}({src.get('definition_id')})" if src else ""
-        min_n = _int(sel.get("min"), -1)
-        hint_parts = ['{"kind":"select","refs":[...]}']
-        if min_n == 0:
-            hint_parts.append('{"kind":"select","refs":[]} to skip/close')
-        if sel_can_reroll:
-            hint_parts.append('{"kind":"reroll_card_reward"} to reroll')
-        hint_s = " or ".join(hint_parts)
-        lines.append(
-            f"SELECTION ACTIVE (use {hint_s}): min={sel.get('min')} max={sel.get('max')} "
-            f'selected={sel.get("selected")}{src_s} prompt="{_one_line(sel.get("prompt"))}"'
-        )
-        for cref_raw in _as_list(sel.get("candidates")):
-            lines.extend(
-                _fmt_item_or_bundle(
-                    _str(cref_raw),
-                    objects,
-                    descriptions,
-                    mod_descriptions,
-                    upgrades,
-                    seen_defs,
-                    indent="  ",
-                )
-            )
-
-    # Actions (omit unavailable map moves and already-open selection actions unless --full)
-    actions = _as_list(state.get("actions"))
-    if actions and not combat_exit and not run_entered_combat:
-        offer_contents = {
-            _str(c)
-            for o in _as_list(state.get("offers"))
-            for c in _as_list(_as_dict(o).get("contents"))
-        }
-        action_lines: list[str] = []
-        omitted_map_moves = 0
-        for raw in actions:
-            ac = _as_dict(raw)
-            enabled = bool(ac.get("enabled", True))
-            if not full and not enabled and ac.get("destination") is not None:
-                omitted_map_moves += 1
-                continue
-            ac_ref = _str(ac.get("ref"))
-            subj = _str(ac.get("subject"))
-            if (
-                not full
-                and sel
-                and (ac_ref in active_sel_actions or (subj and subj in active_sel_offers))
-            ):
-                continue
-            bits = [f'{ac.get("ref")} | "{ac.get("label")}"']
-            if not enabled:
-                bits.append(f"DISABLED({_one_line(ac.get('reason'))})")
-            for k in ("operation", "destination", "subject"):
-                if ac.get(k) is not None:
-                    bits.append(f"{k}={ac.get(k)}")
-            acost = _fmt_cost(ac.get("cost"))
-            if acost:
-                bits.append(f"cost({acost})")
-            targs = _as_list(ac.get("targets"))
-            if targs:
-                bits.append("targets=" + ",".join(_str(t) for t in targs))
-            if subj and subj not in offer_contents:
-                sobj = _as_dict(objects.get(subj))
-                if sobj.get("definition_id"):
-                    bits.append(f"({sobj.get('definition_id')})")
-                if subj in descriptions:
-                    sdesc = _one_line(descriptions.get(subj))
-                    if sdesc:
-                        bits.append(f'"{sdesc}"')
-            action_lines.append("  " + " ".join(bits))
-        if action_lines or omitted_map_moves:
-            notes: list[str] = []
-            if sel:
-                notes.append("blocked until SELECTION resolves")
-            if omitted_map_moves:
-                notes.append(f"omitted {omitted_map_moves} unavailable map moves")
-            hdr_suffix = f" ({'; '.join(notes)})" if notes else ""
-            lines.append(f"ACTIONS{hdr_suffix}:")
-            lines.extend(action_lines)
-
-    # New generated previews and mechanisms
+    # New generated previews and mechanisms (rendered last so long rules never clip ACTIONS/OFFERS)
     if not combat_exit and not run_entered_combat:
         new_gens: list[str] = []
         for gref, gitems in generated.items():
@@ -1839,40 +1942,35 @@ def render_reply(
             if isinstance(owner_val, str) and owner_val and owner_val not in owners:
                 owners.append(owner_val)
 
-        new_mechs: list[str] = []
-        for msig, (m, owners) in grouped_mechs.items():
-            seen_mechs.add(msig)
-            owner_s = f" owner={','.join(owners)}" if owners and m.get("kind") != "keyword" else ""
-            did = f"({m.get('definition_id')})" if m.get("definition_id") else ""
-            comp = m.get("completeness")
-            comp_s = f" [{comp}]" if isinstance(comp, str) and comp != "complete" else ""
-            text_val = m.get("text")
-            body_s = f'"{_one_line(text_val)}"' if text_val is not None else "(rules unavailable)"
-            new_mechs.append(f"  [{m.get('kind')}] {m.get('name')}{did}{owner_s}{comp_s}: {body_s}")
-        if new_mechs:
-            lines.append("MECHANISMS (new):")
-            lines.extend(new_mechs)
-
-    # Map (deduplicate act topology across turns; always show legal_destinations)
-    data_dict = _as_dict(data)
-    map_obj = top_map or _as_dict(data_dict.get("map"))
-    if map_obj and not combat_exit and not run_entered_combat:
-        topo_hash = _hash(
-            {
-                "bosses": map_obj.get("bosses"),
-                "elite_pool": map_obj.get("elite_pool"),
-                "nodes": map_obj.get("nodes"),
-            }
-        )
-        show_topo = (
-            full or force_map_topology or "map" in data_dict or topo_hash != last_map_topo_hash
-        )
-        if show_topo:
-            lines.extend(_fmt_map(map_obj))
-            last_map_topo_hash = topo_hash
-        else:
-            legal_s = json.dumps(map_obj.get("legal_destinations"), ensure_ascii=False)
-            lines.append(f"MAP: unchanged topology; legal_destinations={legal_s}")
+        if grouped_mechs:
+            if include_mechanisms:
+                new_mechs: list[str] = []
+                for msig, (m, owners) in grouped_mechs.items():
+                    seen_mechs.add(msig)
+                    owner_s = (
+                        f" owner={','.join(owners)}"
+                        if owners and m.get("kind") != "keyword"
+                        else ""
+                    )
+                    did = f"({m.get('definition_id')})" if m.get("definition_id") else ""
+                    comp = m.get("completeness")
+                    comp_s = f" [{comp}]" if isinstance(comp, str) and comp != "complete" else ""
+                    text_val = m.get("text")
+                    body_s = (
+                        f'"{_one_line(text_val)}"'
+                        if text_val is not None
+                        else "(rules unavailable)"
+                    )
+                    new_mechs.append(
+                        f"  [{m.get('kind')}] {m.get('name')}{did}{owner_s}{comp_s}: {body_s}"
+                    )
+                lines.append("MECHANISMS (new):")
+                lines.extend(new_mechs)
+            else:
+                lines.append(
+                    f"MECHANISMS: omitted ({len(grouped_mechs)} new; "
+                    "re-run without --no-mechanisms to inspect)"
+                )
 
     # Query data (other than already-rendered map)
     if data is not None and not (isinstance(data, dict) and set(data_dict.keys()) == {"map"}):
@@ -1953,6 +2051,84 @@ def _parsed_arg_flags(
     return is_state, has_empty_select, skipped_interacts
 
 
+def _validate_notes_fields(fields: JsonObj, *, prefix: str) -> str | None:
+    if "summary" in fields:
+        return f"{prefix}: summary is not allowed in external mode (use core, plan, other)"
+    allowed = {"core", "plan", "other"}
+    unknown = sorted(k for k in fields if k not in allowed)
+    if unknown:
+        return f"{prefix}: unknown field(s) {', '.join(unknown)} (allowed: core, plan, other)"
+    if not any(k in fields for k in allowed):
+        return f"{prefix}: supply at least one of core, plan, or other"
+    if "plan" in fields:
+        plan_val = fields["plan"]
+        if not isinstance(plan_val, str):
+            return f"{prefix}: plan must be a string"
+        if len(plan_val) > RUN_NOTES_PLAN_MAX_CHARS:
+            return (
+                f"{prefix}: plan is {len(plan_val)} chars "
+                f"(max {RUN_NOTES_PLAN_MAX_CHARS})"
+            )
+    if "other" in fields and not isinstance(fields["other"], str):
+        return f"{prefix}: other must be a string"
+    if "core" in fields:
+        core_raw = fields["core"]
+        if not isinstance(core_raw, list):
+            return (
+                f"{prefix}: core must be a JSON array of up to "
+                f"{RUN_NOTES_CORE_MAX_ITEMS} distinct non-empty strings"
+            )
+        core_items = _as_list(cast(object, core_raw))
+        if len(core_items) > RUN_NOTES_CORE_MAX_ITEMS:
+            return (
+                f"{prefix}: core has {len(core_items)} items "
+                f"(max {RUN_NOTES_CORE_MAX_ITEMS})"
+            )
+        seen_core: set[str] = set()
+        for item in core_items:
+            if not isinstance(item, str) or not item.strip():
+                return f"{prefix}: core entries must be non-empty strings"
+            if item in seen_core:
+                return f"{prefix}: core entries must be distinct (duplicate {item!r})"
+            seen_core.add(item)
+    return None
+
+
+def _validate_notes_payload(tool_name: str, arg_text: str) -> str | None:
+    if tool_name not in ("run_notes", "run_act"):
+        return None
+    try:
+        parsed_raw: object = json.loads(arg_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed_raw, dict):
+        return None
+    parsed = _as_dict(cast(object, parsed_raw))
+    if tool_name == "run_notes":
+        mode = parsed.get("mode")
+        if mode == "read":
+            extra = sorted(k for k in parsed if k != "mode")
+            if extra:
+                return (
+                    "run_notes rejected locally: unexpected field(s) for mode=read: "
+                    f"{', '.join(extra)}"
+                )
+            return None
+        if mode != "write":
+            return "run_notes rejected locally: mode must be 'read' or 'write'"
+        fields = {k: v for k, v in parsed.items() if k != "mode"}
+        return _validate_notes_fields(fields, prefix="run_notes rejected locally")
+    if "notes" in parsed:
+        notes_raw = parsed["notes"]
+        if not isinstance(notes_raw, dict):
+            return "run_notes rejected locally: run_act.notes must be a JSON object"
+        return _validate_notes_fields(
+            _as_dict(cast(object, notes_raw)),
+            prefix="run_notes rejected locally",
+        )
+    return None
+
+
 def cmd_call(
     url: str,
     tool_name: str,
@@ -1964,7 +2140,13 @@ def cmd_call(
     auto: bool = False,
     handoff_trim: bool = False,
     force_map_topology: bool = False,
+    include_mechanisms: bool = True,
 ) -> int:
+    if not raw:
+        local_err = _validate_notes_payload(tool_name, arg_text)
+        if local_err is not None:
+            print(local_err, file=sys.stderr)
+            return 2
     endpoint = f"{url.rstrip('/')}/tools/{tool_name}"
     code, text = _http_post(endpoint, arg_text)
     if code == 0:
@@ -2017,6 +2199,7 @@ def cmd_call(
             tool_name=tool_name,
             force_map_topology=force_map_topology,
             handoff_trim=handoff_trim,
+            include_mechanisms=include_mechanisms,
             auto_log=auto_log,
             caller_outcome=caller_outcome,
         )
@@ -2045,7 +2228,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=argparse.SUPPRESS,
         help=(
             "Auto-advance strictly mechanical zero-branch Run steps "
-            "(gold/relic/free potion/open sole card/open shop/chest/proceed/sole map path)."
+            "(gold/relic/free potion/open sole card/proceed after card skip/"
+            "open shop/chest/proceed/architect epilogue/sole map path)."
         ),
     )
     shared.add_argument(
@@ -2053,6 +2237,12 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=argparse.SUPPRESS,
         help="Trim cross-phase payload on combat entry/exit for multi-agent handoffs.",
+    )
+    shared.add_argument(
+        "--no-mechanisms",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Omit MECHANISMS blocks from this output without marking them as seen.",
     )
     shared.add_argument(
         "--raw",
@@ -2080,13 +2270,19 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Auto-advance strictly mechanical zero-branch Run steps "
-            "(gold/relic/free potion/open sole card/open shop/chest/proceed/sole map path)."
+            "(gold/relic/free potion/open sole card/proceed after card skip/"
+            "open shop/chest/proceed/architect epilogue/sole map path)."
         ),
     )
     parser.add_argument(
         "--handoff",
         action="store_true",
         help="Trim cross-phase payload on combat entry/exit for multi-agent handoffs.",
+    )
+    parser.add_argument(
+        "--no-mechanisms",
+        action="store_true",
+        help="Omit MECHANISMS blocks from this output without marking them as seen.",
     )
     parser.add_argument("--raw", action="store_true", help="Print raw JSON response.")
 
@@ -2128,6 +2324,7 @@ def main() -> int:
     raw = bool(args.raw)
     auto = bool(args.auto)
     handoff = bool(args.handoff)
+    include_mechanisms = not bool(args.no_mechanisms)
     cmd = _str(args.cmd)
 
     if cmd == "tools":
@@ -2142,6 +2339,7 @@ def main() -> int:
             raw=raw,
             auto=auto,
             handoff_trim=handoff,
+            include_mechanisms=include_mechanisms,
         )
     if cmd == "state":
         return cmd_call(
@@ -2153,6 +2351,7 @@ def main() -> int:
             raw=raw,
             auto=auto,
             handoff_trim=handoff,
+            include_mechanisms=include_mechanisms,
         )
     if cmd == "map":
         return cmd_call(
@@ -2165,6 +2364,7 @@ def main() -> int:
             auto=False,
             handoff_trim=handoff,
             force_map_topology=True,
+            include_mechanisms=include_mechanisms,
         )
     if cmd == "act":
         try:
@@ -2192,6 +2392,7 @@ def main() -> int:
             raw=raw,
             auto=auto,
             handoff_trim=handoff,
+            include_mechanisms=include_mechanisms,
         )
     if cmd == "notes":
         if args.mode == "read":
@@ -2217,6 +2418,7 @@ def main() -> int:
             raw=raw,
             auto=False,
             handoff_trim=handoff,
+            include_mechanisms=include_mechanisms,
         )
     return 2
 

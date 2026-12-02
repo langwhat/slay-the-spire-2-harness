@@ -1548,3 +1548,481 @@ def test_terminal_state_renders_exact_fields_without_control_warning() -> None:
     assert "last_turn=7" in state_line
     assert "CONTROL:" not in rendered
     assert "Strike+1 (CARD.STRIKE_IRONCLAD)" in rendered
+
+
+def test_actionable_sections_render_before_mechanisms_and_no_mechanisms_preserves_unseen(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = _base_run_payload(
+        screen="shop",
+        room_type="shop",
+        offers=[
+            {
+                "ref": "offer-1",
+                "kind": "card",
+                "price": 75,
+                "contents": ["card-1"],
+                "actions": ["act-buy"],
+            }
+        ],
+        actions=[
+            {"ref": "act-buy", "label": "Buy Strike", "enabled": True, "subject": "offer-1"},
+            {"ref": "act-leave", "label": "Leave", "enabled": True, "operation": "leave_shop"},
+        ],
+        mechanisms=[
+            {
+                "kind": "other",
+                "definition_id": "ENCOUNTER.BOSS_LONG",
+                "name": "Act Boss",
+                "text": "Very long boss rule text " * 20,
+                "owner": "act",
+            }
+        ],
+    )
+    payload["map"] = {
+        "bosses": [{"name": "Act Boss", "definition_id": "ENCOUNTER.BOSS_LONG"}],
+        "nodes": [{"position": "map:1:0", "room_type": "shop", "children": ["map:2:0"]}],
+        "legal_destinations": ["map:2:0"],
+    }
+    cache: JsonObj = {}
+    rendered = _render_reply(payload, cache, full=True)
+    assert rendered.index("OFFERS:") < rendered.index("ACTIONS:")
+    assert rendered.index("ACTIONS:") < rendered.index("Map:")
+    assert rendered.index("Map:") < rendered.index("DECK (")
+    assert rendered.index("DECK (") < rendered.index("MECHANISMS (new):")
+
+    # --no-mechanisms omits MECHANISMS without marking them seen in session cache.
+    server, url, _requests_log = _start_fake_server([payload, payload])
+
+    def cache_path(session: str) -> Path:
+        return tmp_path / f"{session}.json"
+
+    monkeypatch.setattr(_MOD, "_cache_path", cache_path)
+    try:
+        monkeypatch.setattr(
+            "sys.argv",
+            ["sts2_cli.py", "--url", url, "--session", "nomech", "--no-mechanisms", "state", "run"],
+        )
+        assert _cli_main() == 0
+        out1 = capsys.readouterr().out
+        assert "MECHANISMS: omitted (1 new;" in out1
+        assert "Very long boss rule text" not in out1
+        assert "ACTIONS:" in out1
+
+        monkeypatch.setattr(
+            "sys.argv",
+            ["sts2_cli.py", "--url", url, "--session", "nomech", "state", "run"],
+        )
+        assert _cli_main() == 0
+        out2 = capsys.readouterr().out
+        assert "MECHANISMS (new):" in out2
+        assert "Very long boss rule text" in out2
+    finally:
+        server.shutdown()
+
+
+def test_auto_proceeds_after_explicit_card_reward_skip_with_strict_guardrails(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def cache_path(session: str) -> Path:
+        return tmp_path / f"{session}.json"
+
+    monkeypatch.setattr(_MOD, "_cache_path", cache_path)
+
+    card_offer: JsonObj = {
+        "ref": "offer-card-1",
+        "kind": "card",
+        "requires_selection": True,
+        "contents": ["card-1"],
+        "actions": ["act-card-1"],
+    }
+    card_act: JsonObj = {
+        "ref": "act-card-1",
+        "label": "Choose a Card",
+        "enabled": True,
+        "subject": "offer-card-1",
+    }
+    proceed_act: JsonObj = {
+        "ref": "act-proceed",
+        "label": "Skip",
+        "enabled": True,
+        "operation": "proceed",
+    }
+    rewards_open_sel = _base_run_payload(
+        offers=[card_offer],
+        actions=[card_act, proceed_act],
+        selection={
+            "prompt": "Choose a card",
+            "source": None,
+            "min": 0,
+            "max": 1,
+            "candidates": ["card-1"],
+            "selected": [],
+            "offer_ref": "offer-card-1",
+        },
+    )
+    rewards_after_skip = _base_run_payload(
+        offers=[card_offer],
+        actions=[card_act, proceed_act],
+        selection=None,
+    )
+    map_after_proceed = _base_run_payload(
+        screen="map",
+        offers=[],
+        actions=[
+            {"ref": "m1", "label": "Left", "enabled": True, "destination": "map:2:0"},
+            {"ref": "m2", "label": "Right", "enabled": True, "destination": "map:2:1"},
+        ],
+    )
+    map_after_proceed["map"] = {
+        "bosses": [],
+        "nodes": [],
+        "legal_destinations": ["map:2:0", "map:2:1"],
+    }
+
+    # 1. Open selection observed -> explicit select [] with --auto clicks proceed in same call.
+    server, url, requests_log = _start_fake_server(
+        [rewards_open_sel, rewards_after_skip, map_after_proceed]
+    )
+    try:
+        assert (
+            _cmd_call(
+                url, "run_inspect", '{"area":"state"}', session="skip1", full=False, raw=False
+            )
+            == 0
+        )
+        capsys.readouterr()
+
+        rc = _cmd_call(
+            url,
+            "run_act",
+            '{"steps":[{"kind":"select","refs":[]}]}',
+            session="skip1",
+            full=False,
+            raw=False,
+            auto=True,
+        )
+        assert rc == 0
+        out = capsys.readouterr().out
+        assert "AUTO_ADVANCED:" in out
+        assert "proceed after card skip: Skip" in out
+        assert "screen=map" in out
+        assert requests_log == [
+            ("/tools/run_inspect", {"area": "state"}),
+            ("/tools/run_act", {"steps": [{"kind": "select", "refs": []}]}),
+            ("/tools/run_act", {"steps": [{"kind": "interact", "action": "act-proceed"}]}),
+        ]
+    finally:
+        server.shutdown()
+
+    # 2. Guardrail: NEVER auto-proceed when an unclaimed potion (e.g. full belt) remains.
+    with_unclaimed_potion = _base_run_payload(
+        empty_potions=0,
+        offers=[
+            card_offer,
+            {
+                "ref": "offer-pot",
+                "kind": "potion",
+                "contents": ["pot-1"],
+                "actions": ["act-pot"],
+            },
+        ],
+        actions=[
+            card_act,
+            {"ref": "act-pot", "label": "Potion", "enabled": True, "subject": "offer-pot"},
+            proceed_act,
+        ],
+    )
+    assert (
+        _next_auto(
+            with_unclaimed_potion,
+            opened_shops=set(),
+            opened_card_offers={"game-1:run-1:node-1:offer-card-1"},
+            allow_stateful_auto=True,
+            skip_card_open=True,
+        )
+        is None
+    )
+
+    # 3. Guardrail: NEVER auto-proceed when a second unopened card reward (Prayer Wheel) remains.
+    with_second_card = _base_run_payload(
+        offers=[
+            card_offer,
+            {
+                "ref": "offer-card-2",
+                "kind": "card",
+                "requires_selection": True,
+                "contents": ["card-1"],
+                "actions": ["act-card-2"],
+            },
+        ],
+        actions=[
+            card_act,
+            {
+                "ref": "act-card-2",
+                "label": "Choose a Card",
+                "enabled": True,
+                "subject": "offer-card-2",
+            },
+            proceed_act,
+        ],
+    )
+    assert (
+        _next_auto(
+            with_second_card,
+            opened_shops=set(),
+            opened_card_offers={"game-1:run-1:node-1:offer-card-1"},
+            allow_stateful_auto=True,
+            skip_card_open=True,
+        )
+        is None
+    )
+
+    # 4. Guardrail: plain state inspect (skip_card_open=False) must not auto-proceed.
+    assert (
+        _next_auto(
+            rewards_after_skip,
+            opened_shops=set(),
+            opened_card_offers={"game-1:run-1:node-1:offer-card-1"},
+            allow_stateful_auto=True,
+            skip_card_open=False,
+        )
+        is None
+    )
+
+
+def test_auto_advances_architect_single_option_epilogue_and_guards_real_events() -> None:
+    def _event_payload(
+        *,
+        event_id: str,
+        act: int = 3,
+        bosses_left: int = 0,
+        act_did: str = "ACT.GLORY",
+        actions: Sequence[Mapping[str, object]],
+    ) -> JsonObj:
+        payload = _base_run_payload(
+            act=act,
+            floor=49,
+            room_type="event",
+            screen="event",
+            actions=actions,
+        )
+        state = cast(JsonObj, payload["state"])
+        prog = cast(JsonObj, state["progress"])
+        prog["bosses_left"] = bosses_left
+        prog["definition_id"] = act_did
+        state["event"] = {
+            "ref": "ev-1",
+            "definition_id": event_id,
+            "name": "The Architect" if event_id == "EVENT.THE_ARCHITECT" else "Real Event",
+            "ancient": False,
+        }
+        return payload
+
+    arch_page = _event_payload(
+        event_id="EVENT.THE_ARCHITECT",
+        actions=[{"ref": "act-cont", "label": "Continue", "enabled": True, "subject": "opt-1"}],
+    )
+    step = _next_auto(
+        arch_page,
+        opened_shops=set(),
+        opened_card_offers=set(),
+        allow_stateful_auto=True,
+        skip_card_open=False,
+    )
+    assert step is not None
+    assert step[0] == {"kind": "interact", "action": "act-cont"}
+    assert "architect epilogue" in step[1]
+
+    # Guardrail: normal gameplay event with 1 enabled option must NEVER auto-click.
+    normal_event = _event_payload(
+        event_id="EVENT.MYSTERIOUS_SHRINE",
+        act=1,
+        bosses_left=1,
+        act_did="ACT.OVERGROWTH",
+        actions=[{"ref": "act-only", "label": "Accept", "enabled": True, "subject": "opt-1"}],
+    )
+    assert (
+        _next_auto(
+            normal_event,
+            opened_shops=set(),
+            opened_card_offers=set(),
+            allow_stateful_auto=True,
+            skip_card_open=False,
+        )
+        is None
+    )
+
+    # Guardrail: Architect with >1 enabled option or non-zero bosses_left must NOT auto-click.
+    arch_two_opts = _event_payload(
+        event_id="EVENT.THE_ARCHITECT",
+        actions=[
+            {"ref": "act-1", "label": "A", "enabled": True},
+            {"ref": "act-2", "label": "B", "enabled": True},
+        ],
+    )
+    assert (
+        _next_auto(
+            arch_two_opts,
+            opened_shops=set(),
+            opened_card_offers=set(),
+            allow_stateful_auto=True,
+            skip_card_open=False,
+        )
+        is None
+    )
+    arch_boss_left = _event_payload(
+        event_id="EVENT.THE_ARCHITECT",
+        bosses_left=1,
+        actions=[{"ref": "act-cont", "label": "Continue", "enabled": True}],
+    )
+    assert (
+        _next_auto(
+            arch_boss_left,
+            opened_shops=set(),
+            opened_card_offers=set(),
+            allow_stateful_auto=True,
+            skip_card_open=False,
+        )
+        is None
+    )
+
+
+def test_rotate_recommended_differentiates_combat_and_run_sessions() -> None:
+    run_payload = _base_run_payload()
+    combat_payload = _combat_payload()
+
+    # Run session at 24 and 59 calls does NOT emit ROTATE_RECOMMENDED; at 60 it does.
+    run_cache_24: JsonObj = {"calls": 23}
+    out_run_24 = _render_reply(run_payload, run_cache_24, tool_name="run_act", handoff_trim=True)
+    assert "session_calls=24" in out_run_24
+    assert "ROTATE_RECOMMENDED" not in out_run_24
+
+    run_cache_59: JsonObj = {"calls": 58}
+    out_run_59 = _render_reply(
+        run_payload, run_cache_59, tool_name="run_inspect", handoff_trim=True
+    )
+    assert "session_calls=59" in out_run_59
+    assert "ROTATE_RECOMMENDED" not in out_run_59
+
+    out_run_60 = _render_reply(run_payload, run_cache_59, tool_name="run_act", handoff_trim=True)
+    assert "session_calls=60" in out_run_60
+    assert "ROTATE_RECOMMENDED" in out_run_60
+
+    # Combat session (including combat_act exiting to phase=run) emits ROTATE_RECOMMENDED at 24.
+    combat_cache: JsonObj = {"calls": 23}
+    out_combat_24 = _render_reply(
+        combat_payload, combat_cache, tool_name="combat_act", handoff_trim=True
+    )
+    assert "session_calls=24" in out_combat_24
+    assert "ROTATE_RECOMMENDED" in out_combat_24
+
+    combat_exit_cache: JsonObj = {"calls": 23}
+    out_combat_exit = _render_reply(
+        run_payload, combat_exit_cache, tool_name="combat_act", handoff_trim=True
+    )
+    assert "session_calls=24" in out_combat_exit
+    assert "ROTATE_RECOMMENDED" in out_combat_exit
+
+
+def test_run_notes_local_prevalidation_rejects_before_http(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def cache_path(session: str) -> Path:
+        return tmp_path / f"{session}.json"
+
+    monkeypatch.setattr(_MOD, "_cache_path", cache_path)
+    ok_reply = _base_run_payload()
+    server, url, requests_log = _start_fake_server([ok_reply, ok_reply])
+    try:
+        # Plan > 300 chars rejected locally with exact length message and zero HTTP calls.
+        long_plan = "a" * 342
+        rc = _cmd_call(
+            url,
+            "run_notes",
+            json.dumps({"mode": "write", "plan": long_plan}),
+            session="notes",
+            full=False,
+            raw=False,
+        )
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert "run_notes rejected locally: plan is 342 chars (max 300)" in err
+        assert requests_log == []
+
+        # Core > 5 items, duplicates, summary, empty write, and run_act.notes all rejected locally.
+        bad_cases = [
+            (
+                "run_notes",
+                {"mode": "write", "core": [f"CARD.A{i}" for i in range(6)]},
+                "core has 6 items (max 5)",
+            ),
+            (
+                "run_notes",
+                {"mode": "write", "core": ["CARD.A", "CARD.A"]},
+                "core entries must be distinct",
+            ),
+            (
+                "run_notes",
+                {"mode": "write", "core": ["   "]},
+                "core entries must be non-empty strings",
+            ),
+            (
+                "run_notes",
+                {"mode": "write", "plan": "ok", "summary": "nope"},
+                "summary is not allowed in external mode",
+            ),
+            (
+                "run_notes",
+                {"mode": "write"},
+                "supply at least one of core, plan, or other",
+            ),
+            (
+                "run_act",
+                {"steps": [{"kind": "interact", "action": "a1"}], "notes": {"plan": "x" * 301}},
+                "plan is 301 chars (max 300)",
+            ),
+        ]
+        for tool_name, body, expected_msg in bad_cases:
+            rc_bad = _cmd_call(
+                url,
+                tool_name,
+                json.dumps(body),
+                session="notes",
+                full=False,
+                raw=False,
+            )
+            assert rc_bad == 2
+            assert expected_msg in capsys.readouterr().err
+        assert requests_log == []
+
+        # Valid write and read proceed normally over HTTP.
+        rc_ok = _cmd_call(
+            url,
+            "run_notes",
+            json.dumps({"mode": "write", "core": ["CARD.A"], "plan": "p" * 300}),
+            session="notes",
+            full=False,
+            raw=False,
+        )
+        assert rc_ok == 0
+        capsys.readouterr()
+        rc_read = _cmd_call(
+            url,
+            "run_notes",
+            '{"mode":"read"}',
+            session="notes",
+            full=False,
+            raw=False,
+        )
+        assert rc_read == 0
+        capsys.readouterr()
+        assert len(requests_log) == 2
+    finally:
+        server.shutdown()
