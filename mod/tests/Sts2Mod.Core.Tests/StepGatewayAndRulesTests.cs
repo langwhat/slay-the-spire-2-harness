@@ -828,5 +828,19 @@ public sealed class StepGatewayAndRulesTests
         control.SetMode(AgentControlMode.Running);
         var timedOut = await gateway.WaitStatusAsync(new StatusWaitQuery(null, 99, 50));
         Assert.Equal(NativeInputReadiness.Busy, timedOut.InputReadiness);
+
+        // 5. Clearing an external busy gate wakes wait_ready_after immediately without needing a sequence bump.
+        var externalBusy = true;
+        gateway.SetExternalInputBusyCheck(() => externalBusy);
+        gateway.Advance(RunLocation, NativeInputReadiness.Ready, sequence: 10, _ => null);
+        Assert.Equal(NativeInputReadiness.Busy, gateway.Status().InputReadiness);
+
+        var extWaitTask = gateway.WaitStatusAsync(new StatusWaitQuery(null, 9, 5000));
+        Assert.False(extWaitTask.IsCompleted);
+
+        externalBusy = false;
+        gateway.Advance(RunLocation, NativeInputReadiness.Ready, sequence: 10, _ => null);
+        var extReadyStatus = await extWaitTask.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Equal(NativeInputReadiness.Ready, extReadyStatus.InputReadiness);
     }
 }

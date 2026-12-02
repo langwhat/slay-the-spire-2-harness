@@ -42,6 +42,9 @@ public sealed class StepGateway
     private Task? _presentationVerifier;
     private bool _presentationIdentityLost;
     private Func<bool>? _externalInputBusy;
+    private NativeInputReadiness _lastEffectiveReadiness = NativeInputReadiness.Unavailable;
+    private int _statusWaiters;
+    private int _receiptWaiters;
     private TaskCompletionSource<bool> _receiptSignal = NewSignal();
     private TaskCompletionSource<bool> _statusSignal = NewSignal();
 
@@ -264,6 +267,7 @@ public sealed class StepGateway
     {
         var timeout = TimeSpan.FromMilliseconds(Math.Clamp(query.TimeoutMs, 1, StatusWaitQuery.MaxTimeoutMs));
         var started = _clock.GetTimestamp();
+        var waitingOnReceipt = query.WaitOp is not null;
         while (true)
         {
             Task<bool> waiter;
@@ -273,15 +277,24 @@ public sealed class StepGateway
                 if (IsWaitSatisfiedLocked(query, status))
                     return status;
 
-                waiter = query.WaitOp is not null ? _receiptSignal.Task : _statusSignal.Task;
+                if (waitingOnReceipt)
+                {
+                    _receiptWaiters++;
+                    waiter = _receiptSignal.Task;
+                }
+                else
+                {
+                    _statusWaiters++;
+                    waiter = _statusSignal.Task;
+                }
             }
-
-            var remaining = timeout - _clock.GetElapsedTime(started);
-            if (remaining <= TimeSpan.Zero || cancellationToken.IsCancellationRequested)
-                return Status();
 
             try
             {
+                var remaining = timeout - _clock.GetElapsedTime(started);
+                if (remaining <= TimeSpan.Zero || cancellationToken.IsCancellationRequested)
+                    return Status();
+
                 await waiter.WaitAsync(remaining, _clock, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException)
@@ -292,19 +305,32 @@ public sealed class StepGateway
             {
                 return Status();
             }
+            finally
+            {
+                lock (_sync)
+                {
+                    if (waitingOnReceipt)
+                        _receiptWaiters--;
+                    else
+                        _statusWaiters--;
+                }
+            }
         }
     }
 
-    private NativeStepStatus StatusLocked()
-    {
-        var readiness = _pending is not null
-                        || _awaitingObservationAfterUncertain
-                        || _presentation is { Phase: PresentationPhase.Running or PresentationPhase.Verifying }
-                        || _externalInputBusy?.Invoke() == true
+    private NativeInputReadiness ComputeEffectiveReadinessLocked() =>
+        _pending is not null
+        || _awaitingObservationAfterUncertain
+        || _presentation is { Phase: PresentationPhase.Running or PresentationPhase.Verifying }
+        || _externalInputBusy?.Invoke() == true
             ? NativeInputReadiness.Busy
             : _presentation is { Phase: PresentationPhase.SettledUnverified }
                 ? NativeInputReadiness.Unavailable
                 : _readiness;
+
+    private NativeStepStatus StatusLocked()
+    {
+        var readiness = ComputeEffectiveReadinessLocked();
 
         var receipt = _awaitingObservationAfterUncertain && _receipt is { } uncertain
             ? new PendingStep(uncertain.OperationId)
@@ -339,14 +365,20 @@ public sealed class StepGateway
 
     private void PulseReceiptLocked()
     {
-        var previous = _receiptSignal;
-        _receiptSignal = NewSignal();
-        previous.TrySetResult(true);
+        if (_receiptWaiters > 0)
+        {
+            var previous = _receiptSignal;
+            _receiptSignal = NewSignal();
+            previous.TrySetResult(true);
+        }
         PulseStatusLocked();
     }
 
     private void PulseStatusLocked()
     {
+        _lastEffectiveReadiness = ComputeEffectiveReadinessLocked();
+        if (_statusWaiters <= 0)
+            return;
         var previous = _statusSignal;
         _statusSignal = NewSignal();
         previous.TrySetResult(true);
@@ -420,7 +452,7 @@ public sealed class StepGateway
         lock (_sync)
         {
             var previousLocation = _location;
-            var previousReadiness = _readiness;
+            var previousEffective = _lastEffectiveReadiness;
             var previousSequence = _latestObservationSequence;
             var previousAwaitingUncertain = _awaitingObservationAfterUncertain;
             var previousPresentation = _presentation;
@@ -450,9 +482,14 @@ public sealed class StepGateway
                 PulseReceiptLocked();
             }
 
+            var currentEffective = ComputeEffectiveReadinessLocked();
+            _lastEffectiveReadiness = currentEffective;
+            var sequenceSatisfiesReady = _latestObservationSequence != previousSequence
+                && currentEffective is NativeInputReadiness.Ready or NativeInputReadiness.Selection or NativeInputReadiness.Terminal;
+
             if (_location != previousLocation
-                || _readiness != previousReadiness
-                || _latestObservationSequence != previousSequence
+                || currentEffective != previousEffective
+                || sequenceSatisfiesReady
                 || _awaitingObservationAfterUncertain != previousAwaitingUncertain
                 || _presentation != previousPresentation)
             {

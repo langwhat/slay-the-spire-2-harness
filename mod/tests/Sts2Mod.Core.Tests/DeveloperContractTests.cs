@@ -260,10 +260,12 @@ public sealed class DeveloperContractTests
                 ProfileFiles: new ProfileFilePaths("/a/settings.save", "/a/progress.save", "/a/prefs.save", "/a/current_run.save"),
                 SaveIdle: true,
                 ActionQueueEmpty: true,
-                HasRunSave: false)));
+                HasRunSave: false,
+                ProfileId: 2)));
         using var bootstrapDoc = JsonDocument.Parse(bootstrapReply);
         Assert.Equal("completed", bootstrapDoc.RootElement.GetProperty("status").GetString());
         Assert.Equal("SEED1", bootstrapDoc.RootElement.GetProperty("bootstrap").GetProperty("canonical_seed").GetString());
+        Assert.Equal(2, bootstrapDoc.RootElement.GetProperty("bootstrap").GetProperty("profile_id").GetInt32());
         Assert.Equal("/a/prefs.save", bootstrapDoc.RootElement.GetProperty("bootstrap").GetProperty("profile_files").GetProperty("prefs_path").GetString());
 
         var activated = 0;

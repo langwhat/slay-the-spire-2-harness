@@ -10,7 +10,8 @@ namespace Sts2Mod.Observation;
 
 /// <summary>
 /// Captures a read-only <see cref="RunBootstrapReply"/> snapshot on the game thread so
-/// <c>GET /run/bootstrap</c> never touches Godot or game objects off-thread.
+/// <c>GET /run/bootstrap</c> never touches Godot or game objects off-thread, and contains
+/// all capture failures so optional bootstrap metadata can never stall ordinary Mod input.
 /// </summary>
 internal static class RunBootstrapReader
 {
@@ -23,56 +24,101 @@ internal static class RunBootstrapReader
     private static readonly PropertyInfo? SettingsPathProperty =
         typeof(SettingsSaveManager).GetProperty("SettingsPath", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
 
-    private static string _latestJson = NoRunJson();
+    private static readonly string NoRunSerialized = NoRunJson();
+    private static readonly string UnavailableSerialized = UnavailableJson();
 
-    internal static void Reset() =>
-        Volatile.Write(ref _latestJson, NoRunJson());
+    private static string? _cachedExecutablePath;
+    private static RunBootstrapInfo? _lastPublished;
+    private static bool _loggedFailure;
+    private static string _latestJson = NoRunSerialized;
+
+    internal static void Reset()
+    {
+        _lastPublished = null;
+        _loggedFailure = false;
+        Volatile.Write(ref _latestJson, NoRunSerialized);
+    }
 
     internal static string ReadJson() =>
         Volatile.Read(ref _latestJson);
 
     internal static void PublishCurrentFrame()
     {
-        if (!ObservationHub.IsRunActive
-            || !RunManager.Instance.IsInProgress
-            || RunManager.Instance.IsCleaningUp)
+        try
         {
-            Volatile.Write(ref _latestJson, NoRunJson());
-            return;
-        }
+            if (!ObservationHub.IsRunActive
+                || !RunManager.Instance.IsInProgress
+                || RunManager.Instance.IsCleaningUp)
+            {
+                if (_lastPublished is not null || !ReferenceEquals(_latestJson, NoRunSerialized))
+                {
+                    _lastPublished = null;
+                    Volatile.Write(ref _latestJson, NoRunSerialized);
+                }
+                return;
+            }
 
-        var run = RunManager.Instance.DebugOnlyGetState();
-        if (run is null
-            || run.Players.Count != 1
-            || string.IsNullOrWhiteSpace(run.Rng.StringSeed))
+            var run = RunManager.Instance.DebugOnlyGetState();
+            if (run is null
+                || run.Players.Count != 1
+                || string.IsNullOrWhiteSpace(run.Rng.StringSeed))
+            {
+                if (_lastPublished is not null || !ReferenceEquals(_latestJson, NoRunSerialized))
+                {
+                    _lastPublished = null;
+                    Volatile.Write(ref _latestJson, NoRunSerialized);
+                }
+                return;
+            }
+
+            var player = run.Players[0];
+            var saveManager = SaveManager.Instance;
+            var profileId = saveManager.IsProfileInitialized ? Math.Max(1, saveManager.CurrentProfileId) : 1;
+            var profileFiles = ReadProfileFilePaths(saveManager, profileId);
+            var saveTask = saveManager.CurrentRunSaveTask;
+            // Failed or cancelled saves are never reported as clean idle saves.
+            var saveIdle = saveTask is null || saveTask.IsCompletedSuccessfully;
+            var executablePath = _cachedExecutablePath ??= OS.GetExecutablePath();
+
+            var info = new RunBootstrapInfo(
+                GameInstanceId: ObservationHub.GameInstanceId,
+                RunId: $"run-{ObservationHub.CurrentRunInstanceId}",
+                CanonicalSeed: run.Rng.StringSeed,
+                GameMode: run.GameMode.ToString().ToLowerInvariant(),
+                IsCustomGame: run.IsCustomGame,
+                Character: player.Character.Id.Entry,
+                Ascension: run.AscensionLevel,
+                Act: run.CurrentActIndex + 1,
+                Floor: run.TotalFloor,
+                ExecutablePath: executablePath,
+                ProfileFiles: profileFiles,
+                SaveIdle: saveIdle,
+                ActionQueueEmpty: RunManager.Instance.ActionQueueSet.IsEmpty,
+                HasRunSave: saveManager.HasRunSave,
+                ProfileId: profileId);
+
+            _loggedFailure = false;
+            if (info == _lastPublished)
+                return;
+
+            _lastPublished = info;
+            Volatile.Write(
+                ref _latestJson,
+                JsonContract.Serialize<RunBootstrapReply>(new CompletedRunBootstrap(info)));
+        }
+        catch (Exception error)
         {
-            Volatile.Write(ref _latestJson, NoRunJson());
-            return;
+            _lastPublished = null;
+            Volatile.Write(ref _latestJson, UnavailableSerialized);
+            if (!_loggedFailure)
+            {
+                _loggedFailure = true;
+                GD.PrintErr($"[sts2agent] Optional run bootstrap capture failed: {error.Message}");
+            }
         }
-
-        var player = run.Players[0];
-        var saveManager = SaveManager.Instance;
-        var profileFiles = ReadProfileFilePaths(saveManager);
-        var info = new RunBootstrapInfo(
-            GameInstanceId: ObservationHub.GameInstanceId,
-            RunId: $"run-{ObservationHub.CurrentRunInstanceId}",
-            CanonicalSeed: run.Rng.StringSeed,
-            GameMode: run.GameMode.ToString().ToLowerInvariant(),
-            IsCustomGame: run.IsCustomGame,
-            Character: player.Character.Id.Entry,
-            Ascension: run.AscensionLevel,
-            Act: run.CurrentActIndex + 1,
-            Floor: run.TotalFloor,
-            ExecutablePath: OS.GetExecutablePath(),
-            ProfileFiles: profileFiles,
-            SaveIdle: saveManager.CurrentRunSaveTask is not { IsCompleted: false },
-            ActionQueueEmpty: RunManager.Instance.ActionQueueSet.IsEmpty,
-            HasRunSave: saveManager.HasRunSave);
-
-        Volatile.Write(ref _latestJson, JsonContract.Serialize<RunBootstrapReply>(new CompletedRunBootstrap(info)));
     }
 
-    private static ProfileFilePaths ReadProfileFilePaths(SaveManager saveManager)
+    private static ProfileFilePaths ReadProfileFilePaths(SaveManager saveManager, int profileId)
     {
         if (!saveManager.IsProfileInitialized
             || SaveStoreField?.GetValue(saveManager) is not ISaveStore store)
@@ -80,7 +126,6 @@ internal static class RunBootstrapReader
             return new ProfileFilePaths(null, null, null, null);
         }
 
-        var profileId = saveManager.CurrentProfileId;
         var settingsKey = SettingsManagerField?.GetValue(saveManager) is SettingsSaveManager settingsManager
             && SettingsPathProperty?.GetValue(settingsManager) is string resolvedSettingsKey
             && !string.IsNullOrWhiteSpace(resolvedSettingsKey)
@@ -116,4 +161,8 @@ internal static class RunBootstrapReader
     private static string NoRunJson() =>
         JsonContract.Serialize<RunBootstrapReply>(
             new FailedRunBootstrap(new ReadCause(NativeReadError.NoRun, "No active run is available for bootstrap.")));
+
+    private static string UnavailableJson() =>
+        JsonContract.Serialize<RunBootstrapReply>(
+            new FailedRunBootstrap(new ReadCause(NativeReadError.ReadUnavailable, "Run bootstrap metadata is temporarily unavailable.")));
 }

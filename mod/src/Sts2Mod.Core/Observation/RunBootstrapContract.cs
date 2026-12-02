@@ -29,7 +29,8 @@ public sealed record RunBootstrapInfo(
     ProfileFilePaths ProfileFiles,
     bool SaveIdle,
     bool ActionQueueEmpty,
-    bool HasRunSave);
+    bool HasRunSave,
+    int ProfileId = 1);
 
 [JsonDerivedType(typeof(CompletedRunBootstrap))]
 [JsonDerivedType(typeof(FailedRunBootstrap))]
