@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using Godot;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Models;
@@ -39,6 +40,9 @@ internal sealed class HeadlessRunStarter
         AscensionFtueDismissed = 1 << 7,
         ConfirmReleased = 1 << 8,
     }
+
+    private static readonly FieldInfo? MainMenuContinueButtonField =
+        typeof(NMainMenu).GetField("_continueButton", BindingFlags.Instance | BindingFlags.NonPublic);
 
     private string? _startFilePath;
     private HeadlessRunConfiguration? _config;
@@ -124,6 +128,38 @@ internal sealed class HeadlessRunStarter
         var saveManager = SaveManager.Instance;
         if (!saveManager.IsProfileInitialized || Engine.GetMainLoop() is not SceneTree tree)
             return;
+
+        if (config.ContinueExistingRun)
+        {
+            if (!saveManager.HasRunSave)
+                throw new InvalidOperationException("Headless continue start requires an existing run save.");
+
+            if (NModalContainer.Instance?.OpenModal is NEarlyAccessDisclaimer continueDisclaimer)
+            {
+                if (!_stages.HasFlag(Stage.EarlyAccessDismissed))
+                {
+                    _stages |= Stage.EarlyAccessDismissed;
+                    TaskHelper.RunSafely(continueDisclaimer.CloseScreen());
+                }
+                return;
+            }
+
+            if (DismissVisibleFtues())
+                return;
+
+            var continueMainMenu = FindVisibleNode<NMainMenu>(tree.Root);
+            if (continueMainMenu is null)
+                return;
+
+            var continueButton = MainMenuContinueButtonField?.GetValue(continueMainMenu) as NMainMenuTextButton
+                                 ?? FindNamedNode<NMainMenuTextButton>(continueMainMenu, "ContinueButton");
+            if (continueButton is { Visible: true, IsEnabled: true })
+            {
+                _stages |= Stage.ConfirmReleased;
+                continueButton.EmitSignal(NClickableControl.SignalName.Released, continueButton);
+            }
+            return;
+        }
 
         if (saveManager.HasRunSave)
             throw new InvalidOperationException("Headless automatic run start found an unexpected existing run save.");

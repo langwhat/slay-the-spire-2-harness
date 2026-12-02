@@ -32,6 +32,7 @@ public sealed class AgentControlState
     private int _preserveModeForRunLoad;
 
     public event Action? Paused;
+    public event Action<AgentControlMode>? ModeChanged;
 
     public AgentControlMode Mode => (AgentControlMode)Volatile.Read(ref _mode);
 
@@ -41,9 +42,11 @@ public sealed class AgentControlState
     {
         if (mode is not (AgentControlMode.Paused or AgentControlMode.Running))
             throw new ArgumentOutOfRangeException(nameof(mode));
-        Volatile.Write(ref _mode, (int)mode);
+        var previous = (AgentControlMode)Interlocked.Exchange(ref _mode, (int)mode);
         if (mode == AgentControlMode.Paused)
             Paused?.Invoke();
+        if (previous != mode)
+            ModeChanged?.Invoke(mode);
         return mode;
     }
 
@@ -57,9 +60,11 @@ public sealed class AgentControlState
                 : (int)AgentControlMode.Running;
             if (Interlocked.CompareExchange(ref _mode, next, observed) == observed)
             {
-                if (next == (int)AgentControlMode.Paused)
+                var mode = (AgentControlMode)next;
+                if (mode == AgentControlMode.Paused)
                     Paused?.Invoke();
-                return (AgentControlMode)next;
+                ModeChanged?.Invoke(mode);
+                return mode;
             }
         }
     }

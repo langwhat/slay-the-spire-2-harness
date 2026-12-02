@@ -78,6 +78,7 @@ public static class ModEntry
         ReasonFeed.Clear();
         CardSelectionInterceptor.ResetForRunBoundary();
         ObservationHub.OnRunCleanUp();
+        RunBootstrapReader.Reset();
     }
 
     private static void SubscribeLifecycle()
@@ -164,6 +165,7 @@ public static class ModEntry
             ReplayPresentationPatch.ActivateBeforeInput(RunManager.Instance.IsInProgress);
 
             ObservationHub.PublishCurrentFrame();
+            RunBootstrapReader.PublishCurrentFrame();
             _steps?.Advance(ObservationHub.CurrentRunInstanceId, menuReadiness);
             HeadlessStarter.Advance();
             _checkpoints?.Advance();
@@ -172,6 +174,7 @@ public static class ModEntry
         catch (Exception error)
         {
             ObservationHub.Invalidate();
+            RunBootstrapReader.Reset();
             GD.PrintErr($"[sts2agent] Frame update error: {error}");
         }
     }
@@ -184,7 +187,12 @@ public static class ModEntry
     {
         public HttpReply GetStatus() => steps.StatusJson();
 
+        public Task<HttpReply> GetStatusAsync(Sts2Mod.Core.Execution.StatusWaitQuery waitQuery, CancellationToken cancellationToken) =>
+            steps.StatusJsonAsync(waitQuery, cancellationToken);
+
         public HttpReply GetState() => new(200, ObservationHub.ReadJson());
+
+        public HttpReply GetRunBootstrap() => new(200, RunBootstrapReader.ReadJson());
 
         public Task<HttpReply> Inspect(string body) =>
             Task.FromResult(ObservationHub.InspectJson(body));

@@ -9,17 +9,15 @@ namespace Sts2Mod.Core.Execution;
 /// <summary>
 /// Owns admission, settlement, and receipt publication for a single native gameplay step or map presentation.
 /// </summary>
-public sealed class StepGateway(
-    AgentControlState control,
-    string gameInstanceId,
-    object? inputAdmission = null,
-    TimeProvider? timeProvider = null)
+public sealed class StepGateway
 {
     private static readonly TimeSpan DispatchLimit = TimeSpan.FromSeconds(10);
     private static readonly TimeSpan SelectionSettlementLimit = TimeSpan.FromSeconds(8);
 
-    private readonly object _sync = inputAdmission ?? new();
-    private readonly TimeProvider _clock = timeProvider ?? TimeProvider.System;
+    private readonly AgentControlState _control;
+    private readonly string _gameInstanceId;
+    private readonly object _sync;
+    private readonly TimeProvider _clock;
     private StepRequest? _pending;
     private long _acceptedAt;
     private bool _dispatching;
@@ -35,7 +33,7 @@ public sealed class StepGateway(
     private long _latestObservationSequence = -1;
     private long _uncertainThroughSequence = -1;
     private bool _awaitingObservationAfterUncertain;
-    private StepLocation _location = new(gameInstanceId, null, null, null);
+    private StepLocation _location;
     private NativeInputReadiness _readiness = NativeInputReadiness.Unavailable;
     private int? _ascension;
     private PresentationStatus? _presentation;
@@ -44,8 +42,28 @@ public sealed class StepGateway(
     private Task? _presentationVerifier;
     private bool _presentationIdentityLost;
     private Func<bool>? _externalInputBusy;
+    private TaskCompletionSource<bool> _receiptSignal = NewSignal();
+    private TaskCompletionSource<bool> _statusSignal = NewSignal();
 
-    public StepLocation AbsentLocation => new(gameInstanceId, null, null, null);
+    public StepGateway(
+        AgentControlState control,
+        string gameInstanceId,
+        object? inputAdmission = null,
+        TimeProvider? timeProvider = null)
+    {
+        _control = control;
+        _gameInstanceId = gameInstanceId;
+        _sync = inputAdmission ?? new();
+        _clock = timeProvider ?? TimeProvider.System;
+        _location = new(gameInstanceId, null, null, null);
+        _control.ModeChanged += _ =>
+        {
+            lock (_sync)
+                PulseStatusLocked();
+        };
+    }
+
+    public StepLocation AbsentLocation => new(_gameInstanceId, null, null, null);
 
     public PresentationStatus? Presentation
     {
@@ -74,7 +92,7 @@ public sealed class StepGateway(
                 return new(StepErrorCode.WrongOwner, "Map presentation requires the run owner.");
             if (_location != new StepLocation(route.GameInstanceId, route.RunId, route.NodeId, route.Owner))
                 return new RouteChangedCause("The native route changed before presentation.", _location);
-            if (!control.IsRunning)
+            if (!_control.IsRunning)
                 return new(StepErrorCode.ActionUnavailable, "Map presentation admission failed: agent control is paused.");
             if (_readiness is not (NativeInputReadiness.Ready or NativeInputReadiness.Selection))
                 return new(StepErrorCode.ActionUnavailable, "Map presentation admission failed: native input is not ready.");
@@ -95,6 +113,7 @@ public sealed class StepGateway(
             _presentationWorker = null;
             _presentationVerifier = null;
             _presentationIdentityLost = false;
+            PulseStatusLocked();
             return null;
         }
     }
@@ -133,6 +152,7 @@ public sealed class StepGateway(
             if (!PresentationLocationMatches())
                 restoration = PresentationRestoration.Unknown;
             _presentation = FinishedPresentation(current, drawing, restoration);
+            PulseStatusLocked();
             return true;
         }
     }
@@ -196,6 +216,7 @@ public sealed class StepGateway(
             if (!_presentationVerifier.IsCompletedSuccessfully || !PresentationLocationMatches())
                 restoration = PresentationRestoration.Unknown;
             _presentation = FinishedPresentation(current, current.Drawing, restoration);
+            PulseStatusLocked();
             return true;
         }
     }
@@ -234,25 +255,101 @@ public sealed class StepGateway(
     public NativeStepStatus Status()
     {
         lock (_sync)
-        {
-            var readiness = _pending is not null
-                            || _awaitingObservationAfterUncertain
-                            || _presentation is { Phase: PresentationPhase.Running or PresentationPhase.Verifying }
-                            || _externalInputBusy?.Invoke() == true
-                ? NativeInputReadiness.Busy
-                : _presentation is { Phase: PresentationPhase.SettledUnverified }
-                    ? NativeInputReadiness.Unavailable
-                    : _readiness;
+            return StatusLocked();
+    }
 
-            var receipt = _awaitingObservationAfterUncertain && _receipt is { } uncertain
-                ? new PendingStep(uncertain.OperationId)
-                : _receipt;
-            return new(_location, control.Mode, readiness, receipt)
+    public async Task<NativeStepStatus> WaitStatusAsync(
+        StatusWaitQuery query,
+        CancellationToken cancellationToken = default)
+    {
+        var timeout = TimeSpan.FromMilliseconds(Math.Clamp(query.TimeoutMs, 1, StatusWaitQuery.MaxTimeoutMs));
+        var started = _clock.GetTimestamp();
+        while (true)
+        {
+            Task<bool> waiter;
+            lock (_sync)
             {
-                Ascension = _ascension,
-                Presentation = _pending is null ? _presentation : null,
-            };
+                var status = StatusLocked();
+                if (IsWaitSatisfiedLocked(query, status))
+                    return status;
+
+                waiter = query.WaitOp is not null ? _receiptSignal.Task : _statusSignal.Task;
+            }
+
+            var remaining = timeout - _clock.GetElapsedTime(started);
+            if (remaining <= TimeSpan.Zero || cancellationToken.IsCancellationRequested)
+                return Status();
+
+            try
+            {
+                await waiter.WaitAsync(remaining, _clock, cancellationToken).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                return Status();
+            }
+            catch (OperationCanceledException)
+            {
+                return Status();
+            }
         }
+    }
+
+    private NativeStepStatus StatusLocked()
+    {
+        var readiness = _pending is not null
+                        || _awaitingObservationAfterUncertain
+                        || _presentation is { Phase: PresentationPhase.Running or PresentationPhase.Verifying }
+                        || _externalInputBusy?.Invoke() == true
+            ? NativeInputReadiness.Busy
+            : _presentation is { Phase: PresentationPhase.SettledUnverified }
+                ? NativeInputReadiness.Unavailable
+                : _readiness;
+
+        var receipt = _awaitingObservationAfterUncertain && _receipt is { } uncertain
+            ? new PendingStep(uncertain.OperationId)
+            : _receipt;
+        return new(_location, _control.Mode, readiness, receipt)
+        {
+            Ascension = _ascension,
+            Presentation = _pending is null ? _presentation : null,
+        };
+    }
+
+    private bool IsWaitSatisfiedLocked(StatusWaitQuery query, NativeStepStatus status)
+    {
+        if (query.WaitOp is { } operationId)
+            return status.Receipt is null
+                   || status.Receipt.OperationId != operationId
+                   || status.Receipt is not PendingStep;
+
+        if (query.WaitReadyAfter is { } afterSequence)
+            return status.Location.RunId is null
+                   || status.InputReadiness is NativeInputReadiness.Terminal
+                   || status.ControlIntent == AgentControlMode.Paused
+                   || status.Presentation is { Phase: PresentationPhase.SettledUnverified }
+                   || (status.InputReadiness is NativeInputReadiness.Ready or NativeInputReadiness.Selection
+                       && _latestObservationSequence > afterSequence);
+
+        return true;
+    }
+
+    private static TaskCompletionSource<bool> NewSignal() =>
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private void PulseReceiptLocked()
+    {
+        var previous = _receiptSignal;
+        _receiptSignal = NewSignal();
+        previous.TrySetResult(true);
+        PulseStatusLocked();
+    }
+
+    private void PulseStatusLocked()
+    {
+        var previous = _statusSignal;
+        _statusSignal = NewSignal();
+        previous.TrySetResult(true);
     }
 
     public NativeReadPublication Project(NativeReadPublication publication)
@@ -322,6 +419,13 @@ public sealed class StepGateway(
     {
         lock (_sync)
         {
+            var previousLocation = _location;
+            var previousReadiness = _readiness;
+            var previousSequence = _latestObservationSequence;
+            var previousAwaitingUncertain = _awaitingObservationAfterUncertain;
+            var previousPresentation = _presentation;
+            var previousReceipt = _receipt;
+
             _location = location;
             if (_presentation is { Gate: PresentationGate.Locked } && !PresentationLocationMatches())
                 _presentationIdentityLost = true;
@@ -343,6 +447,16 @@ public sealed class StepGateway(
                 && readiness is NativeInputReadiness.Ready or NativeInputReadiness.Selection or NativeInputReadiness.Terminal)
             {
                 _awaitingObservationAfterUncertain = false;
+                PulseReceiptLocked();
+            }
+
+            if (_location != previousLocation
+                || _readiness != previousReadiness
+                || _latestObservationSequence != previousSequence
+                || _awaitingObservationAfterUncertain != previousAwaitingUncertain
+                || _presentation != previousPresentation)
+            {
+                PulseStatusLocked();
             }
 
             if (_dispatching || _pending is not { } request)
@@ -419,6 +533,7 @@ public sealed class StepGateway(
                 });
                 _settlingSelection = null;
                 _pending = null;
+                PulseReceiptLocked();
                 return;
             }
 
@@ -427,7 +542,7 @@ public sealed class StepGateway(
             {
                 _receipt = Reject(request, StepErrorCode.NativeBusy, "The native step expired before dispatch.");
             }
-            else if (!control.IsRunning)
+            else if (!_control.IsRunning)
             {
                 _receipt = Reject(request, StepErrorCode.ActionUnavailable, "Agent control is paused.");
             }
@@ -477,6 +592,10 @@ public sealed class StepGateway(
             }
 
             _pending = null;
+            if (!ReferenceEquals(_receipt, previousReceipt))
+                PulseReceiptLocked();
+            else
+                PulseStatusLocked();
         }
     }
 
@@ -510,6 +629,7 @@ public sealed class StepGateway(
             _receipt = Reject(request, code, message);
             _settlingSelection = null;
             _pending = null;
+            PulseReceiptLocked();
         }
     }
 
@@ -527,6 +647,7 @@ public sealed class StepGateway(
                     "The native step may have affected the game. Read the current state before making a new decision."));
             _settlingSelection = null;
             _pending = null;
+            PulseReceiptLocked();
         }
     }
 
@@ -540,6 +661,7 @@ public sealed class StepGateway(
             _awaitingObservationAfterUncertain = false;
             if (_presentation is not { Gate: PresentationGate.Locked })
                 ClearPresentation();
+            PulseReceiptLocked();
         }
     }
 
@@ -577,7 +699,7 @@ public sealed class StepGateway(
                 return Reject(request, StepErrorCode.NativeBusy, "A native operation still owns input.");
             if (_presentation is { Gate: PresentationGate.Locked })
                 return Reject(request, StepErrorCode.NativeBusy, "A map presentation still owns input.");
-            if (!control.IsRunning)
+            if (!_control.IsRunning)
                 return Reject(request, StepErrorCode.ActionUnavailable, "Agent control is paused.");
 
             _pending = request;

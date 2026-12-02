@@ -784,4 +784,49 @@ public sealed class StepGatewayAndRulesTests
         Assert.Equal("reroll-1", receipt.OperationId);
         Assert.Equal(StepBoundary.Selection, receipt.Boundary);
     }
+
+    [Fact]
+    public async Task StepGateway_WaitStatusAsyncWakesImmediatelyOnSettlementReadinessAndControlChange()
+    {
+        var control = new AgentControlState();
+        control.SetMode(AgentControlMode.Running);
+        var gateway = new StepGateway(control, "game-1");
+        gateway.Advance(RunLocation, NativeInputReadiness.Ready, sequence: 1, _ => null);
+
+        // 1. wait_op wakes immediately when PendingStep settles to CompletedStep.
+        var submit = gateway.Submit(ActionJson("wait-op-1", RunRoute, "{\"kind\":\"discard_potion\",\"potion\":\"potion:1:1\"}"));
+        Assert.Equal(200, submit.StatusCode);
+        gateway.Advance(RunLocation, NativeInputReadiness.Ready, sequence: 1, _ => null);
+
+        var opWaitTask = gateway.WaitStatusAsync(new StatusWaitQuery("wait-op-1", null, 5000));
+        Assert.False(opWaitTask.IsCompleted);
+
+        gateway.Advance(RunLocation, NativeInputReadiness.Ready, sequence: 2, _ => null);
+        var settledStatus = await opWaitTask.WaitAsync(TimeSpan.FromSeconds(1));
+        var completed = Assert.IsType<CompletedStep>(settledStatus.Receipt);
+        Assert.Equal("wait-op-1", completed.OperationId);
+
+        // 2. wait_ready_after wakes immediately when sequence advances past afterSeq and input is Ready.
+        gateway.Advance(RunLocation, NativeInputReadiness.Busy, sequence: 3, _ => null);
+        var readyWaitTask = gateway.WaitStatusAsync(new StatusWaitQuery(null, 3, 5000));
+        Assert.False(readyWaitTask.IsCompleted);
+
+        gateway.Advance(RunLocation, NativeInputReadiness.Ready, sequence: 4, _ => null);
+        var readyStatus = await readyWaitTask.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Equal(NativeInputReadiness.Ready, readyStatus.InputReadiness);
+
+        // 3. wait_ready_after wakes immediately if control transitions to Paused while Busy.
+        gateway.Advance(RunLocation, NativeInputReadiness.Busy, sequence: 5, _ => null);
+        var pauseWaitTask = gateway.WaitStatusAsync(new StatusWaitQuery(null, 5, 5000));
+        Assert.False(pauseWaitTask.IsCompleted);
+
+        control.SetMode(AgentControlMode.Paused);
+        var pausedStatus = await pauseWaitTask.WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.Equal(AgentControlMode.Paused, pausedStatus.ControlIntent);
+
+        // 4. Timeout returns current status cleanly without throwing.
+        control.SetMode(AgentControlMode.Running);
+        var timedOut = await gateway.WaitStatusAsync(new StatusWaitQuery(null, 99, 50));
+        Assert.Equal(NativeInputReadiness.Busy, timedOut.InputReadiness);
+    }
 }

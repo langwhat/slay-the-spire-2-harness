@@ -84,7 +84,8 @@ public static class MainMenuReadinessRules
 public sealed record HeadlessRunConfiguration(
     [property: JsonRequired] StandardCharacter Character,
     int Ascension = 0,
-    string? Seed = null)
+    string? Seed = null,
+    bool ContinueExistingRun = false)
 {
     public static HeadlessRunConfiguration Parse(string json)
     {

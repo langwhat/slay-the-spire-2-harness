@@ -36,7 +36,15 @@ public sealed class DeveloperContractTests
         var fool = HeadlessRunConfiguration.Parse("{\"character\":\"FOOL\",\"ascension\":10}");
         Assert.Equal(StandardCharacter.Fool, fool.Character);
         Assert.Equal(10, fool.Ascension);
+        Assert.False(fool.ContinueExistingRun);
         Assert.Equal("\"FOOL\"", JsonSerializer.Serialize(fool.Character));
+
+        var continued = HeadlessRunConfiguration.Parse(
+            "{\"character\":\"SILENT\",\"ascension\":3,\"seed\":\"SEED99\",\"continue_existing_run\":true}");
+        Assert.Equal(StandardCharacter.Silent, continued.Character);
+        Assert.Equal(3, continued.Ascension);
+        Assert.Equal("SEED99", continued.Seed);
+        Assert.True(continued.ContinueExistingRun);
 
         Assert.Throws<ArgumentException>(() => HeadlessRunConfiguration.Parse("{\"character\":\"WATCHER\"}"));
         Assert.Throws<ArgumentException>(() => HeadlessRunConfiguration.Parse("{\"character\":\"DEFECT\",\"ascension\":11}"));
@@ -227,6 +235,36 @@ public sealed class DeveloperContractTests
         Assert.False(ReplayPresentation.Parse(null, headless: false, replay: false));
         Assert.True(ReplayPresentation.Parse("instant", headless: true, replay: true));
         Assert.Throws<InvalidOperationException>(() => ReplayPresentation.Parse("instant", headless: false, replay: true));
+
+        Assert.False(HeadlessPresentationSettings.Parse(null, null, headless: true, replay: false));
+        Assert.False(HeadlessPresentationSettings.Parse("normal", null, headless: true, replay: false));
+        Assert.False(HeadlessPresentationSettings.Parse("normal", null, headless: false, replay: false));
+        Assert.True(HeadlessPresentationSettings.Parse("instant", null, headless: true, replay: false));
+        Assert.Throws<InvalidOperationException>(() => HeadlessPresentationSettings.Parse("instant", null, headless: false, replay: false));
+        Assert.Throws<InvalidOperationException>(() => HeadlessPresentationSettings.Parse("fast", null, headless: true, replay: false));
+        Assert.True(HeadlessPresentationSettings.Parse(null, "instant", headless: true, replay: true));
+        Assert.Throws<InvalidOperationException>(() => HeadlessPresentationSettings.Parse(null, "instant", headless: true, replay: false));
+
+        var bootstrapReply = JsonContract.Serialize<RunBootstrapReply>(new CompletedRunBootstrap(
+            new RunBootstrapInfo(
+                GameInstanceId: "game-1",
+                RunId: "run-1",
+                CanonicalSeed: "SEED1",
+                GameMode: "standard",
+                IsCustomGame: false,
+                Character: "SILENT",
+                Ascension: 2,
+                Act: 1,
+                Floor: 0,
+                ExecutablePath: "/Applications/SlayTheSpire2",
+                ProfileFiles: new ProfileFilePaths("/a/settings.save", "/a/progress.save", "/a/prefs.save", "/a/current_run.save"),
+                SaveIdle: true,
+                ActionQueueEmpty: true,
+                HasRunSave: false)));
+        using var bootstrapDoc = JsonDocument.Parse(bootstrapReply);
+        Assert.Equal("completed", bootstrapDoc.RootElement.GetProperty("status").GetString());
+        Assert.Equal("SEED1", bootstrapDoc.RootElement.GetProperty("bootstrap").GetProperty("canonical_seed").GetString());
+        Assert.Equal("/a/prefs.save", bootstrapDoc.RootElement.GetProperty("bootstrap").GetProperty("profile_files").GetProperty("prefs_path").GetString());
 
         var activated = 0;
         var lifecycle = new ReplayPresentationLifecycle(enabled: true);

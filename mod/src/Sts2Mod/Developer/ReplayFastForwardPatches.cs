@@ -35,13 +35,14 @@ internal static class ReplayPresentationPatch
 
     internal static void Configure()
     {
-        _lifecycle = new ReplayPresentationLifecycle(ReplayPresentation.Parse(
+        _lifecycle = new ReplayPresentationLifecycle(HeadlessPresentationSettings.Parse(
+            System.Environment.GetEnvironmentVariable("STS2AGENT_PRESENTATION"),
             System.Environment.GetEnvironmentVariable("STS2AGENT_REPLAY_PRESENTATION"),
             DisplayServer.GetName() == "headless",
             System.Environment.GetEnvironmentVariable("STS2AGENT_REPLAY_ACTIVE") == "1"));
 
         if (Enabled && Engine.TimeScale != 1)
-            throw new InvalidOperationException("Instant replay presentation requires Engine.TimeScale=1.");
+            throw new InvalidOperationException("Instant headless presentation requires Engine.TimeScale=1.");
     }
 
     internal static void ActivateBeforeInput(bool runInProgress)
