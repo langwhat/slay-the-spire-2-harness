@@ -21,7 +21,7 @@ Options:
 - `--no-shadow-ahead` (or `STS2_SHADOW_AHEAD=false`) disables the Shadow-Ahead headless instant worker and drives the foreground GUI directly.
 - `--game EXECUTABLE` optionally overrides the macOS game executable path discovered for Shadow-Ahead.
 
-By default on macOS, `sts2 start` enables **Shadow-Ahead** (`OVERLAP_1`): it spawns an isolated headless instant worker using read-only copies of your profile files so the model can think ahead for the next decision while your foreground GUI plays the current batch at native animation speed with full `ViewerPacing`, map ink, card reward preview, and reason overlays. Every mirrored step is verified against the foreground GUI's canonical state with cross-process reference translation; on manual clicks, divergence, non-standard modes, or unsupported platforms it falls back cleanly to direct GUI control and automatically resynchronizes at the next Map Frontier.
+By default on macOS, `sts2 start` enables **Shadow-Ahead** (`OVERLAP_1`): it spawns an isolated headless instant worker using read-only copies of your profile files so the model can think ahead for the next decision while your foreground GUI plays the current batch at native animation speed with full `ViewerPacing`, map ink, card reward preview, and reason overlays. Every mirrored step is verified against the foreground GUI's canonical state with cross-process reference translation; on manual clicks, divergence, non-standard modes, or unsupported platforms it falls back cleanly to direct GUI control and automatically resynchronizes at the next fresh room entry.
 
 The output directory holds:
 

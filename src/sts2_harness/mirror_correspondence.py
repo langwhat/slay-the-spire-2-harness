@@ -102,8 +102,17 @@ def _value(observation: native.Observation) -> JsonValue:
 
 
 def canonical_digest(observation: native.Observation) -> str:
-    """Return a stable SHA-256 digest of a public observation's semantic payload."""
-    payload = _comparable(_value(observation))
+    """Return a ref-normalized SHA-256 digest of a public observation's semantic payload."""
+    raw = _value(observation)
+    by_kind: dict[str, list[str]] = {}
+    for ref in _refs(raw):
+        if _REF.fullmatch(ref) is not None:
+            by_kind.setdefault(ref.split(":", 1)[0], []).append(ref)
+    normalized_refs: dict[str, str] = {}
+    for kind, refs in by_kind.items():
+        for index, ref in enumerate(sorted(refs, key=_ordinal_key)):
+            normalized_refs[ref] = f"{kind}:0:{index}"
+    payload = _comparable(_translated(raw, normalized_refs))
     if isinstance(payload, dict):
         payload = {
             key: value for key, value in payload.items() if key not in ("stamp", "location")

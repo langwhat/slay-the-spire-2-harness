@@ -1,6 +1,7 @@
 """Tests for Route A: event-driven long-poll settle, MirrorCorrespondence, and ShadowAheadGame."""
 
 import asyncio
+import inspect
 import json
 from pathlib import Path
 from typing import Literal, cast
@@ -8,7 +9,7 @@ from typing import Literal, cast
 import httpx2 as httpx
 import pytest
 from test_lifecycle import terminal
-from test_mod_client import RUN
+from test_mod_client import COMBAT, RUN
 
 from sts2_harness import cli
 from sts2_harness.client import ModClient
@@ -210,13 +211,19 @@ class _FakeModServer:
         path = request.url.path
         if path == "/status":
             self.status_queries.append(str(request.url.query))
+            readiness = self.current.input_readiness
+            if (
+                self.last_presentation is not None
+                and self.last_presentation.phase is native.PresentationPhase.SETTLED_UNVERIFIED
+            ):
+                readiness = native.InputReadiness.UNAVAILABLE
             return httpx.Response(
                 200,
                 content=native.Status(
                     presentation=self.last_presentation,
                     location=self.current.location,
                     control_intent=self.control,
-                    input_readiness=self.current.input_readiness,
+                    input_readiness=readiness,
                     receipt=self.last_receipt,
                 ).to_json(),
             )
@@ -776,7 +783,7 @@ def test_shadow_ahead_falls_back_to_direct_gui_on_canonical_digest_mismatch(
 # ---- 5. Pause/Resume Without Change vs Pause + Manual Click + Map Frontier Resync ----
 
 
-def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_map_frontier(
+def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_room_entry(
     tmp_path: Path,
 ) -> None:
     async def scenario() -> None:
@@ -785,11 +792,11 @@ def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_map_frontier
 
         gui1 = _make_run_obs(instance_id="gui", run_id="rg", node_id="n1", seq=1, floor=0, hp=70)
         gui2 = _make_run_obs(instance_id="gui", run_id="rg", node_id="n2", seq=2, floor=1, hp=70)
-        # After manual click while paused, GUI is on floor 1 map frontier with HP 65.
-        gui_manual_frontier = _make_run_obs(
+        # After manual click while paused, GUI sits on Map first (must NOT attach Mode B yet).
+        gui_manual_map = _make_run_obs(
             instance_id="gui",
             run_id="rg",
-            node_id="n2-manual",
+            node_id="n2-map",
             seq=3,
             floor=1,
             hp=65,
@@ -797,17 +804,26 @@ def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_map_frontier
             room_type="monster",
             relic_status="active",
         )
-        # Mode B continued Shadow loads from current_run.save (room_type=None, normal relic).
+        # Upon entering a fresh Floor 2 Treasure room, STS2 writes a clean current_run.save.
+        gui_room_entry = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n3-treasure",
+            seq=4,
+            floor=2,
+            hp=65,
+            screen="treasure",
+            room_type="treasure",
+        )
         sh_resync_obs = _make_run_obs(
             instance_id="sh2",
             run_id="rs2",
             node_id="n-cont",
             seq=1,
-            floor=1,
+            floor=2,
             hp=65,
-            screen="map",
-            room_type=None,
-            relic_status="normal",
+            screen="treasure",
+            room_type="treasure",
         )
 
         # First action triggers a Pause race (reject_pause_once=True) -> must NOT diverge!
@@ -877,9 +893,9 @@ def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_map_frontier
                 assert game.mode is MirrorMode.SHADOW_AHEAD
                 assert not sh1_handle.closed
 
-                # Now user pauses AND manually changes GUI state (HP 70 -> 65) on a Map Frontier!
+                # Now user pauses AND manually changes GUI state (HP 70 -> 65) on Map!
                 gui_server.control = native.ControlIntent.PAUSED
-                gui_server.observations = [gui_manual_frontier]
+                gui_server.observations = [gui_manual_map]
                 gui_server.index = 0
                 gui_server.bootstrap = _make_bootstrap(
                     instance_id="gui",
@@ -905,13 +921,31 @@ def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_map_frontier
                 assert game.mode is MirrorMode.DIRECT_GUI
                 assert admit_after_manual.observations[-1].state.player.hp == 65
 
-                # Next admit() at the Map Frontier triggers Mode B continue_existing_run resync!
+                # Sitting on RunScreen.MAP must NOT trigger Mode B (current_run.save is stale).
+                admit_on_map = await game.admit()
+                assert isinstance(admit_on_map.outcome, Admitted)
+                assert spawner.continue_calls == []
+                assert game.mode is MirrorMode.DIRECT_GUI
+
+                # Entering a fresh Room Entry triggers Mode B continue_existing_run resync!
+                gui_server.observations = [gui_room_entry]
+                gui_server.index = 0
+                gui_server.bootstrap = _make_bootstrap(
+                    instance_id="gui",
+                    run_id="rg",
+                    act=1,
+                    floor=2,
+                    save_idle=True,
+                    action_queue_empty=True,
+                    has_run_save=True,
+                    current_run_save_path="/tmp/current_run.save",
+                )
                 admit_resynced = await game.admit()
                 assert isinstance(admit_resynced.outcome, Admitted)
                 assert len(spawner.continue_calls) == 1
                 assert game.mode is MirrorMode.SHADOW_AHEAD
                 assert not sh2_handle.closed
-                assert admit_resynced.observations[-1].location.node_id == "n2-manual"
+                assert admit_resynced.observations[-1].location.node_id == "n3-treasure"
             finally:
                 await game.aclose()
                 assert sh2_handle.closed
@@ -1806,5 +1840,1198 @@ def test_post_step_mismatch_and_shadow_crash_fallback_preserve_live_gui() -> Non
                 assert crash_handle.closed
             finally:
                 await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def _make_combat_obs(
+    *,
+    instance_id: str,
+    run_id: str,
+    node_id: str,
+    seq: int = 1,
+    floor: int = 2,
+    turn: int = 1,
+) -> native.Observation:
+    data = json.loads(COMBAT)
+    data["stamp"] = {"game_instance_id": instance_id, "observation_sequence": seq}
+    data["location"] = {
+        "game_instance_id": instance_id,
+        "run_id": run_id,
+        "node_id": node_id,
+        "owner": "combat",
+    }
+    data["input_readiness"] = "ready"
+    data["state"]["control"] = "ready"
+    data["state"]["screen"] = "combat"
+    data["state"]["selection"] = None
+    data["state"]["progress"]["floor"] = floor
+    data["state"]["turn"] = turn
+    data["state"]["player"]["definition_id"] = "CHARACTER.SILENT"
+    return native.Observation.model_validate_json(json.dumps(data))
+
+
+def test_mode_a_floor1_neow_opening_and_mode_b_combat_room_entry() -> None:
+    """Live Bugs #1, #2, #3: Floor 1 Neow Mode A, Combat Turn 1 Mode B, 2.5s default settle."""
+
+    async def scenario() -> None:
+        # Part A: Real STS2 Act 1 Floor 1 Neow (screen=event) attaches via Mode A!
+        sh_neow = _make_run_obs(
+            instance_id="sh", run_id="rs", node_id="neow-s", seq=1, floor=1, screen="event"
+        )
+        gui_neow = _make_run_obs(
+            instance_id="gui", run_id="rg", node_id="neow-g", seq=1, floor=1, screen="event"
+        )
+        gui_server = _FakeModServer(
+            [gui_neow],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=1),
+        )
+        sh_handle = _FakeShadowHandle(_FakeModServer([sh_neow]))
+        spawner = _FakeSpawner(new_run_handles=[sh_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert (
+                    inspect.signature(ShadowAheadGame.__init__)
+                    .parameters["transient_settle_seconds"]
+                    .default
+                    == 2.5
+                )
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                assert len(spawner.new_run_calls) == 1
+                assert spawner.continue_calls == []
+            finally:
+                await game.aclose()
+
+        # Part B: Floor 1 Map does NOT trigger Mode A or Mode B; Combat Turn 2 does NOT trigger
+        # Mode B; Combat Turn 1 fresh Room Entry DOES trigger Mode B!
+        gui_f1_map = _make_run_obs(
+            instance_id="gui", run_id="rg", node_id="m1", seq=1, floor=1, screen="map"
+        )
+        gui_c2_turn2 = _make_combat_obs(
+            instance_id="gui", run_id="rg", node_id="c2-t2", seq=2, floor=2, turn=2
+        )
+        gui_c3_turn1 = _make_combat_obs(
+            instance_id="gui", run_id="rg", node_id="c3-t1", seq=3, floor=3, turn=1
+        )
+        sh_c3_turn1 = _make_combat_obs(
+            instance_id="sh", run_id="rs", node_id="sh-c3-t1", seq=1, floor=3, turn=1
+        )
+        gui_b_server = _FakeModServer(
+            [gui_f1_map],
+            bootstrap=_make_bootstrap(
+                instance_id="gui",
+                run_id="rg",
+                act=1,
+                floor=1,
+                has_run_save=True,
+                current_run_save_path="/tmp/current_run.save",
+            ),
+        )
+        sh_combat_handle = _FakeShadowHandle(_FakeModServer([sh_c3_turn1]))
+        spawner_b = _FakeSpawner(continue_handles=[sh_combat_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_b_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner_b, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert spawner_b.new_run_calls == []
+                assert spawner_b.continue_calls == []
+
+                # Combat Turn 2 must NOT trigger Mode B.
+                gui_b_server.observations = [gui_c2_turn2]
+                gui_b_server.bootstrap = _make_bootstrap(
+                    instance_id="gui",
+                    run_id="rg",
+                    act=1,
+                    floor=2,
+                    has_run_save=True,
+                    current_run_save_path="/tmp/current_run.save",
+                )
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert spawner_b.continue_calls == []
+
+                # Fresh Combat Turn 1 Room Entry triggers Mode B!
+                gui_b_server.observations = [gui_c3_turn1]
+                gui_b_server.bootstrap = _make_bootstrap(
+                    instance_id="gui",
+                    run_id="rg",
+                    act=1,
+                    floor=3,
+                    has_run_save=True,
+                    current_run_save_path="/tmp/current_run.save",
+                )
+                admit_c3 = await game.admit()
+                assert isinstance(admit_c3.outcome, Admitted) and admit_c3.outcome.allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                assert len(spawner_b.continue_calls) == 1
+                assert admit_c3.observations[-1].location.node_id == "c3-t1"
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_f1_pause_gate_lock_ordering_and_live_idle_pause_check() -> None:
+    """Codex F1: mirror rechecks resume gate under mutation lock; batch gate probes idle GUI."""
+
+    async def scenario() -> None:
+        sh1 = _make_run_obs(
+            instance_id="sh", run_id="rs", node_id="n1", seq=1, floor=1, screen="event"
+        )
+        sh2 = _make_run_obs(
+            instance_id="sh", run_id="rs", node_id="n2", seq=2, floor=1, screen="event"
+        )
+        sh3 = _make_run_obs(
+            instance_id="sh", run_id="rs", node_id="n3", seq=3, floor=2, screen="event"
+        )
+        gui1 = _make_run_obs(
+            instance_id="gui", run_id="rg", node_id="n1", seq=1, floor=1, screen="event"
+        )
+        gui2 = _make_run_obs(
+            instance_id="gui", run_id="rg", node_id="n2", seq=2, floor=1, screen="event"
+        )
+        gui3 = _make_run_obs(
+            instance_id="gui", run_id="rg", node_id="n3", seq=3, floor=2, screen="event"
+        )
+
+        # Part A: Pause while mirror worker is mid-HTTP-read before popping -> zero GUI actions
+        # slip through while gate is closed!
+        base_gui = _FakeModServer(
+            [gui1, gui2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=1),
+        )
+        hold_mirror_state = asyncio.Event()
+        mirror_state_entered = asyncio.Event()
+        intercept_mirror_state = False
+
+        async def gated_gui_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/state" and intercept_mirror_state:
+                mirror_state_entered.set()
+                await hold_mirror_state.wait()
+            return await base_gui.handle(request)
+
+        sh_handle = _FakeShadowHandle(_FakeModServer([sh1, sh2]))
+        spawner = _FakeSpawner(new_run_handles=[sh_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gated_gui_handler)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                intercept_mirror_state = True
+
+                r1 = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                unwrap(
+                    await game.settle(
+                        r1, native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    )
+                )
+                await asyncio.wait_for(mirror_state_entered.wait(), timeout=1.0)
+
+                # Start pause_until_resumed while mirror worker is paused inside /state!
+                pause_task = asyncio.create_task(game.pause_until_resumed(None))
+                await asyncio.sleep(0.03)
+                # Release worker's /state read while gate is closed and GUI is paused.
+                intercept_mirror_state = False
+                hold_mirror_state.set()
+                await asyncio.sleep(0.05)
+
+                # ZERO actions may have been dispatched to GUI while gate was closed!
+                assert base_gui.actions == []
+                assert base_gui.control is native.ControlIntent.PAUSED
+
+                # Resume GUI -> pause_until_resumed reconciles cleanly, then mirror runs step 1.
+                base_gui.control = native.ControlIntent.RUNNING
+                resumed = await asyncio.wait_for(pause_task, timeout=2.0)
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                assert resumed.outcome is not None
+                for _ in range(40):
+                    if len(base_gui.actions) == 1:
+                        break
+                    await asyncio.sleep(0.02)
+                assert len(base_gui.actions) == 1
+            finally:
+                hold_mirror_state.set()
+                await game.aclose()
+
+        # Part B: Idle GUI pauses between batches -> batch gate probes live /status and holds
+        # Batch 2 instead of submitting to Shadow!
+        gui_b = _FakeModServer(
+            [gui1, gui2, gui3],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=1),
+        )
+        sh_b_server = _FakeModServer([sh1, sh2, sh3])
+        sh_b_handle = _FakeShadowHandle(sh_b_server)
+        spawner_b = _FakeSpawner(new_run_handles=[sh_b_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_b.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner_b, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                r1 = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                unwrap(
+                    await game.settle(
+                        r1, native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    )
+                )
+                for _ in range(40):
+                    if game.gui_idle and len(gui_b.actions) == 1:
+                        break
+                    await asyncio.sleep(0.02)
+                assert game.gui_idle
+
+                # Admit Batch 2, then pause the IDLE GUI (mirror worker is asleep!).
+                admit2 = await game.admit()
+                assert isinstance(admit2.outcome, Admitted)
+                gui_b.control = native.ControlIntent.PAUSED
+
+                r2 = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="shadow:n2",
+                    owner=native.DecisionOwner.RUN,
+                )
+                settle2_task = asyncio.create_task(
+                    game.settle(
+                        r2, native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    )
+                )
+                await asyncio.sleep(0.08)
+                # Batch 2 must NOT have submitted to Shadow while GUI is paused!
+                assert not settle2_task.done()
+                assert len(sh_b_server.actions) == 1
+
+                gui_b.control = native.ControlIntent.RUNNING
+                settle2 = unwrap(await asyncio.wait_for(settle2_task, timeout=2.0))
+                assert isinstance(settle2.receipt, native.ReceiptCompleted)
+                assert len(sh_b_server.actions) == 2
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_f2_presentation_failure_surfaces_and_triggers_verify_without_stall() -> None:
+    """Codex F2: UNKNOWN/LOCKED present() surfaces cleanly and falls back for verify."""
+
+    async def scenario() -> None:
+        sh1 = _make_run_obs(instance_id="sh", run_id="rs", node_id="n1", seq=1, floor=0)
+        sh2 = _make_run_obs(instance_id="sh", run_id="rs", node_id="n2", seq=2, floor=1)
+        gui1 = _make_run_obs(instance_id="gui", run_id="rg", node_id="n1", seq=1, floor=0)
+        gui2 = _make_run_obs(instance_id="gui", run_id="rg", node_id="n2", seq=2, floor=1)
+
+        verify_calls: list[str] = []
+        base_gui = _FakeModServer(
+            [gui1, gui2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+
+        async def locked_present_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/map/present":
+                req = native.PresentRequest.model_validate_json(request.content)
+                base_gui.presentations.append(req)
+                base_gui.last_presentation = native.Presentation(
+                    operation_id=req.operation_id,
+                    phase=native.PresentationPhase.SETTLED_UNVERIFIED,
+                    drawing=native.PresentationDrawing.SHOWN,
+                    restoration=native.PresentationRestoration.UNKNOWN,
+                    gate=native.PresentationGate.LOCKED,
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "operation_id": req.operation_id,
+                        "status": "completed",
+                        "drawing": "shown",
+                        "restoration": "unknown",
+                        "gate": "locked",
+                    },
+                )
+            if request.url.path == "/map/restore/verify":
+                req = native.VerifyPresentationRequest.model_validate_json(request.content)
+                verify_calls.append(req.operation_id)
+                base_gui.last_presentation = native.Presentation(
+                    operation_id=req.operation_id,
+                    phase=native.PresentationPhase.RESTORED,
+                    drawing=native.PresentationDrawing.SHOWN,
+                    restoration=native.PresentationRestoration.RESTORED,
+                    gate=native.PresentationGate.OPEN,
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "operation_id": req.operation_id,
+                        "status": "completed",
+                        "restoration": "restored",
+                        "gate": "open",
+                    },
+                )
+            return await base_gui.handle(request)
+
+        sh_handle = _FakeShadowHandle(_FakeModServer([sh1, sh2]))
+        spawner = _FakeSpawner(new_run_handles=[sh_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(locked_present_handler)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+
+                r1 = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                pres = await game.present(
+                    r1, (native.PresentationEdge(**{"from": "0:0", "to": "1:0"}),)
+                )
+                # Caller sees the REAL UNKNOWN/LOCKED result and Shadow falls back cleanly!
+                assert isinstance(pres.outcome, Presented)
+                assert isinstance(pres.outcome.receipt, native.PresentationCompleted)
+                assert pres.outcome.receipt.restoration is native.PresentationRestoration.UNKNOWN
+                assert pres.outcome.receipt.gate is native.PresentationGate.LOCKED
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert sh_handle.closed
+
+                # Next admit() runs restoration verification on foreground GUI without stalling!
+                admit_after = await asyncio.wait_for(game.admit(), timeout=2.0)
+                assert isinstance(admit_after.outcome, Admitted) and admit_after.outcome.allowed
+                assert len(verify_calls) == 1
+            finally:
+                await game.aclose()
+
+        # Part B: Queued presentation while GUI is busy animating step 1 fails UNKNOWN/LOCKED ->
+        # mirror worker triggers divergence, next admit() falls back and sends /map/present/verify!
+        verify_calls_b: list[str] = []
+        gui_gate_b = asyncio.Event()
+        base_gui_b = _FakeModServer(
+            [gui1, gui2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+            action_gate=gui_gate_b,
+        )
+
+        async def busy_locked_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/map/present":
+                req = native.PresentRequest.model_validate_json(request.content)
+                base_gui_b.last_presentation = native.Presentation(
+                    operation_id=req.operation_id,
+                    phase=native.PresentationPhase.SETTLED_UNVERIFIED,
+                    drawing=native.PresentationDrawing.SHOWN,
+                    restoration=native.PresentationRestoration.UNKNOWN,
+                    gate=native.PresentationGate.LOCKED,
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "operation_id": req.operation_id,
+                        "status": "completed",
+                        "drawing": "shown",
+                        "restoration": "unknown",
+                        "gate": "locked",
+                    },
+                )
+            if request.url.path == "/map/restore/verify":
+                req = native.VerifyPresentationRequest.model_validate_json(request.content)
+                verify_calls_b.append(req.operation_id)
+                base_gui_b.last_presentation = native.Presentation(
+                    operation_id=req.operation_id,
+                    phase=native.PresentationPhase.RESTORED,
+                    drawing=native.PresentationDrawing.SHOWN,
+                    restoration=native.PresentationRestoration.RESTORED,
+                    gate=native.PresentationGate.OPEN,
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "operation_id": req.operation_id,
+                        "status": "completed",
+                        "restoration": "restored",
+                        "gate": "open",
+                    },
+                )
+            return await base_gui_b.handle(request)
+
+        sh_handle_b = _FakeShadowHandle(_FakeModServer([sh1, sh2]))
+        spawner_b = _FakeSpawner(new_run_handles=[sh_handle_b])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(busy_locked_handler)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner_b, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                r1 = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                unwrap(
+                    await game.settle(
+                        r1, native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    )
+                )
+                await asyncio.wait_for(base_gui_b.action_entered.wait(), timeout=1.0)
+
+                # Enqueue presentation while GUI is busy animating step 1.
+                r2 = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="shadow:n2",
+                    owner=native.DecisionOwner.RUN,
+                )
+                await game.present(r2, (native.PresentationEdge(**{"from": "0:0", "to": "1:0"}),))
+                gui_gate_b.set()
+
+                for _ in range(50):
+                    if game.diverged_reason is not None:
+                        break
+                    await asyncio.sleep(0.02)
+                assert game.diverged_reason == "present_unconfirmed:unknown:locked"
+
+                admit_b = await asyncio.wait_for(game.admit(), timeout=2.0)
+                assert isinstance(admit_b.outcome, Admitted) and admit_b.outcome.allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert len(verify_calls_b) == 1
+            finally:
+                gui_gate_b.set()
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_f4_enclosing_monotonic_timeout_on_settle_and_terminal_drain() -> None:
+    """Codex F4: slow transport/downgrade never overruns settle or terminal drain budgets."""
+
+    async def scenario() -> None:
+        obs = _make_run_obs(instance_id="g1", run_id="r1", node_id="n1", seq=1)
+
+        async def slow_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/action":
+                req = native.StepRequest.model_validate_json(request.content)
+                return httpx.Response(
+                    200, json={"operation_id": req.operation_id, "status": "pending"}
+                )
+            if request.url.path == "/status":
+                await asyncio.sleep(0.25)
+                return httpx.Response(
+                    200,
+                    content=native.Status(
+                        presentation=None,
+                        location=obs.location,
+                        control_intent=native.ControlIntent.RUNNING,
+                        input_readiness=native.InputReadiness.TERMINAL,
+                        receipt=None,
+                    ).to_json(),
+                )
+            raise AssertionError(request.url)
+
+        clock = asyncio.get_running_loop().time
+        async with ModClient(
+            "http://slow.test", transport=httpx.MockTransport(slow_handler)
+        ) as client:
+            live = LiveGame(
+                client,
+                namespace="ns",
+                game_instance_id="g1",
+                run_id="r1",
+                settle_confirmation_seconds=0.03,
+                event_driven_settle=True,
+            )
+            route = native.RouteKey(
+                game_instance_id="g1",
+                run_id="r1",
+                node_id="n1",
+                owner=native.DecisionOwner.RUN,
+            )
+            t0 = clock()
+            res = unwrap(
+                await live.settle(
+                    route, native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                )
+            )
+            elapsed = clock() - t0
+            assert res.receipt is None
+            assert elapsed < 0.12
+
+            # Terminal drain via public settle() must enforce its 30ms timeout against slow /status!
+            sh_term = terminal(obs)
+            sh_server = _FakeModServer([obs, sh_term], terminal_on_last=True)
+            sh_handle = _FakeShadowHandle(sh_server)
+            spawner = _FakeSpawner(new_run_handles=[sh_handle])
+            slow_mode = False
+            base_gui = _FakeModServer(
+                [obs],
+                bootstrap=_make_bootstrap(instance_id="g1", run_id="r1", act=1, floor=0),
+            )
+
+            async def slow_terminal_gui(request: httpx.Request) -> httpx.Response:
+                if slow_mode and request.url.path == "/status":
+                    await asyncio.sleep(0.25)
+                    return httpx.Response(
+                        200,
+                        content=native.Status(
+                            presentation=None,
+                            location=obs.location,
+                            control_intent=native.ControlIntent.RUNNING,
+                            input_readiness=native.InputReadiness.TERMINAL,
+                            receipt=None,
+                        ).to_json(),
+                    )
+                if slow_mode and request.url.path == "/action":
+                    req = native.StepRequest.model_validate_json(request.content)
+                    return httpx.Response(
+                        200,
+                        content=native.ReceiptCompleted(
+                            operation_id=req.operation_id,
+                            status=native.ResultStatus.COMPLETED,
+                            boundary=native.InputReadiness.TERMINAL,
+                        ).to_json(),
+                    )
+                return await base_gui.handle(request)
+
+            async with ModClient(
+                "http://slow-gui.test", transport=httpx.MockTransport(slow_terminal_gui)
+            ) as slow_gui_client:
+                slow_gui_live = LiveGame(
+                    slow_gui_client, namespace="gui", game_instance_id="g1", run_id="r1"
+                )
+                game = ShadowAheadGame(
+                    slow_gui_client,
+                    slow_gui_live,
+                    spawner,
+                    gui_instance_id="g1",
+                    gui_run_id="r1",
+                    terminal_drain_timeout_seconds=0.03,
+                )
+                try:
+                    assert unwrap(await game.admit()).allowed
+                    slow_mode = True
+                    t1 = clock()
+                    term_settle = unwrap(
+                        await game.settle(
+                            route,
+                            native.Interact(
+                                kind=native.StepKind.INTERACT, action="interaction:1:1"
+                            ),
+                        )
+                    )
+                    drain_elapsed = clock() - t1
+                    assert isinstance(term_settle.receipt, native.ReceiptRejected)
+                    assert game.mode is MirrorMode.DIRECT_GUI
+                    assert drain_elapsed < 0.15
+                finally:
+                    await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_f6_strict_reward_preview_and_locked_fresh_prefetch() -> None:
+    """Codex F6: reward shortcut requires full shadow_after match; prefetch locks & resolves."""
+    from sts2_harness.shadow_ahead import QueuedStep, is_already_preview_opened_reward
+
+    async def scenario() -> None:
+        corr = MirrorCorrespondence()
+        sh_closed = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:1",
+            offer_ref="offer:1:1",
+            card_refs=["card:1:1", "card:1:2"],
+        )
+        sh_open = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:1",
+            offer_ref="offer:1:1",
+            card_refs=["card:1:1", "card:1:2"],
+            selection_candidates=["card:1:1", "card:1:2"],
+        )
+        gui_closed = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:5",
+            offer_ref="offer:1:3",
+            card_refs=["card:1:8", "card:1:9"],
+        )
+        gui_open = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:5",
+            offer_ref="offer:1:3",
+            card_refs=["card:1:8", "card:1:9"],
+            selection_candidates=["card:1:8", "card:1:9"],
+        )
+        assert corr.compare(sh_closed, gui_closed, commit=True).matched
+
+        # Missing shadow_after must return False!
+        queued_missing_after = QueuedStep(
+            batch_id=1,
+            shadow_before=sh_closed,
+            shadow_after=None,
+            step=native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1"),
+            shadow_boundary=native.InputReadiness.SELECTION,
+        )
+        assert not is_already_preview_opened_reward(queued_missing_after, gui_open, corr)
+
+        # Upgraded candidate mismatch (same definition_id and count, different upgrades!) -> False!
+        upgraded_card = cast(native.CardEntry, gui_open.objects["card:1:8"]).model_copy(
+            update={"upgrades": 1}
+        )
+        gui_open_upgraded = gui_open.model_copy(
+            update={"objects": {**gui_open.objects, "card:1:8": upgraded_card}}
+        )
+        queued_with_after = QueuedStep(
+            batch_id=1,
+            shadow_before=sh_closed,
+            shadow_after=sh_open,
+            step=native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1"),
+            shadow_boundary=native.InputReadiness.SELECTION,
+        )
+        assert not is_already_preview_opened_reward(queued_with_after, gui_open_upgraded, corr)
+        assert is_already_preview_opened_reward(queued_with_after, gui_open, corr)
+
+        # Locked & fresh-resolving start_open_card_reward: resolves a fresh offer ref not yet
+        # in self._corr and serializes behind _gui_mutation_lock!
+        sh_map = _make_run_obs(instance_id="sh", run_id="rs", node_id="n0", seq=1, floor=0)
+        gui_map = _make_run_obs(instance_id="gui", run_id="rg", node_id="n0", seq=1, floor=0)
+        open_requests: list[tuple[str, str]] = []
+        base_gui = _FakeModServer(
+            [gui_map],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+
+        async def preview_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/rewards/open":
+                req = native.RewardOpenRequest.model_validate_json(request.content)
+                open_requests.append((req.expected_route.node_id, req.offer))
+                return httpx.Response(200, json={"status": "opened"})
+            return await base_gui.handle(request)
+
+        sh_rew_fresh = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:2:1",
+            offer_ref="offer:2:1",
+            card_refs=["card:2:1", "card:2:2"],
+        )
+        gui_rew_fresh = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:2:5",
+            offer_ref="offer:2:3",
+            card_refs=["card:2:8", "card:2:9"],
+        )
+        sh_server = _FakeModServer([sh_map])
+        sh_handle = _FakeShadowHandle(sh_server)
+        spawner = _FakeSpawner(new_run_handles=[sh_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(preview_handler)
+        ) as gui_client:
+            gui_live = LiveGame(
+                gui_client,
+                namespace="gui",
+                game_instance_id="gui",
+                run_id="rg",
+                present_card_rewards=True,
+            )
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                # Advance both to a fresh rewards screen whose offer:2:1 -> offer:2:3 is unmapped!
+                sh_server.observations = [sh_rew_fresh]
+                sh_server.index = 0
+                base_gui.observations = [gui_rew_fresh]
+                base_gui.index = 0
+                r_rew = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="shadow:n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                # Start prefetch on a fresh unmapped offer and await via public open_card_reward!
+                game.start_open_card_reward(r_rew, "offer:2:1")
+                assert game.pending_card_reward_open() == (r_rew, "offer:2:1")
+                reply = unwrap(await game.open_card_reward(r_rew, "offer:2:1"))
+                assert isinstance(reply.result, native.RewardOpenReply)
+                assert reply.result.status is native.RewardOpenStatus.OPENED
+                assert open_requests == [("n1", "offer:2:3")]
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_f7_stop_interrupts_probe_and_shadow_control_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex F7: stop_event cancels startup probe and stalled control(RUNNING) immediately."""
+    from test_headless import game_fixture
+
+    from sts2_harness import shadow_spawner
+    from sts2_harness.game import SessionStopped
+    from sts2_harness.headless import HeadlessOptions, OwnedHeadlessInstance, StandardRunRecipe
+    from sts2_harness.journal import StandardCharacter
+
+    async def scenario() -> None:
+        game_bin, template = game_fixture(tmp_path)
+        recipe = StandardRunRecipe(character=StandardCharacter.IRONCLAD)
+
+        # Part A: Stalled probe process is interrupted immediately by stop_event!
+        stop_event = asyncio.Event()
+        game_bin.write_text("#!/bin/sh\nsleep 30\n", encoding="utf-8")
+        game_bin.chmod(0o755)
+        opts = HeadlessOptions(
+            game=game_bin,
+            template_manifest=template,
+            output=tmp_path / "runs",
+            instance_directory=tmp_path / "probe-stop",
+            recipe=recipe,
+            startup_timeout_seconds=30.0,
+        )
+
+        async def trigger_stop() -> None:
+            await asyncio.sleep(0.08)
+            stop_event.set()
+
+        stopper = asyncio.create_task(trigger_stop())
+        clock = asyncio.get_running_loop().time
+        t0 = clock()
+        with pytest.raises(SessionStopped):
+            async with OwnedHeadlessInstance(opts, stop_requested=stop_event):
+                pass
+        await stopper
+        assert clock() - t0 < 1.5
+
+        # Part B: LocalShadowSpawner.spawn_new_run cancels stalled control(RUNNING) immediately!
+        stop2 = asyncio.Event()
+        closed_instance = False
+        sh_obs = _make_run_obs(instance_id="sh", run_id="rs", node_id="n1", seq=1, floor=1)
+
+        class _FakeInstance:
+            port = 54321
+            opening = sh_obs
+
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            async def __aenter__(self) -> "_FakeInstance":
+                return self
+
+            async def aclose(self) -> None:
+                nonlocal closed_instance
+                closed_instance = True
+
+        async def stalled_control_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/control":
+                await asyncio.sleep(30.0)
+            return httpx.Response(200, json={"mode": "running"})
+
+        def make_stalled_client(base_url: str) -> ModClient:
+            return ModClient(base_url, transport=httpx.MockTransport(stalled_control_handler))
+
+        monkeypatch.setattr(shadow_spawner, "OwnedHeadlessInstance", _FakeInstance)
+        monkeypatch.setattr(shadow_spawner, "ModClient", make_stalled_client)
+
+        async def trigger_stop2() -> None:
+            await asyncio.sleep(0.05)
+            stop2.set()
+
+        stopper2 = asyncio.create_task(trigger_stop2())
+        spawner = LocalShadowSpawner(
+            output_directory=tmp_path / "shadow-out",
+            game_override=game_bin,
+            stop_event=stop2,
+            startup_timeout_seconds=30.0,
+        )
+        t1 = clock()
+        handle = await spawner.spawn_new_run(
+            _make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=1)
+        )
+        await stopper2
+        assert handle is None
+        assert closed_instance is True
+        assert clock() - t1 < 1.0
+
+    asyncio.run(scenario())
+
+
+def test_f8_shadow_inspect_catalog_unavailable_fallback_and_direct_inspect_guard() -> None:
+    """Codex F8: READ_UNAVAILABLE/CATALOG_UNAVAILABLE trigger fallback; direct inspect guarded."""
+    from sts2_harness.game import Cataloged, Inspected, ReadFailure
+
+    async def scenario() -> None:
+        sh1 = _make_run_obs(instance_id="sh", run_id="rs", node_id="n1", seq=1, floor=0)
+        gui1 = _make_run_obs(instance_id="gui", run_id="rg", node_id="n1", seq=1, floor=0)
+        gui_inspect_calls: list[str] = []
+        gui_catalog_calls: int = 0
+
+        base_gui = _FakeModServer(
+            [gui1],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+
+        async def gui_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal gui_catalog_calls
+            if request.url.path == "/inspect":
+                body = json.loads(request.content)
+                gui_inspect_calls.append(body["query"]["area"])
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "completed",
+                        "observation": json.loads(gui1.to_json()),
+                        "data": {
+                            "cards_played_this_combat": [],
+                            "cards_played_this_turn": [],
+                            "cards_exhausted_this_turn": [],
+                        },
+                    },
+                )
+            if request.url.path == "/catalog":
+                gui_catalog_calls += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "completed",
+                        "data": {"entries": [], "missing_ids": ["CARD.STRIKE_SILENT"]},
+                    },
+                )
+            return await base_gui.handle(request)
+
+        base_sh = _FakeModServer([sh1])
+
+        async def sh_unavail_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/inspect":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "failed",
+                        "observation": None,
+                        "error": {"code": "read_unavailable", "message": "Shadow read failed."},
+                    },
+                )
+            if request.url.path == "/catalog":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "failed",
+                        "error": {
+                            "code": "catalog_unavailable",
+                            "message": "Shadow catalog failed.",
+                        },
+                    },
+                )
+            return await base_sh.handle(request)
+
+        # Part A: Shadow inspect READ_UNAVAILABLE triggers fallback & guards ref-scoped inspect!
+        sh_client1 = ModClient(
+            "http://sh.test", transport=httpx.MockTransport(sh_unavail_handler)
+        )
+        sh_live1 = LiveGame(sh_client1, namespace="sh1", game_instance_id="sh", run_id="rs")
+
+        class _UnavailHandle:
+            def __init__(self, client: ModClient, live: LiveGame) -> None:
+                self.client = client
+                self.live = live
+                self.opening = sh1
+                self.closed = False
+
+            async def aclose(self) -> None:
+                self.closed = True
+                await self.client.__aexit__(None, None, None)
+
+        h1 = _UnavailHandle(sh_client1, sh_live1)
+        spawner1 = _FakeSpawner(new_run_handles=[cast(_FakeShadowHandle, h1)])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_handler)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner1, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+
+                # Shadow returns READ_UNAVAILABLE for ref-scoped DECK query -> fallback, NOT
+                # forwarded to GUI!
+                reply1 = await game.inspect(
+                    native.CardQuery(area=native.InspectArea.DECK, refs=("card:1:1",))
+                )
+                assert isinstance(reply1.outcome, ReadFailure)
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert h1.closed
+                assert gui_inspect_calls == []
+
+                # Subsequent direct inspect() while _last_admitted_in_shadow is STILL True must
+                # still block ref-scoped queries, while allowing ref-free MAP!
+                reply2 = await game.inspect(
+                    native.CardQuery(area=native.InspectArea.DECK, refs=("card:1:1",))
+                )
+                assert isinstance(reply2.outcome, ReadFailure)
+                assert gui_inspect_calls == []
+
+                reply_history = await game.inspect(
+                    native.MapQuery(area=native.InspectArea.COMBAT_HISTORY)
+                )
+                assert isinstance(reply_history.outcome, Inspected)
+                assert gui_inspect_calls == ["combat_history"]
+            finally:
+                await game.aclose()
+
+        # Part B: Shadow catalog CATALOG_UNAVAILABLE triggers fallback and retries on GUI!
+        sh_client2 = ModClient(
+            "http://sh.test", transport=httpx.MockTransport(sh_unavail_handler)
+        )
+        sh_live2 = LiveGame(sh_client2, namespace="sh2", game_instance_id="sh", run_id="rs")
+        h2 = _UnavailHandle(sh_client2, sh_live2)
+        spawner2 = _FakeSpawner(new_run_handles=[cast(_FakeShadowHandle, h2)])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_handler)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner2, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+
+                cat_reply = await game.catalog(
+                    native.LookupQuery(
+                        mode=native.CatalogMode.LOOKUP, ids=("CARD.STRIKE_SILENT",)
+                    )
+                )
+                assert isinstance(cat_reply.outcome, Cataloged)
+                assert isinstance(cat_reply.outcome.result, native.CatalogCompleted)
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert h2.closed
+                assert gui_catalog_calls == 1
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_p2_terminal_preserves_opening_route_and_canonical_digest_normalizes_refs() -> None:
+    """Codex P2: TERMINAL virtualizes before close; canonical_digest normalizes shifted refs."""
+    from sts2_harness.mirror_correspondence import canonical_digest
+
+    sh_obs = _make_run_obs(
+        instance_id="sh",
+        run_id="rs",
+        node_id="opening-s",
+        seq=1,
+        floor=0,
+        action_ref="interaction:1:1",
+        relic_ref="relic:1:2",
+    )
+    gui_obs = _make_run_obs(
+        instance_id="gui",
+        run_id="rg",
+        node_id="opening-g",
+        seq=9,
+        floor=0,
+        action_ref="interaction:4:19",
+        relic_ref="relic:7:42",
+    )
+    assert canonical_digest(sh_obs) == canonical_digest(gui_obs)
+
+    async def scenario() -> None:
+        sh_term = terminal(sh_obs)
+        gui_term = terminal(gui_obs)
+        gui_server = _FakeModServer(
+            [gui_obs, gui_term],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+            terminal_on_last=True,
+        )
+        sh_server = _FakeModServer([sh_obs, sh_term], terminal_on_last=True)
+        sh_handle = _FakeShadowHandle(sh_server)
+        spawner = _FakeSpawner(new_run_handles=[sh_handle])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                route = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="opening-g",
+                    owner=native.DecisionOwner.RUN,
+                )
+                settled = unwrap(
+                    await game.settle(
+                        route,
+                        native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1"),
+                    )
+                )
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+                assert settled.receipt.boundary is native.InputReadiness.TERMINAL
+                assert settled.request.expected_route.node_id == "opening-g"
+                assert sh_handle.closed
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_continue_save_headless_ready_accepts_combat_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Live Bug #2: OwnedHeadlessInstance accepts CombatState in CONTINUE_SAVE mode."""
+    from test_headless import game_fixture
+
+    from sts2_harness import headless
+    from sts2_harness.headless import (
+        CopiedProfileFiles,
+        HeadlessLaunchMode,
+        HeadlessOptions,
+        OwnedHeadlessInstance,
+        StandardRunRecipe,
+    )
+    from sts2_harness.journal import StandardCharacter
+
+    async def scenario() -> None:
+        game_bin, _ = game_fixture(tmp_path)
+        save_dir = tmp_path / "profile-src"
+        save_dir.mkdir()
+        settings = save_dir / "settings.save"
+        progress = save_dir / "progress.save"
+        prefs = save_dir / "prefs.save"
+        run_save = save_dir / "current_run.save"
+        for file_path in (settings, progress, prefs, run_save):
+            file_path.write_text("{}", encoding="utf-8")
+
+        combat_obs = _make_combat_obs(
+            instance_id="sh-c", run_id="run-c", node_id="c-t1", seq=1, floor=2, turn=1
+        )
+
+        async def fake_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/status":
+                return httpx.Response(
+                    200,
+                    content=native.Status(
+                        presentation=None,
+                        location=combat_obs.location,
+                        control_intent=native.ControlIntent.PAUSED,
+                        input_readiness=native.InputReadiness.READY,
+                        receipt=None,
+                    ).to_json(),
+                )
+            if request.url.path == "/state":
+                return httpx.Response(
+                    200,
+                    content=native.StateCompleted(
+                        status=native.ResultStatus.COMPLETED, observation=combat_obs
+                    ).to_json(),
+                )
+            raise AssertionError(request.url)
+
+        def make_combat_client(base_url: str) -> ModClient:
+            return ModClient(base_url, transport=httpx.MockTransport(fake_handler))
+
+        monkeypatch.setattr(headless, "ModClient", make_combat_client)
+
+        opts = HeadlessOptions(
+            game=game_bin,
+            template_manifest=None,
+            output=tmp_path / "runs",
+            instance_directory=tmp_path / "cont-combat",
+            recipe=StandardRunRecipe(
+                character=StandardCharacter.SILENT,
+                ascension=0,
+                seed="SEED1234",
+                continue_existing_run=True,
+            ),
+            copied_profile=CopiedProfileFiles(
+                settings_path=settings,
+                progress_path=progress,
+                prefs_path=prefs,
+                current_run_save_path=run_save,
+                profile_id=1,
+            ),
+        )
+        async with OwnedHeadlessInstance(opts, mode=HeadlessLaunchMode.CONTINUE_SAVE) as inst:
+            assert isinstance(inst.opening.state, native.CombatState)
+            assert inst.opening.location.node_id == "c-t1"
 
     asyncio.run(scenario())

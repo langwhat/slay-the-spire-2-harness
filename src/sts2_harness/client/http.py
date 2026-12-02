@@ -1,5 +1,6 @@
 """Single requests to the Mod, without retries or retained game state."""
 
+import asyncio
 import json
 from enum import StrEnum
 from types import TracebackType
@@ -293,14 +294,26 @@ class ModClient:
         timeout_seconds: float | None = None,
     ) -> T | InvalidRequestReply | TechnicalError:
         try:
-            response = await self._http.request(
-                method,
-                path,
-                content=request.to_json().encode("utf-8") if request else None,
-                headers={"content-type": "application/json"} if request else None,
-                timeout=httpx.USE_CLIENT_DEFAULT if timeout_seconds is None else timeout_seconds,
-            )
-        except httpx.TimeoutException:
+            if timeout_seconds is not None:
+                if timeout_seconds <= 0:
+                    raise ClientUnavailable(ClientFailureKind.TIMEOUT)
+                async with asyncio.timeout(timeout_seconds):
+                    response = await self._http.request(
+                        method,
+                        path,
+                        content=request.to_json().encode("utf-8") if request else None,
+                        headers={"content-type": "application/json"} if request else None,
+                        timeout=timeout_seconds,
+                    )
+            else:
+                response = await self._http.request(
+                    method,
+                    path,
+                    content=request.to_json().encode("utf-8") if request else None,
+                    headers={"content-type": "application/json"} if request else None,
+                    timeout=httpx.USE_CLIENT_DEFAULT,
+                )
+        except (httpx.TimeoutException, TimeoutError):
             raise ClientUnavailable(ClientFailureKind.TIMEOUT) from None
         except httpx.TransportError:
             raise ClientUnavailable(ClientFailureKind.CONNECTION) from None

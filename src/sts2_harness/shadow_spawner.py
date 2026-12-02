@@ -4,7 +4,7 @@ import asyncio
 import shutil
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -177,18 +177,37 @@ class LocalShadowSpawner:
             copied_profile=profile,
         )
 
+        effective_stop_event = self._stop_event
+        stop_bridge: asyncio.Task[None] | None = None
+        if effective_stop_event is None and self._stop_requested is not None:
+            effective_stop_event = asyncio.Event()
+            stop_check = self._stop_requested
+
+            async def _bridge_stop() -> None:
+                while not stop_check():
+                    await asyncio.sleep(0.02)
+                effective_stop_event.set()
+
+            stop_bridge = asyncio.create_task(_bridge_stop())
+
         instance = OwnedHeadlessInstance(
             options,
-            stop_requested=self._stop_event,
+            stop_requested=effective_stop_event,
             mode=mode,
         )
         try:
             await instance.__aenter__()
         except (HeadlessError, SessionStopped, OSError):
+            if stop_bridge is not None:
+                stop_bridge.cancel()
+                await asyncio.gather(stop_bridge, return_exceptions=True)
             with suppress(OSError):
                 shutil.rmtree(instance_dir, ignore_errors=True)
             return None
         except BaseException:
+            if stop_bridge is not None:
+                stop_bridge.cancel()
+                await asyncio.gather(stop_bridge, return_exceptions=True)
             with suppress(OSError):
                 shutil.rmtree(instance_dir, ignore_errors=True)
             raise
@@ -211,7 +230,10 @@ class LocalShadowSpawner:
         )
         try:
             await client.__aenter__()
-            started = await client.control(native.ControlIntent.RUNNING)
+            started = await _await_with_stop(
+                client.control(native.ControlIntent.RUNNING),
+                effective_stop_event,
+            )
             if (
                 not isinstance(started, native.ControlReply)
                 or started.mode is not native.ControlIntent.RUNNING
@@ -227,3 +249,33 @@ class LocalShadowSpawner:
         except BaseException:
             await handle.aclose()
             raise
+        finally:
+            if stop_bridge is not None:
+                stop_bridge.cancel()
+                await asyncio.gather(stop_bridge, return_exceptions=True)
+
+
+async def _await_with_stop[T](
+    operation: Awaitable[T],
+    stop_event: asyncio.Event | None,
+) -> T:
+    if stop_event is None:
+        return await operation
+    if stop_event.is_set():
+        close = getattr(operation, "close", None)
+        if callable(close):
+            close()
+        raise SessionStopped()
+    op_task = asyncio.ensure_future(operation)
+    stop_task = asyncio.create_task(stop_event.wait())
+    try:
+        await asyncio.wait((op_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+        if stop_task.done() and not op_task.done():
+            op_task.cancel()
+            await asyncio.gather(op_task, return_exceptions=True)
+            raise SessionStopped()
+        return op_task.result()
+    finally:
+        if not stop_task.done():
+            stop_task.cancel()
+        await asyncio.gather(stop_task, return_exceptions=True)

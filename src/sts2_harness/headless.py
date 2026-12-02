@@ -8,7 +8,7 @@ import shutil
 import socket
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -495,7 +495,7 @@ class OwnedHeadlessInstance:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout, _ = await listener.communicate()
+                stdout, _ = await self._await_with_stop(listener.communicate())
                 owners = {int(value) for value in stdout.split()}
                 if owners and owners != {self.process.pid}:
                     raise _PortCollision()
@@ -505,18 +505,18 @@ class OwnedHeadlessInstance:
                 ):
                     previous = None
                     previous_menu = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 try:
                     if self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE):
                         self.receipt = NativeStartReceipt.model_validate_json(receipt.read_bytes())
-                    status = await client.status()
+                    status = await self._await_with_stop(client.status())
                     self.bootstrap(Endpoint.STATUS, status)
                 except ClientUnavailable as error:
                     self.bootstrap(Endpoint.STATUS, error=error.reason)
                     previous = None
                     previous_menu = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 if self._mode is HeadlessLaunchMode.FRESH_MENU:
                     if not isinstance(status, native.Status):
@@ -537,15 +537,15 @@ class OwnedHeadlessInstance:
                         raise HeadlessError(
                             "Checkpoint loading requires an owned fresh paused menu."
                         )
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 try:
-                    state = await client.state()
+                    state = await self._await_with_stop(client.state())
                     self.bootstrap(Endpoint.STATE, state)
                 except ClientUnavailable as error:
                     self.bootstrap(Endpoint.STATE, error=error.reason)
                     previous = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 if not isinstance(status, native.Status) or not isinstance(
                     state, native.StateCompleted
@@ -562,14 +562,19 @@ class OwnedHeadlessInstance:
                     raise HeadlessError("The controlled native start is not ready for run input.")
                 if native.InputReadiness.BUSY in readiness:
                     previous = None
-                    await asyncio.sleep(0.1)
+                    await self._await_with_stop(asyncio.sleep(0.1))
                     continue
                 assert self.receipt is not None
+                state_ok = (
+                    isinstance(observation.state, (native.RunState, native.CombatState))
+                    if self._mode is HeadlessLaunchMode.CONTINUE_SAVE
+                    else isinstance(observation.state, native.RunState)
+                )
                 if (
                     status.control_intent is not native.ControlIntent.PAUSED
                     or status.location != observation.location
                     or observation.location.run_id is None
-                    or not isinstance(observation.state, native.RunState)
+                    or not state_ok
                     or observation.state.player.definition_id
                     != f"CHARACTER.{recipe.character.value}"
                     or observation.run_rules.ascension != recipe.ascension
@@ -589,7 +594,7 @@ class OwnedHeadlessInstance:
                     )
                     return
                 previous = observation
-                await asyncio.sleep(0.1)
+                await self._await_with_stop(asyncio.sleep(0.1))
 
     def bootstrap(
         self,
@@ -603,6 +608,28 @@ class OwnedHeadlessInstance:
                 BootstrapAttempt(endpoint=endpoint, reply=reply, error=error).to_json() + "\n"
             )
 
+    async def _await_with_stop[T](self, operation: Awaitable[T]) -> T:
+        if self._stop_requested is None:
+            return await operation
+        if self._stop_requested.is_set():
+            close = getattr(operation, "close", None)
+            if callable(close):
+                close()
+            raise SessionStopped()
+        op_task = asyncio.ensure_future(operation)
+        stop_task = asyncio.create_task(self._stop_requested.wait())
+        try:
+            await asyncio.wait((op_task, stop_task), return_when=asyncio.FIRST_COMPLETED)
+            if stop_task.done() and not op_task.done():
+                op_task.cancel()
+                await asyncio.gather(op_task, return_exceptions=True)
+                raise SessionStopped()
+            return op_task.result()
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+
     async def _probe_output(self, process: asyncio.subprocess.Process) -> bytes:
         assert process.stdout is not None and process.stderr is not None
         overflow = asyncio.Event()
@@ -612,14 +639,28 @@ class OwnedHeadlessInstance:
         )
         exited = asyncio.create_task(process.wait())
         exceeded = asyncio.create_task(overflow.wait())
+        stopped = (
+            asyncio.create_task(self._stop_requested.wait())
+            if self._stop_requested is not None
+            else None
+        )
+        waiters: tuple[asyncio.Task[object], ...] = (
+            (exited, exceeded, stopped) if stopped is not None else (exited, exceeded)
+        )
         captures = self._captures
         try:
-            await asyncio.wait((exited, exceeded), return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
             exited.cancel()
             exceeded.cancel()
-            await asyncio.gather(exited, exceeded, return_exceptions=True)
+            if stopped is not None:
+                stopped.cancel()
+                await asyncio.gather(exited, exceeded, stopped, return_exceptions=True)
+            else:
+                await asyncio.gather(exited, exceeded, return_exceptions=True)
             await self._stop_child()
+        if self._stop_requested is not None and self._stop_requested.is_set():
+            raise SessionStopped()
         if overflow.is_set():
             raise HeadlessError("The native isolation probe exceeded its output limit.")
         return captures[0].result()
