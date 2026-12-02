@@ -398,7 +398,7 @@ def _fmt_end_turn_preview(preview: JsonObj) -> str:
     bits = [
         certainty,
         f"incoming={preview.get('incoming_attack_damage')}",
-        f"block={preview.get('block_before_enemies')}",
+        f"block_before_enemies={preview.get('block_before_enemies')}",
     ]
     for key, label in (
         ("hand_self_damage", "hand_self"),
@@ -1008,6 +1008,52 @@ def _run_auto_advance(
     return current, log
 
 
+def _active_selection_offer_info(state: JsonObj, sel: JsonObj) -> tuple[set[str], set[str], bool]:
+    """Return (active_offer_refs, active_action_refs, can_reroll) for an open selection."""
+    if not sel:
+        return set(), set(), False
+    offers = [_as_dict(o) for o in _as_list(state.get("offers"))]
+    sel_offer_ref = _str(sel.get("offer_ref"))
+    cand_set = {_str(c) for c in _as_list(sel.get("candidates")) if c is not None}
+    matched: list[JsonObj] = []
+    if sel_offer_ref:
+        for of in offers:
+            if sel_offer_ref in (_str(of.get("ref")), _str(of.get("parent_offer_ref"))):
+                matched.append(of)
+    elif cand_set:
+        for of in offers:
+            if of.get("kind") != "card":
+                continue
+            of_contents = {_str(c) for c in _as_list(of.get("contents")) if c is not None}
+            if of_contents and of_contents == cand_set:
+                matched.append(of)
+    if not matched and state.get("screen") == "rewards":
+        card_offers = [
+            of for of in offers if of.get("kind") == "card" and of.get("requires_selection") is True
+        ]
+        if len(card_offers) == 1:
+            matched.append(card_offers[0])
+
+    active_offer_refs: set[str] = set()
+    active_action_refs: set[str] = set()
+    can_reroll = False
+    if sel_offer_ref:
+        active_offer_refs.add(sel_offer_ref)
+    for of in matched:
+        oref = _str(of.get("ref"))
+        pref = _str(of.get("parent_offer_ref"))
+        if oref:
+            active_offer_refs.add(oref)
+        if pref:
+            active_offer_refs.add(pref)
+        for act_ref in _as_list(of.get("actions")):
+            if act_ref is not None:
+                active_action_refs.add(_str(act_ref))
+        if of.get("can_reroll") is True:
+            can_reroll = True
+    return active_offer_refs, active_action_refs, can_reroll
+
+
 def render_reply(
     payload: JsonObj,
     cache: JsonObj,
@@ -1047,6 +1093,20 @@ def render_reply(
     if handoff_trim and calls >= ROTATE_CALL_THRESHOLD:
         out_bits.append("ROTATE_RECOMMENDED")
     lines.append("OUTCOME: " + " ".join(out_bits))
+    reason_code = _str(reason.get("code"))
+    reason_msg = _one_line(reason.get("message"))
+    is_paused_rejection = reason_code == "control_unavailable" and "paused" in reason_msg.lower()
+    if reason_code == "control_unavailable":
+        if is_paused_rejection:
+            lines.append(
+                "CONTROL: PAUSED (game actions and run_notes writes are blocked until unpaused "
+                "via in-game Start; read-only inspects still work)"
+            )
+        else:
+            lines.append(
+                "CONTROL: UNAVAILABLE (game actions and run_notes writes are blocked until "
+                "control returns)"
+            )
     for sug in _as_list(outcome.get("suggested_actions")):
         msg = _one_line(_as_dict(sug).get("message"))
         if msg:
@@ -1140,7 +1200,19 @@ def render_reply(
         hdr.append(f"result={state.get('result')}")
     if state.get("card_rarity_offset") is not None:
         hdr.append(f"rarity_offset={state.get('card_rarity_offset')}")
+    if is_paused_rejection and control == "ready":
+        hdr.append("paused=true")
     lines.append("STATE: " + " ".join(hdr))
+    if (
+        phase != "terminal"
+        and control
+        and control != "ready"
+        and reason_code != "control_unavailable"
+    ):
+        lines.append(
+            f"CONTROL: state.control={control} "
+            "(wait for control=ready before submitting game actions)"
+        )
 
     player = _as_dict(state.get("player"))
     p_bits = [
@@ -1152,6 +1224,8 @@ def render_reply(
     ]
     if player.get("block") is not None:
         p_bits.append(f"block={player.get('block')}")
+    if player.get("facing"):
+        p_bits.append(f"facing={player.get('facing')}")
     res = _as_dict(player.get("resources"))
     if res:
         p_bits.append("res(" + ",".join(f"{k}={v}" for k, v in res.items()) + ")")
@@ -1437,6 +1511,9 @@ def render_reply(
         last_piles_node = nkey
 
     # Run sections (keep brief only in handoff mode when a combat_* call just exited battle)
+    sel = _as_dict(state.get("selection"))
+    active_sel_offers, active_sel_actions, sel_can_reroll = _active_selection_offer_info(state, sel)
+    sel_cand_set = {_str(c) for c in _as_list(sel.get("candidates")) if c is not None}
     combat_exit = handoff_trim and tool_name.startswith("combat_") and phase == "run" and not full
     if phase == "run" and not combat_exit:
         ev = _as_dict(state.get("event"))
@@ -1455,6 +1532,11 @@ def render_reply(
             for raw in offers:
                 of = _as_dict(raw)
                 oref = _str(of.get("ref"))
+                oparent = _str(of.get("parent_offer_ref"))
+                is_open_in_sel = bool(
+                    sel
+                    and (oref in active_sel_offers or (oparent and oparent in active_sel_offers))
+                )
                 bits = [f"{oref} | kind={of.get('kind')}"]
                 if of.get("price") is not None:
                     bits.append(f"price={of.get('price')}")
@@ -1468,17 +1550,22 @@ def render_reply(
                     bits.append("requires_selection")
                 if of.get("can_reroll") is True:
                     bits.append("CAN_REROLL")
+                if is_open_in_sel:
+                    bits.append("[OPEN IN SELECTION]")
                 oacts = _as_list(of.get("actions"))
-                if oacts:
+                if oacts and (full or not is_open_in_sel):
                     bits.append("actions=" + ",".join(_str(a) for a in oacts))
                 odesc = _one_line(descriptions.get(oref))
                 if odesc:
                     bits.append(f'"{odesc}"')
                 lines.append("  " + " ".join(bits))
                 for cref_raw in _as_list(of.get("contents")):
+                    cref_str = _str(cref_raw)
+                    if not full and is_open_in_sel and cref_str in sel_cand_set:
+                        continue
                     lines.extend(
                         _fmt_item_or_bundle(
-                            _str(cref_raw),
+                            cref_str,
                             objects,
                             descriptions,
                             mod_descriptions,
@@ -1608,7 +1695,35 @@ def render_reply(
             cnt = f"{len(group)}x " if len(group) > 1 else ""
             lines.append(f"  {cnt}{ce0.get('name')}{up_s} ({ce0.get('definition_id')})")
 
-    # Actions (omit unavailable map moves unless --full)
+    # Selection (always full, rendered before ACTIONS so active selection is unmistakable)
+    if sel and not combat_exit and not run_entered_combat:
+        src = _as_dict(sel.get("source"))
+        src_s = f" source={src.get('name')}({src.get('definition_id')})" if src else ""
+        min_n = _int(sel.get("min"), 0)
+        hint_parts = ['{"kind":"select","refs":[...]}']
+        if min_n == 0:
+            hint_parts.append('{"kind":"select","refs":[]} to skip/close')
+        if sel_can_reroll:
+            hint_parts.append('{"kind":"reroll_card_reward"} to reroll')
+        hint_s = " or ".join(hint_parts)
+        lines.append(
+            f"SELECTION ACTIVE (use {hint_s}): min={sel.get('min')} max={sel.get('max')} "
+            f'selected={sel.get("selected")}{src_s} prompt="{_one_line(sel.get("prompt"))}"'
+        )
+        for cref_raw in _as_list(sel.get("candidates")):
+            lines.extend(
+                _fmt_item_or_bundle(
+                    _str(cref_raw),
+                    objects,
+                    descriptions,
+                    mod_descriptions,
+                    upgrades,
+                    seen_defs,
+                    indent="  ",
+                )
+            )
+
+    # Actions (omit unavailable map moves and already-open selection actions unless --full)
     actions = _as_list(state.get("actions"))
     if actions and not combat_exit and not run_entered_combat:
         offer_contents = {
@@ -1624,6 +1739,14 @@ def render_reply(
             if not full and not enabled and ac.get("destination") is not None:
                 omitted_map_moves += 1
                 continue
+            ac_ref = _str(ac.get("ref"))
+            subj = _str(ac.get("subject"))
+            if (
+                not full
+                and sel
+                and (ac_ref in active_sel_actions or (subj and subj in active_sel_offers))
+            ):
+                continue
             bits = [f'{ac.get("ref")} | "{ac.get("label")}"']
             if not enabled:
                 bits.append(f"DISABLED({_one_line(ac.get('reason'))})")
@@ -1636,7 +1759,6 @@ def render_reply(
             targs = _as_list(ac.get("targets"))
             if targs:
                 bits.append("targets=" + ",".join(_str(t) for t in targs))
-            subj = _str(ac.get("subject"))
             if subj and subj not in offer_contents:
                 sobj = _as_dict(objects.get(subj))
                 if sobj.get("definition_id"):
@@ -1647,33 +1769,14 @@ def render_reply(
                         bits.append(f'"{sdesc}"')
             action_lines.append("  " + " ".join(bits))
         if action_lines or omitted_map_moves:
-            hdr_suffix = (
-                f" (omitted {omitted_map_moves} unavailable map moves)" if omitted_map_moves else ""
-            )
+            notes: list[str] = []
+            if sel:
+                notes.append("blocked until SELECTION resolves")
+            if omitted_map_moves:
+                notes.append(f"omitted {omitted_map_moves} unavailable map moves")
+            hdr_suffix = f" ({'; '.join(notes)})" if notes else ""
             lines.append(f"ACTIONS{hdr_suffix}:")
             lines.extend(action_lines)
-
-    # Selection (always full, with candidate details & upgrade previews)
-    sel = _as_dict(state.get("selection"))
-    if sel and not combat_exit and not run_entered_combat:
-        src = _as_dict(sel.get("source"))
-        src_s = f" source={src.get('name')}({src.get('definition_id')})" if src else ""
-        lines.append(
-            f"SELECTION: min={sel.get('min')} max={sel.get('max')} "
-            f'selected={sel.get("selected")}{src_s} prompt="{_one_line(sel.get("prompt"))}"'
-        )
-        for cref_raw in _as_list(sel.get("candidates")):
-            lines.extend(
-                _fmt_item_or_bundle(
-                    _str(cref_raw),
-                    objects,
-                    descriptions,
-                    mod_descriptions,
-                    upgrades,
-                    seen_defs,
-                    indent="  ",
-                )
-            )
 
     # New generated previews and mechanisms
     if not combat_exit and not run_entered_combat:

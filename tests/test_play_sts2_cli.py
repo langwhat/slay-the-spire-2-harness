@@ -1172,17 +1172,23 @@ def test_combat_end_turn_preview_renders_diffs_resets_and_clears() -> None:
     }
 
     first = _render_reply(payload, cache)
-    assert "END_TURN: exact incoming=12 block=5 hp_loss=7 hp_after=58 lethal=false" in first
+    assert (
+        "END_TURN: exact incoming=12 block_before_enemies=5 hp_loss=7 hp_after=58 lethal=false"
+        in first
+    )
 
     # Same turn & unchanged preview -> compact unchanged marker.
     second = _render_reply(payload, cache)
     assert "END_TURN: unchanged" in second
 
     # Updated preview on same turn prints new summary with optional fields and factors.
+    player = cast(JsonObj, state["player"])
+    player["block"] = 14
+    player["facing"] = "left"
     state["end_turn_preview"] = {
         "certainty": "partial",
         "incoming_attack_damage": 24,
-        "block_before_enemies": 10,
+        "block_before_enemies": 14,
         "hand_self_damage": 2,
         "other_self_damage": 3,
         "osty_hp_loss": 4,
@@ -1193,21 +1199,22 @@ def test_combat_end_turn_preview_renders_diffs_resets_and_clears() -> None:
         "uncertain_factors": ["hidden or unknown enemy intent"],
     }
     third = _render_reply(payload, cache)
+    assert "block=14 facing=left" in third
     assert (
-        "END_TURN: partial incoming=24 block=10 hand_self=2 other_self=3 osty_loss=4 "
-        "hp_loss=10 hp_after=55 uncertain=[hidden or unknown enemy intent]"
+        "END_TURN: partial incoming=24 block_before_enemies=14 hand_self=2 other_self=3 "
+        "osty_loss=4 hp_loss=10 hp_after=55 uncertain=[hidden or unknown enemy intent]"
     ) in third
     assert "lethal=" not in [line for line in third.splitlines() if line.startswith("END_TURN:")][0]
 
     # Same preview on a new turn -> resets delta and prints full line again.
     state["turn"] = 2
     fourth = _render_reply(payload, cache)
-    assert "END_TURN: partial incoming=24" in fourth
+    assert "END_TURN: partial incoming=24 block_before_enemies=14" in fourth
     assert "END_TURN: unchanged" not in fourth
 
     # --full always prints the full line even on same turn.
     fifth = _render_reply(payload, cache, full=True)
-    assert "END_TURN: partial incoming=24" in fifth
+    assert "END_TURN: partial incoming=24 block_before_enemies=14" in fifth
     assert "END_TURN: unchanged" not in fifth
 
     # Clearing end_turn_preview on same turn prints END_TURN: none once, then stays silent.
@@ -1236,6 +1243,234 @@ def test_combat_end_turn_preview_renders_diffs_resets_and_clears() -> None:
     location["node_id"] = "node-3"
     new_node = _render_reply(payload, cache)
     assert (
-        "END_TURN: exact incoming=10 block=15 hp_loss=0 hp_after=65 retained_block=5 lethal=false"
-        in new_node
+        "END_TURN: exact incoming=10 block_before_enemies=15 hp_loss=0 hp_after=65 "
+        "retained_block=5 lethal=false" in new_node
     )
+
+
+def test_active_selection_renders_before_blocked_actions_and_hides_open_offer_interact() -> None:
+    card_a: JsonObj = {
+        "kind": "card",
+        "definition_id": "CARD.POMMEL_STRIKE",
+        "name": "Pommel Strike",
+        "upgrades": 0,
+        "card_type": "attack",
+        "card_pool": "ironclad",
+        "rarity": "common",
+        "is_upgradable": True,
+        "is_removable": True,
+        "keywords": [],
+        "should_retain_this_turn": False,
+        "exhaust_on_next_play": False,
+        "has_turn_end_in_hand_effect": False,
+        "enchantment": None,
+        "affliction": None,
+        "cost": {"energy": 1},
+    }
+    payload = _base_run_payload(
+        offers=[
+            {
+                "ref": "offer-card-1",
+                "kind": "card",
+                "contents": ["card-opt-1"],
+                "actions": ["act-open-card"],
+                "requires_selection": True,
+                "can_reroll": True,
+            }
+        ],
+        actions=[
+            {
+                "ref": "act-open-card",
+                "label": "Choose a Card",
+                "enabled": True,
+                "subject": "offer-card-1",
+            },
+            {
+                "ref": "act-proceed",
+                "label": "Proceed",
+                "enabled": True,
+                "operation": "proceed",
+            },
+        ],
+        selection={
+            "prompt": "Choose a card",
+            "source": None,
+            "min": 0,
+            "max": 1,
+            "candidates": ["card-opt-1"],
+            "selected": [],
+            "offer_ref": "offer-card-1",
+        },
+        objects={"card-opt-1": card_a},
+        descriptions={"card-opt-1": "Deal 9 damage. Draw 1 card."},
+    )
+
+    rendered = _render_reply(payload, {})
+    assert "[OPEN IN SELECTION]" in rendered
+    assert "actions=act-open-card" not in rendered
+    assert "act-open-card |" not in rendered
+    assert (
+        'SELECTION ACTIVE (use {"kind":"select","refs":[...]} or '
+        '{"kind":"select","refs":[]} to skip/close or '
+        '{"kind":"reroll_card_reward"} to reroll): min=0 max=1'
+    ) in rendered
+    assert "ACTIONS (blocked until SELECTION resolves):" in rendered
+    assert rendered.index("SELECTION ACTIVE") < rendered.index("ACTIONS (blocked")
+    # Candidate is shown once under SELECTION ACTIVE, not duplicated under OFFERS.
+    assert rendered.count("card-opt-1 | Pommel Strike") == 1
+
+    # With --full, open offer action is kept while ACTIONS stays clearly labeled as blocked.
+    rendered_full = _render_reply(payload, {}, full=True)
+    assert "actions=act-open-card" in rendered_full
+    assert "act-open-card |" in rendered_full
+    assert "ACTIONS (blocked until SELECTION resolves):" in rendered_full
+
+    # Mandatory selection (min=1) without reroll omits skip/reroll hints and empty ACTIONS.
+    mandatory = _base_run_payload(
+        offers=[
+            {
+                "ref": "offer-card-1",
+                "kind": "card",
+                "contents": ["card-opt-1"],
+                "actions": ["act-open-card"],
+                "requires_selection": True,
+            }
+        ],
+        actions=[
+            {
+                "ref": "act-open-card",
+                "label": "Choose a Card",
+                "enabled": True,
+                "subject": "offer-card-1",
+            }
+        ],
+        selection={
+            "prompt": "Choose 1 card",
+            "source": None,
+            "min": 1,
+            "max": 1,
+            "candidates": ["card-opt-1"],
+            "selected": [],
+            "offer_ref": "offer-card-1",
+        },
+        objects={"card-opt-1": card_a},
+        descriptions={"card-opt-1": "Deal 9 damage. Draw 1 card."},
+    )
+    rendered_mand = _render_reply(mandatory, {})
+    assert 'SELECTION ACTIVE (use {"kind":"select","refs":[...]}): min=1 max=1' in rendered_mand
+    assert "to skip/close" not in rendered_mand
+    assert "reroll_card_reward" not in rendered_mand
+    assert "ACTIONS" not in rendered_mand
+
+
+def test_paused_control_unavailable_and_non_ready_control_visibility() -> None:
+    paused = _base_run_payload(
+        outcome={
+            "status": "rejected",
+            "reason": {
+                "code": "control_unavailable",
+                "message": "The game is paused. Use in-game Start first.",
+            },
+            "suggested_actions": [{"message": "Inspect the current state before deciding again."}],
+        }
+    )
+    out_paused = _render_reply(paused, {})
+    assert "CONTROL: PAUSED" in out_paused
+    assert "in-game Start" in out_paused
+    state_line = next(line for line in out_paused.splitlines() if line.startswith("STATE:"))
+    assert "control=ready" in state_line
+    assert "paused=true" in state_line
+
+    unavail = _base_run_payload(
+        outcome={
+            "status": "rejected",
+            "reason": {
+                "code": "control_unavailable",
+                "message": "Control is currently unavailable.",
+            },
+        }
+    )
+    out_unavail = _render_reply(unavail, {})
+    assert "CONTROL: UNAVAILABLE" in out_unavail
+    assert "paused=true" not in out_unavail
+
+    busy_payload = _base_run_payload()
+    cast(JsonObj, busy_payload["state"])["control"] = "busy"
+    out_busy = _render_reply(busy_payload, {})
+    assert "CONTROL: state.control=busy" in out_busy
+
+
+def test_terminal_state_renders_exact_fields_without_control_warning() -> None:
+    terminal_payload: JsonObj = {
+        "outcome": {"status": "completed"},
+        "location": {
+            "game_instance_id": "game-1",
+            "run_id": "run-1",
+            "node_id": "node-boss",
+            "owner": "run",
+        },
+        "state": {
+            "phase": "terminal",
+            "screen": "run_complete",
+            "control": "unavailable",
+            "result": "victory",
+            "last_observed_turn": 7,
+            "progress": {
+                "acts": 3,
+                "act": 3,
+                "floor": 51,
+                "position": "boss",
+                "room_type": "boss",
+                "bosses_left": 0,
+            },
+            "player": {
+                "name": "Ironclad",
+                "definition_id": "CHARACTER.IRONCLAD",
+                "hp": 42,
+                "max_hp": 80,
+                "gold": 120,
+                "potion_slot_count": 3,
+                "empty_potion_slot_count": 3,
+            },
+            "relics": [],
+            "potions": [],
+            "deck": ["card-1"],
+            "actions": [],
+            "selection": None,
+            "enemies": [],
+        },
+        "objects": {
+            "card-1": {
+                "kind": "card",
+                "definition_id": "CARD.STRIKE_IRONCLAD",
+                "name": "Strike",
+                "upgrades": 1,
+                "card_type": "attack",
+                "card_pool": "ironclad",
+                "rarity": "basic",
+                "is_upgradable": False,
+                "is_removable": True,
+                "keywords": [],
+                "should_retain_this_turn": False,
+                "exhaust_on_next_play": False,
+                "has_turn_end_in_hand_effect": False,
+                "enchantment": None,
+                "affliction": None,
+                "cost": {"energy": 1},
+            }
+        },
+        "descriptions": {"card-1": "Deal 9 damage."},
+        "modifier_descriptions": {},
+        "upgrades": {},
+        "generated": {},
+        "mechanisms": [],
+    }
+    rendered = _render_reply(terminal_payload, {})
+    state_line = next(line for line in rendered.splitlines() if line.startswith("STATE:"))
+    assert "phase=terminal" in state_line
+    assert "control=unavailable" in state_line
+    assert "screen=run_complete" in state_line
+    assert "result=victory" in state_line
+    assert "last_turn=7" in state_line
+    assert "CONTROL:" not in rendered
+    assert "Strike+1 (CARD.STRIKE_IRONCLAD)" in rendered
