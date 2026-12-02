@@ -19,7 +19,13 @@ from sts2_harness.config import Configuration, ConfigurationError, Driver, load_
 from sts2_harness.entry_materials import EntryMaterials
 from sts2_harness.external_http import run_external
 from sts2_harness.game import ControlWriteError, OperationKind
-from sts2_harness.headless import HeadlessError, HeadlessOptions, StandardRunRecipe, run_headless
+from sts2_harness.headless import (
+    DEFAULT_HEADLESS_MAX_FPS,
+    HeadlessError,
+    HeadlessOptions,
+    StandardRunRecipe,
+    run_headless,
+)
 from sts2_harness.interactive import InteractiveOptions, run_interactive
 from sts2_harness.journal import ArchiveError, DependencyKind, Journal, StandardCharacter, evidence
 from sts2_harness.llm.client import Llm
@@ -116,6 +122,7 @@ def _build_parser() -> _Parser:
     parser.add_argument("--template", type=Path, metavar="MANIFEST")
     parser.add_argument("--instance", type=Path, metavar="NEW_DIRECTORY")
     parser.add_argument("--port", type=int)
+    parser.add_argument("--max-fps", type=int, default=None)
     parser.add_argument(
         "--character", choices=[item.value for item in StandardCharacter], default="SILENT"
     )
@@ -216,7 +223,10 @@ def _headless_options(arguments: argparse.Namespace) -> HeadlessOptions:
     except ValidationError:
         raise ConfigurationError("Invalid standard headless run recipe.") from None
     headless_output: Path = arguments.output
-    return HeadlessOptions(game, template, headless_output, instance, port, recipe)
+    max_fps: int = DEFAULT_HEADLESS_MAX_FPS if arguments.max_fps is None else arguments.max_fps
+    if max_fps <= 0:
+        raise ConfigurationError("The headless FPS limit must be positive.")
+    return HeadlessOptions(game, template, headless_output, instance, port, recipe, max_fps=max_fps)
 
 
 def _print_configuration_summary(config: Configuration) -> None:
@@ -254,6 +264,8 @@ def main(argv: Sequence[str] | None = None, *, materials: EntryMaterials | None 
         minimal: bool = arguments.minimal
         if minimal and command not in ("start", "headless"):
             raise ConfigurationError("Minimal mode requires start or headless.")
+        if arguments.max_fps is not None and command != "headless":
+            raise ConfigurationError("--max-fps requires headless.")
         if command == "journal":
             return _inspect_evidence(arguments)
         # argparse is confined to this input boundary; extract concrete values immediately.

@@ -471,3 +471,69 @@ def test_shutdown_refuses_changed_alias(tmp_path: Path, monkeypatch: pytest.Monk
         asyncio.run(instance.aclose())
     assert alias.is_symlink() and alias.readlink() == other
     assert profile.is_dir() and other.is_dir()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The native launcher targets macOS.")
+def test_headless_writes_default_and_custom_max_fps_and_rejects_nonpositive(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import configparser
+
+    from sts2_harness.headless import (
+        DEFAULT_HEADLESS_MAX_FPS,
+        HeadlessError,
+        HeadlessOptions,
+        OwnedHeadlessInstance,
+        StandardRunRecipe,
+    )
+    from sts2_harness.journal import StandardCharacter
+
+    game, template = game_fixture(tmp_path)
+    recipe = StandardRunRecipe(character=StandardCharacter.IRONCLAD)
+    assert HeadlessOptions(game, template).max_fps == DEFAULT_HEADLESS_MAX_FPS == 30
+
+    def read_override_max_fps(instance_dir: Path) -> str | None:
+        parser = configparser.ConfigParser()
+        parser.read(instance_dir / "engine/override.cfg", encoding="utf-8")
+        return parser.get("application", "run/max_fps", fallback=None)
+
+    async def scenario() -> None:
+        default_dir = tmp_path / "default-fps"
+        async with OwnedHeadlessInstance(
+            HeadlessOptions(game, template, tmp_path / "runs", default_dir, recipe=recipe)
+        ):
+            assert read_override_max_fps(default_dir) == "30"
+
+        custom_dir = tmp_path / "custom-fps"
+        async with OwnedHeadlessInstance(
+            HeadlessOptions(
+                game, template, tmp_path / "runs", custom_dir, recipe=recipe, max_fps=60
+            )
+        ):
+            assert read_override_max_fps(custom_dir) == "60"
+
+        replay_dir = tmp_path / "replay-fps"
+        async with OwnedHeadlessInstance(
+            HeadlessOptions(game, template, tmp_path / "runs", replay_dir, recipe=recipe),
+            development_replay=True,
+        ):
+            assert read_override_max_fps(replay_dir) is None
+
+        for bad_fps in (0, -1):
+            bad_dir = tmp_path / f"bad-fps-{bad_fps}"
+            with pytest.raises(HeadlessError, match="FPS limit must be positive"):
+                async with OwnedHeadlessInstance(
+                    HeadlessOptions(
+                        game,
+                        template,
+                        tmp_path / "runs",
+                        bad_dir,
+                        recipe=recipe,
+                        max_fps=bad_fps,
+                    )
+                ):
+                    pytest.fail("Non-positive max_fps must be rejected.")
+            assert not bad_dir.exists()
+
+    asyncio.run(scenario())

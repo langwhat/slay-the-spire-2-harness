@@ -6,6 +6,7 @@ const SCENES: Dictionary[String, String] = {
 }
 
 var _directory: String
+var _max_fps: int = 0
 
 func _init() -> void:
     _directory = (get_script() as Script).resource_path.get_base_dir()
@@ -16,6 +17,23 @@ func _init() -> void:
         (Engine.get_main_loop() as SceneTree).quit(2)
         return
     print("HARNESS_AUDIO_OVERLAY_MOUNTED")
+
+func _ready() -> void:
+    if (
+        "--harness-prepare-audio" in OS.get_cmdline_user_args()
+        or not OS.get_environment("STS2AGENT_REPLAY_ACTIVE").is_empty()
+    ):
+        set_process(false)
+        return
+    _max_fps = int(ProjectSettings.get_setting("application/run/max_fps", 0))
+    if _max_fps <= 0:
+        set_process(false)
+        return
+    Engine.max_fps = _max_fps
+
+func _process(_delta: float) -> void:
+    if Engine.max_fps != _max_fps:
+        Engine.max_fps = _max_fps
 
 func prepare() -> bool:
     if ProjectSettings.get_setting("Fmod/General/auto_initialize", true) != false:

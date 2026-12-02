@@ -71,3 +71,49 @@ def test_journal_displays_recorded_core_identity(
     assert shown["schema_version"] == (21 if historical else 22)
     assert shown["core_version"] == manifest.core_version
     assert shown["core_revision"] == manifest.core_revision
+
+
+def test_headless_max_fps_cli_options_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from sts2_harness.headless import HeadlessOptions
+
+    seen: list[int] = []
+
+    async def fake_headless(
+        options: HeadlessOptions,
+        configuration: Configuration,
+        materials: object,
+        input_port: int | None,
+    ) -> None:
+        del configuration, materials, input_port
+        seen.append(options.max_fps)
+
+    monkeypatch.setattr(cli, "_headless", fake_headless)
+    env_file = str(tmp_path / ".env")
+    base = [
+        "headless",
+        "--env-file",
+        env_file,
+        "--set",
+        "STS2_DRIVER=external",
+        "--game",
+        str(tmp_path / "game"),
+        "--template",
+        str(tmp_path / "template.manifest.json"),
+    ]
+    assert cli.main(base) == 0
+    assert cli.main([*base, "--max-fps", "60"]) == 0
+    assert seen == [30, 60]
+
+    for bad in ("0", "-1"):
+        assert cli.main([*base, "--max-fps", bad]) == 2
+        assert "FPS limit must be positive" in capsys.readouterr().err
+
+    for non_headless in (
+        ["start", "--env-file", env_file, "--max-fps", "30"],
+        ["check-config", "--env-file", env_file, "--max-fps", "30"],
+        ["journal", "--archive", str(tmp_path / "missing.sqlite"), "--max-fps", "30"],
+    ):
+        assert cli.main(non_headless) == 2
+        assert "--max-fps requires headless" in capsys.readouterr().err

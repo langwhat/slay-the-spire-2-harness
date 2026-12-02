@@ -56,6 +56,9 @@ class StandardRunRecipe(native.WireModel):
     seed: native.Nonempty | None = None
 
 
+DEFAULT_HEADLESS_MAX_FPS = 30
+
+
 @dataclass(frozen=True)
 class HeadlessOptions:
     game: Path
@@ -65,6 +68,7 @@ class HeadlessOptions:
     port: int | None = None
     recipe: StandardRunRecipe = StandardRunRecipe()
     startup_timeout_seconds: float = 90.0
+    max_fps: int = DEFAULT_HEADLESS_MAX_FPS
 
 
 class BootstrapAttempt(native.WireModel):
@@ -159,6 +163,8 @@ class OwnedHeadlessInstance:
                 raise HeadlessError("The Mod port must be between 1 and 65535.")
             if self.options.startup_timeout_seconds <= 0:
                 raise HeadlessError("The native startup timeout must be positive.")
+            if self.options.max_fps <= 0:
+                raise HeadlessError("The headless FPS limit must be positive.")
             game = self.options.game.resolve(strict=True)
             resources = game.parent.parent / "Resources"
             if game.parent.name != "MacOS" or not os.access(game, os.X_OK):
@@ -200,8 +206,13 @@ class OwnedHeadlessInstance:
             engine.mkdir()
             name = "STS2-Harness-" + uuid4().hex
             (engine / "game.pck").symlink_to(packs[0])
+            max_fps_setting = (
+                "" if self._development_replay else f"run/max_fps={self.options.max_fps}\n"
+            )
             (engine / "override.cfg").write_text(
-                '[application]\nrun/main_scene="res://harness_audio/game.tscn"\nconfig/use_custom_user_dir=true\n'
+                '[application]\nrun/main_scene="res://harness_audio/game.tscn"\n'
+                f"{max_fps_setting}"
+                "config/use_custom_user_dir=true\n"
                 f'config/custom_user_dir_name="{name}"\n'
                 '\n[sentry]\nconfig/dsn=""\noptions/auto_init=false\n' + configure_audio(engine),
                 encoding="utf-8",
