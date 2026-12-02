@@ -506,8 +506,14 @@ class ShadowAheadGame:
                 or bool(self._pending_items)
                 or self._active_item is not None
             ):
-                await self._wait_mirror_progress()
-                busy_deadline = clock() + 10.0
+                remaining = busy_deadline - clock()
+                if remaining <= 0:
+                    await self._fallback_to_direct_gui("gui_unavailable_for_present")
+                    self._synthetic_counter += 1
+                    return _rejected_presentation_route_changed(
+                        route, edges, self._synthetic_counter
+                    )
+                await self._wait_mirror_progress(timeout=min(0.2, remaining))
                 continue
 
             displays = tuple(self._pending_displays)
@@ -789,13 +795,16 @@ class ShadowAheadGame:
             elif isinstance(result, (native.ReadError, native.TechnicalError)):
                 inspect_unavailable_reason = f"shadow_inspect_unavailable:{result.error.code.value}"
         if inspect_unavailable_reason is not None:
-            await self._drain_on_shadow_failure()
+            drained = await self._drain_on_shadow_failure()
             if self._gui_ended:
                 loc = self._gui_ended_location
                 await self._close_shadow()
                 return GameReply[Inspected](outcome=LifetimeEnded(location=loc))
             await self._fallback_to_direct_gui(inspect_unavailable_reason)
-            if query.area in (native.InspectArea.MAP, native.InspectArea.COMBAT_HISTORY):
+            if drained and query.area in (
+                native.InspectArea.MAP,
+                native.InspectArea.COMBAT_HISTORY,
+            ):
                 return await self._gui.inspect(query)
             return GameReply[Inspected](
                 outcome=ReadFailure(
@@ -824,12 +833,21 @@ class ShadowAheadGame:
             elif isinstance(result, native.TechnicalError):
                 catalog_unavailable_reason = f"shadow_catalog_unavailable:{result.error.code.value}"
         if catalog_unavailable_reason is not None:
-            await self._drain_on_shadow_failure()
+            drained = await self._drain_on_shadow_failure()
             if self._gui_ended:
                 loc = self._gui_ended_location
                 await self._close_shadow()
                 return GameReply[Cataloged](outcome=LifetimeEnded(location=loc))
             await self._fallback_to_direct_gui(catalog_unavailable_reason)
+            if not drained:
+                return GameReply[Cataloged](
+                    outcome=ReadFailure(
+                        message=(
+                            "Shadow worker closed during catalog before pending GUI "
+                            "actions drained; re-read state from foreground GUI."
+                        )
+                    )
+                )
             return await self._gui.catalog(request)
         return reply
 
@@ -1063,12 +1081,19 @@ class ShadowAheadGame:
             room_key = f"room:{bootstrap.act}:{bootstrap.floor}"
             if room_key in self._attempted_frontiers:
                 return
-            self._attempted_frontiers.add(room_key)
             handle = await self._spawner.spawn_continue_run(bootstrap)
             if handle is not None:
+                self._attempted_frontiers.add(room_key)
                 await self._activate_shadow_if_matched(
                     handle, gui_obs, allow_unloaded_room=True, mode_label="room_entry"
                 )
+            elif (
+                bootstrap.profile_files.current_run_save_path is not None
+                and is_fresh_room_entry_run_save(
+                    Path(bootstrap.profile_files.current_run_save_path)
+                )
+            ):
+                self._attempted_frontiers.add(room_key)
 
     async def _activate_shadow_if_matched(
         self,
@@ -1698,7 +1723,7 @@ class ShadowAheadGame:
         )
         return check.matched
 
-    async def _drain_on_shadow_failure(self) -> None:
+    async def _drain_on_shadow_failure(self) -> bool:
         clock = asyncio.get_running_loop().time
         deadline = clock() + _SHADOW_CRASH_DRAIN_TIMEOUT_SECONDS
         while (
@@ -1715,6 +1740,14 @@ class ShadowAheadGame:
             if self._stop_requested is not None and self._stop_requested():
                 break
             await self._wait_mirror_progress(timeout=min(0.2, max(0.01, deadline - clock())))
+        return (
+            self._gui_idle.is_set()
+            and not self._pending_items
+            and self._active_item is None
+            and self._diverged_reason is None
+            and not self._gui_ended
+            and not self._gui_paused_in_mirror
+        )
 
     async def _drain_gui_until_terminal(self, terminal_item: QueuedStep) -> TerminalDrainOutcome:
         """Bounded drain requiring GUI to settle terminal_item and match TERMINAL outcome."""
@@ -1790,18 +1823,18 @@ class ShadowAheadGame:
                         self._gui_ended_location = status.location
                         return TerminalDrainOutcome.LIFETIME_CHANGED
                     if status.input_readiness is native.InputReadiness.TERMINAL:
-                        if (
-                            terminal_item.shadow_after is not None
-                            and isinstance(terminal_item.shadow_after.state, native.TerminalState)
+                        if terminal_item.shadow_after is None or not isinstance(
+                            terminal_item.shadow_after.state, native.TerminalState
                         ):
-                            gui_terminal = await self._read_gui_observation()
-                            if (
-                                gui_terminal is None
-                                or not isinstance(gui_terminal.state, native.TerminalState)
-                                or gui_terminal.state.result
-                                is not terminal_item.shadow_after.state.result
-                            ):
-                                return TerminalDrainOutcome.DIVERGED
+                            return TerminalDrainOutcome.DIVERGED
+                        gui_terminal = await self._read_gui_observation()
+                        if (
+                            gui_terminal is None
+                            or not isinstance(gui_terminal.state, native.TerminalState)
+                            or gui_terminal.state.result
+                            is not terminal_item.shadow_after.state.result
+                        ):
+                            return TerminalDrainOutcome.DIVERGED
                         return TerminalDrainOutcome.CONFIRMED_TERMINAL
                     rem_sleep = deadline - clock()
                     if rem_sleep <= 0:
