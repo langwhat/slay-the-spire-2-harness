@@ -16,6 +16,7 @@ from sts2_harness.headless import (
     HeadlessLaunchMode,
     HeadlessOptions,
     OwnedHeadlessInstance,
+    PresentationMode,
     StandardRunRecipe,
 )
 from sts2_harness.journal import SceneInitialConditions, SceneRestore
@@ -82,6 +83,11 @@ class NativeLaunch:
             port=self.port,
             recipe=recipe,
             startup_timeout_seconds=self.startup_timeout_seconds,
+            presentation=(
+                PresentationMode.INSTANT
+                if self.instant_presentation
+                else PresentationMode.NORMAL
+            ),
         )
 
 

@@ -1742,6 +1742,7 @@ class RunBootstrap(WireModel):
     save_idle: bool
     action_queue_empty: bool
     has_run_save: bool
+    profile_id: Annotated[int, Field(ge=1)] = 1
 
 
 class RunBootstrapCompleted(WireModel):

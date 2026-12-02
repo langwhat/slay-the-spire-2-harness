@@ -74,6 +74,7 @@ class CopiedProfileFiles:
     progress_path: Path | None = None
     prefs_path: Path | None = None
     current_run_save_path: Path | None = None
+    profile_id: int = 1
 
 
 @dataclass(frozen=True)
@@ -147,30 +148,43 @@ class HeadlessLaunchMode(StrEnum):
     CONTINUE_SAVE = "continue_save"
 
 
-def _copy_profile_files(
+def snapshot_profile_files(
     source: CopiedProfileFiles,
-    user_directory: Path,
+    snapshot_directory: Path,
     *,
     include_run_save: bool,
 ) -> None:
-    user_directory.mkdir(parents=True)
+    if source.profile_id < 1:
+        raise HeadlessError("Copied profile ID must be positive.")
+    profile_saves = f"default/1/modded/profile{source.profile_id}/saves"
+    snapshot_directory.mkdir(parents=True)
     pairs: list[tuple[Path | None, str]] = [
         (source.settings_path, "default/1/settings.save"),
-        (source.progress_path, "default/1/modded/profile1/saves/progress.save"),
-        (source.prefs_path, "default/1/modded/profile1/saves/prefs.save"),
+        (source.progress_path, f"{profile_saves}/progress.save"),
+        (source.prefs_path, f"{profile_saves}/prefs.save"),
     ]
     if include_run_save:
         if source.current_run_save_path is None or not source.current_run_save_path.is_file():
             raise HeadlessError("Continue launch requires a readable current_run.save file.")
-        pairs.append(
-            (source.current_run_save_path, "default/1/modded/profile1/saves/current_run.save")
-        )
+        pairs.append((source.current_run_save_path, f"{profile_saves}/current_run.save"))
     for src, relative in pairs:
         if src is None or not src.is_file():
             continue
-        destination = user_directory / relative
+        destination = snapshot_directory / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, destination)
+        destination.chmod(0o444)
+
+
+def restore_profile_snapshot(snapshot_directory: Path, user_directory: Path) -> None:
+    user_directory.mkdir(parents=True)
+    for source in snapshot_directory.rglob("*"):
+        if not source.is_file():
+            continue
+        relative = source.relative_to(snapshot_directory)
+        destination = user_directory / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, destination)
         destination.chmod(0o600)
 
 
@@ -268,15 +282,18 @@ class OwnedHeadlessInstance:
             )
             self.diagnostics.lifecycle(Lifecycle.WAITING_GAME)
             self.user_directory = self.directory / "appdata/SlayTheSpire2"
+            profile_snapshot: Path | None = None
             if template is not None:
                 self.template = template.copy_to(self.user_directory, output / "templates")
             else:
                 assert self.options.copied_profile is not None
-                _copy_profile_files(
+                profile_snapshot = self.directory / "profile-snapshot"
+                snapshot_profile_files(
                     self.options.copied_profile,
-                    self.user_directory,
+                    profile_snapshot,
                     include_run_save=self._mode is HeadlessLaunchMode.CONTINUE_SAVE,
                 )
+                restore_profile_snapshot(profile_snapshot, self.user_directory)
             home = self.directory / "home"
             home.mkdir()
             engine = self.directory / "engine"
@@ -366,13 +383,16 @@ class OwnedHeadlessInstance:
             ):
                 raise HeadlessError("The native probe did not prepare headless audio isolation.")
             start = self.directory / "start.json"
-            if self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE):
-                recipe = (
-                    self.options.recipe.model_copy(update={"continue_existing_run": True})
-                    if self._mode is HeadlessLaunchMode.CONTINUE_SAVE
-                    else self.options.recipe
-                )
+            if self._mode is HeadlessLaunchMode.CONTINUE_SAVE:
+                recipe = self.options.recipe.model_copy(update={"continue_existing_run": True})
                 start.write_text(recipe.model_dump_json(), encoding="utf-8")
+                self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
+            elif self._mode is HeadlessLaunchMode.RECIPE:
+                # Omit continue_existing_run so start.json stays compatible with baseline Mods.
+                start.write_text(
+                    self.options.recipe.model_dump_json(exclude={"continue_existing_run"}),
+                    encoding="utf-8",
+                )
                 self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
             if self._development_checkpoints:
                 self.environment["STS2_ALLOW_CHECKPOINTS"] = "true"
@@ -424,12 +444,8 @@ class OwnedHeadlessInstance:
                     if template is not None:
                         template.copy_to(self.user_directory, output / "templates")
                     else:
-                        assert self.options.copied_profile is not None
-                        _copy_profile_files(
-                            self.options.copied_profile,
-                            self.user_directory,
-                            include_run_save=self._mode is HeadlessLaunchMode.CONTINUE_SAVE,
-                        )
+                        assert profile_snapshot is not None
+                        restore_profile_snapshot(profile_snapshot, self.user_directory)
             raise AssertionError("Native launch attempts exhausted.")
         except SessionStopped:
             if self.diagnostics is not None:

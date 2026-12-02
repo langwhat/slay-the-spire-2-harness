@@ -4,7 +4,7 @@ import json
 from enum import StrEnum
 from types import TracebackType
 from typing import Self
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx2 as httpx
 from pydantic import MISSING, TypeAdapter, ValidationError
@@ -191,11 +191,14 @@ class ModClient:
         wait_op: str | None = None,
         wait_ready_after: int | None = None,
         timeout_ms: int | None = None,
+        request_timeout_seconds: float | None = None,
     ) -> StatusResult:
         if wait_op is not None and wait_ready_after is not None:
             raise ValueError("wait_op and wait_ready_after are mutually exclusive.")
         if wait_op is None and wait_ready_after is None:
-            return await self._request("GET", "/status", _STATUS)
+            return await self._request(
+                "GET", "/status", _STATUS, timeout_seconds=request_timeout_seconds
+            )
         params: dict[str, str] = {}
         if wait_op is not None:
             params["wait_op"] = wait_op
@@ -203,12 +206,17 @@ class ModClient:
             params["wait_ready_after"] = str(wait_ready_after)
         effective_timeout_ms = 5000 if timeout_ms is None else max(1, min(timeout_ms, 5000))
         params["timeout_ms"] = str(effective_timeout_ms)
-        path = f"/status?{urlencode(params)}"
+        path = f"/status?{urlencode(params, quote_via=quote)}"
+        http_timeout = (
+            max(0.05, request_timeout_seconds)
+            if request_timeout_seconds is not None
+            else effective_timeout_ms / 1000.0 + 2.0
+        )
         return await self._request(
             "GET",
             path,
             _STATUS,
-            timeout_seconds=max(effective_timeout_ms / 1000.0 + 5.0, 10.0),
+            timeout_seconds=http_timeout,
         )
 
     async def state(self) -> StateResult:

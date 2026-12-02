@@ -214,7 +214,7 @@ async def run_interactive(
                         else LocalShadowSpawner(
                             output_directory=directory,
                             game_override=options.game,
-                            stop_requested=stop_requested.is_set,
+                            stop_event=stop_requested,
                         )
                     )
                 session_resource = (

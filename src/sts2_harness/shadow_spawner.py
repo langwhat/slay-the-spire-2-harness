@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from sts2_harness.client import ModClient
 from sts2_harness.client import models as native
-from sts2_harness.game import LiveGame
+from sts2_harness.game import LiveGame, SessionStopped
 from sts2_harness.headless import (
     CopiedProfileFiles,
     HeadlessError,
@@ -40,7 +40,7 @@ class OwnedShadowHandle:
         self._client = client
         self._live = live
         self._cleanup_directory = cleanup_directory
-        self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
 
     @property
     def live(self) -> LiveGame:
@@ -54,17 +54,31 @@ class OwnedShadowHandle:
     def opening(self) -> native.Observation:
         return self._instance.opening
 
+    async def _close_inner(self) -> None:
+        try:
+            with suppress(Exception):
+                await self._client.__aexit__(None, None, None)
+        finally:
+            try:
+                with suppress(Exception):
+                    await self._instance.aclose()
+            finally:
+                if self._cleanup_directory is not None:
+                    with suppress(OSError):
+                        shutil.rmtree(self._cleanup_directory, ignore_errors=True)
+
     async def aclose(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        with suppress(Exception):
-            await self._client.__aexit__(None, None, None)
-        with suppress(Exception):
-            await self._instance.aclose()
-        if self._cleanup_directory is not None:
-            with suppress(OSError):
-                shutil.rmtree(self._cleanup_directory, ignore_errors=True)
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close_inner())
+        cancellation: asyncio.CancelledError | None = None
+        while not self._close_task.done():
+            try:
+                await asyncio.shield(self._close_task)
+            except asyncio.CancelledError as error:
+                cancellation = error
+        self._close_task.result()
+        if cancellation is not None:
+            raise cancellation
 
 
 class LocalShadowSpawner:
@@ -75,12 +89,16 @@ class LocalShadowSpawner:
         *,
         output_directory: Path,
         game_override: Path | None = None,
+        stop_event: asyncio.Event | None = None,
         stop_requested: Callable[[], bool] | None = None,
         startup_timeout_seconds: float = 90.0,
     ) -> None:
         self._output_directory = output_directory
         self._game_override = game_override
-        self._stop_requested = stop_requested
+        self._stop_event = stop_event
+        self._stop_requested = stop_requested or (
+            stop_event.is_set if stop_event is not None else None
+        )
         self._startup_timeout_seconds = startup_timeout_seconds
 
     async def spawn_new_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None:
@@ -127,10 +145,14 @@ class LocalShadowSpawner:
                 if bootstrap.profile_files.current_run_save_path
                 else None
             ),
+            profile_id=bootstrap.profile_id,
         )
         if mode is HeadlessLaunchMode.CONTINUE_SAVE and (
             profile.current_run_save_path is None or not profile.current_run_save_path.is_file()
         ):
+            return None
+
+        if self._stop_requested is not None and self._stop_requested():
             return None
 
         shadow_root = self._output_directory / "shadow"
@@ -138,10 +160,6 @@ class LocalShadowSpawner:
         instance_dir = Path(tempfile.mkdtemp(prefix="worker-", dir=shadow_root))
         # OwnedHeadlessInstance expects instance_directory not to exist yet.
         instance_dir.rmdir()
-
-        stop_event = asyncio.Event()
-        if self._stop_requested is not None and self._stop_requested():
-            return None
 
         options = HeadlessOptions(
             game=game_path,
@@ -161,17 +179,36 @@ class LocalShadowSpawner:
 
         instance = OwnedHeadlessInstance(
             options,
-            stop_requested=stop_event,
+            stop_requested=self._stop_event,
             mode=mode,
         )
         try:
             await instance.__aenter__()
-        except (HeadlessError, OSError):
+        except (HeadlessError, SessionStopped, OSError):
             with suppress(OSError):
                 shutil.rmtree(instance_dir, ignore_errors=True)
             return None
+        except BaseException:
+            with suppress(OSError):
+                shutil.rmtree(instance_dir, ignore_errors=True)
+            raise
 
         client = ModClient(f"http://127.0.0.1:{instance.port}")
+        handle = OwnedShadowHandle(
+            instance,
+            client,
+            LiveGame(
+                client,
+                namespace=f"shadow-{uuid4().hex[:12]}",
+                game_instance_id=instance.opening.location.game_instance_id,
+                run_id=instance.opening.location.run_id or "pending",
+                wait_for_start=False,
+                stop_requested=self._stop_requested,
+                present_card_rewards=False,
+                event_driven_settle=True,
+            ),
+            cleanup_directory=instance_dir,
+        )
         try:
             await client.__aenter__()
             started = await client.control(native.ControlIntent.RUNNING)
@@ -181,23 +218,12 @@ class LocalShadowSpawner:
             ):
                 raise HeadlessError("Shadow instance did not confirm Running control intent.")
             run_id = instance.opening.location.run_id
-            assert run_id is not None
-            live = LiveGame(
-                client,
-                namespace=f"shadow-{uuid4().hex[:12]}",
-                game_instance_id=instance.opening.location.game_instance_id,
-                run_id=run_id,
-                wait_for_start=False,
-                stop_requested=self._stop_requested,
-                present_card_rewards=False,
-                event_driven_settle=True,
-            )
-            return OwnedShadowHandle(instance, client, live, cleanup_directory=instance_dir)
+            if run_id is None:
+                raise HeadlessError("Shadow instance opened without an active run ID.")
+            return handle
         except Exception:
-            with suppress(Exception):
-                await client.__aexit__(None, None, None)
-            with suppress(Exception):
-                await instance.aclose()
-            with suppress(OSError):
-                shutil.rmtree(instance_dir, ignore_errors=True)
+            await handle.aclose()
             return None
+        except BaseException:
+            await handle.aclose()
+            raise

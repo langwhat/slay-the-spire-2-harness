@@ -262,6 +262,7 @@ def _print_configuration_summary(config: Configuration) -> None:
         "driver": config.driver.value,
         "model_configured": model is not None,
         "minimal": config.minimal,
+        "shadow_ahead": config.shadow_ahead,
     }
     print(json.dumps(summary))
     if model is not None:

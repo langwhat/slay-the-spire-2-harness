@@ -18,6 +18,7 @@ LOADABLE_ROOM_TYPES = frozenset(
 
 _REF = re.compile(r"^([a-z]+):(\d+):(\d+)$")
 _RELIC_COUNTER = re.compile(r"^objects\.relic:\d+:\d+\.counter$")
+_ACTION_ENABLED = re.compile(r"^state\.actions\[\d+\]\.enabled$")
 _NUMBERS = re.compile(r"\d+")
 _JSON = TypeAdapter(JsonValue)
 _STEP_ADAPTER = TypeAdapter(native.NativeStep)
@@ -42,6 +43,7 @@ _REF_FIELDS = frozenset(
         "exhaust",
         "other",
         "contents",
+        "members",
         "actions",
         "targets",
         "owner",
@@ -88,7 +90,11 @@ def is_transient_mismatch(field_path: str | None) -> bool:
     """Return whether a mismatch is a known short-lived visual animation lag on GUI."""
     if field_path is None:
         return False
-    return _RELIC_COUNTER.fullmatch(field_path) is not None or field_path.startswith("control.")
+    return (
+        _RELIC_COUNTER.fullmatch(field_path) is not None
+        or _ACTION_ENABLED.fullmatch(field_path) is not None
+        or field_path.startswith("control.")
+    )
 
 
 def _value(observation: native.Observation) -> JsonValue:

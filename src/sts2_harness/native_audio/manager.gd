@@ -29,9 +29,6 @@ func _ready() -> void:
     if _max_fps <= 0:
         set_process(false)
         return
-    if OS.get_environment("STS2AGENT_PRESENTATION") == "instant" and _max_fps < 60:
-        Engine.max_fps = _max_fps
-        return
     Engine.max_fps = _max_fps
 
 func _process(_delta: float) -> void:
