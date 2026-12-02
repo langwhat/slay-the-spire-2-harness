@@ -2,6 +2,6 @@
 
 Hands already hold chosen cards, normal fights hit hard early, and the deck needs fast core arrival plus coherent growth and mitigation for Elites and the Act Boss.
 
-- Default toward skipping mediocre flat cards—especially flat attacks that no longer shorten fights—once a core and reliable survival coverage are in place; read `first_pass_turns`, `cycle_turns`, `non_circulating`, `run_added`, and `observed_plays: 0` in context before expanding the draw pool.
-- Take a card when it clearly strengthens your core's arrival or Boss ceiling, rescues weak opening hands on key turns, adds true net draw, unconditional fetch, reliable energy, Status cleaners, or multiplicative scaling, or fixes an actual opening or multi-enemy gap.
-- Lean strongly toward skipping slow side-engines, paid zero-net-draw filters, and extra 2+ cost cards when `high_cost_circulating` is already elevated.
+- Default toward skipping once a core and basic survival roles are in place: check `deck_stats.first_pass_turns`, `cycle_turns`, `non_circulating`, `run_added`, and cards at `observed_plays: 0` before expanding the draw pool further.
+- Take a card when it clearly raises Boss ceiling or opening reliability: cheap scaling Powers (or a decisive secondary scaling pivot if primary scaling is still absent), high-velocity 0-cost tempo/mitigation/cycle cantrips, true net draw, unconditional fetch, reliable energy, Status cleaners, or high-rate peak-mitigation and multi-enemy fixes that current hands miss.
+- Lean strongly toward skipping 1-cost non-draw fillers, flat attacks that no longer shorten fights, paid zero-net-draw filters, slow side-engines, and extra 2+ cost cards or Powers when `high_cost_circulating` is elevated without matching energy or acceleration.
