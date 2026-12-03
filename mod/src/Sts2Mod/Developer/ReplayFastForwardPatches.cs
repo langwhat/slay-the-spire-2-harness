@@ -4,6 +4,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Nodes;
 using MegaCrit.Sts2.Core.Nodes.Combat;
@@ -15,6 +16,7 @@ using MegaCrit.Sts2.Core.Settings;
 using Sts2Mod.Bootstrap;
 using Sts2Mod.Core.Control;
 using Sts2Mod.Core.Developer;
+using Sts2Mod.Ui;
 
 namespace Sts2Mod.Developer;
 
@@ -168,6 +170,56 @@ internal static class ReplayPresentationPatch
         }
     }
 
+    [HarmonyPatch(typeof(AssetCache), nameof(AssetCache.UnloadMissedCacheAssets))]
+    private static class PreserveLazyHeadlessAssetsPatch
+    {
+        private static bool Prepare() => ViewerPacing.IsHeadless;
+
+        private static bool Prefix() => PreloadManager.Enabled;
+    }
+
+    [HarmonyPatch(typeof(NTransition), nameof(NTransition.FadeOut))]
+    private static class ShortenFadeOutPatch
+    {
+        private static bool Prepare() => Enabled;
+
+        private static void Prefix(ref float time)
+        {
+            if (Enabled && time > 0.000001f)
+                time = 0.000001f;
+        }
+    }
+
+    [HarmonyPatch(typeof(NTransition), nameof(NTransition.FadeIn))]
+    private static class ShortenFadeInPatch
+    {
+        private static bool Prepare() => Enabled;
+
+        private static void Prefix(ref float time)
+        {
+            if (Enabled && time > 0.000001f)
+                time = 0.000001f;
+        }
+    }
+
+    [HarmonyPatch(typeof(NTransition), nameof(NTransition.RoomFadeOut))]
+    private static class CompleteRoomFadeOutPatch
+    {
+        private static bool Prepare() => Enabled;
+
+        private static void Postfix(NTransition __instance, Tween? ____tween)
+        {
+            if (Enabled
+                && !__instance.GetTree().Paused
+                && ____tween is { } tween
+                && tween.IsValid()
+                && tween.IsRunning())
+            {
+                tween.FastForwardToCompletion();
+            }
+        }
+    }
+
     [HarmonyPatch(typeof(NTransition), nameof(NTransition.RoomFadeIn))]
     private static class CompleteRoomFadePatch
     {
@@ -175,7 +227,7 @@ internal static class ReplayPresentationPatch
 
         private static void Postfix(NTransition __instance, Tween? ____tween)
         {
-            if (Active
+            if (Enabled
                 && !__instance.GetTree().Paused
                 && ____tween is { } tween
                 && tween.IsValid()

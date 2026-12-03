@@ -28,7 +28,12 @@ from sts2_harness.config import Configuration, ConfigurationError, Driver
 from sts2_harness.diagnostics import Diagnostics, Lifecycle
 from sts2_harness.entry_materials import EntryMaterials, MaterialContext
 from sts2_harness.game import Endpoint, RunEnded, RunEndReason, SessionStopped
-from sts2_harness.headless_audio import configure_audio
+from sts2_harness.headless_audio import (
+    audio_overlay_cache_dir,
+    configure_audio,
+    load_cached_audio_overlay,
+    store_cached_audio_overlay,
+)
 from sts2_harness.journal import (
     DeckContextPolicy,
     HeadlessInitialConditions,
@@ -252,6 +257,7 @@ class OwnedHeadlessInstance:
             if len(packs) != 1:
                 raise HeadlessError("The game installation must contain one native resource pack.")
             assembly = resources / f"data_sts2_macos_{platform.machine()}" / "sts2.dll"
+            assembly_sha256 = digest(assembly)
             self.game_version = _Version.model_validate_json(
                 (resources / "release_info.json").read_bytes()
             ).version
@@ -272,7 +278,7 @@ class OwnedHeadlessInstance:
                         "Headless startup requires a native template manifest or copied profile."
                     )
                 template = NativeTemplate(self.options.template_manifest)
-                if digest(assembly) != template.evidence.game_assembly_sha256:
+                if assembly_sha256 != template.evidence.game_assembly_sha256:
                     raise HeadlessError("The native template belongs to a different game assembly.")
             initial_port = _candidate_port(self.options.port)
             output = self.options.output.resolve()
@@ -318,8 +324,6 @@ class OwnedHeadlessInstance:
                 '\n[sentry]\nconfig/dsn=""\noptions/auto_init=false\n' + configure_audio(engine),
                 encoding="utf-8",
             )
-            probe = engine / "probe.gd"
-            probe.write_text(_PROBE, encoding="utf-8")
             # Deliberately exclude model configuration and credentials from the game environment.
             self.environment = {
                 "PATH": os.defpath,
@@ -340,55 +344,81 @@ class OwnedHeadlessInstance:
                 "--path",
                 str(engine),
             )
-            async with asyncio.timeout(self.options.startup_timeout_seconds):
-                probe_process = await asyncio.create_subprocess_exec(
-                    *arguments,
-                    "--script",
-                    str(probe),
-                    "--",
-                    "--harness-prepare-audio",
-                    env=self.environment,
-                    cwd=game.parent,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
-                )
-                self.process = probe_process
-                probe_out = await self._probe_output(probe_process)
-            lines = probe_out.decode("utf-8", errors="replace").splitlines()
-            paths = [
-                line.removeprefix("HARNESS_USER_DATA=")
-                for line in lines
-                if line.startswith("HARNESS_USER_DATA=")
-            ]
-            if len(paths) != 1:
-                raise HeadlessError("The native probe did not return one owned user-data path.")
-            alias = Path(paths[0])
-            parents = (
-                home / "Library/Application Support",
-                Path.home() / "Library/Application Support",
-            )
-            if alias.name != name or alias.parent not in parents:
-                raise HeadlessError(
-                    "The native user-data path is outside the owned launch namespace."
-                )
-            if alias.is_symlink() or not alias.is_dir():
-                raise HeadlessError("The native probe did not create an owned user-data directory.")
-            shutil.move(str(alias), self.directory / "probe-user-data")
-            alias.symlink_to(self.user_directory, target_is_directory=True)
-            self._alias = alias
-            self.alias = alias
-            if probe_process.returncode != 0 or "HARNESS_SENTRY_PRELAUNCH_CONFIG_OK" not in lines:
-                raise HeadlessError(
-                    "The native isolation probe did not complete startup preparation."
-                )
             audio_pack = engine / "audio/overlay.pck"
-            if (
-                "HARNESS_AUDIO_PRELAUNCH_OK" not in lines
-                or not audio_pack.is_file()
-                or audio_pack.stat().st_size == 0
-            ):
-                raise HeadlessError("The native probe did not prepare headless audio isolation.")
+            overlay_cache = audio_overlay_cache_dir(self.game_version, assembly_sha256, packs[0])
+            cached_under_home = load_cached_audio_overlay(overlay_cache, audio_pack)
+            if cached_under_home is not None:
+                alias_parent = (
+                    home if cached_under_home else Path.home()
+                ) / "Library/Application Support"
+                alias_parent.mkdir(parents=True, exist_ok=True)
+                alias = alias_parent / name
+                alias.symlink_to(self.user_directory, target_is_directory=True)
+                self._alias = alias
+                self.alias = alias
+            else:
+                probe = engine / "probe.gd"
+                probe.write_text(_PROBE, encoding="utf-8")
+                async with asyncio.timeout(self.options.startup_timeout_seconds):
+                    probe_process = await asyncio.create_subprocess_exec(
+                        *arguments,
+                        "--script",
+                        str(probe),
+                        "--",
+                        "--harness-prepare-audio",
+                        env=self.environment,
+                        cwd=game.parent,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        start_new_session=True,
+                    )
+                    self.process = probe_process
+                    probe_out = await self._probe_output(probe_process)
+                lines = probe_out.decode("utf-8", errors="replace").splitlines()
+                paths = [
+                    line.removeprefix("HARNESS_USER_DATA=")
+                    for line in lines
+                    if line.startswith("HARNESS_USER_DATA=")
+                ]
+                if len(paths) != 1:
+                    raise HeadlessError("The native probe did not return one owned user-data path.")
+                alias = Path(paths[0])
+                parents = (
+                    home / "Library/Application Support",
+                    Path.home() / "Library/Application Support",
+                )
+                if alias.name != name or alias.parent not in parents:
+                    raise HeadlessError(
+                        "The native user-data path is outside the owned launch namespace."
+                    )
+                if alias.is_symlink() or not alias.is_dir():
+                    raise HeadlessError(
+                        "The native probe did not create an owned user-data directory."
+                    )
+                shutil.move(str(alias), self.directory / "probe-user-data")
+                alias.symlink_to(self.user_directory, target_is_directory=True)
+                self._alias = alias
+                self.alias = alias
+                if (
+                    probe_process.returncode != 0
+                    or "HARNESS_SENTRY_PRELAUNCH_CONFIG_OK" not in lines
+                ):
+                    raise HeadlessError(
+                        "The native isolation probe did not complete startup preparation."
+                    )
+                if (
+                    "HARNESS_AUDIO_PRELAUNCH_OK" not in lines
+                    or not audio_pack.is_file()
+                    or audio_pack.stat().st_size == 0
+                ):
+                    raise HeadlessError(
+                        "The native probe did not prepare headless audio isolation."
+                    )
+                store_cached_audio_overlay(
+                    overlay_cache,
+                    audio_pack,
+                    user_data_under_home=alias.parent == parents[0],
+                )
             start = self.directory / "start.json"
             if self._mode is HeadlessLaunchMode.CONTINUE_SAVE:
                 recipe = self.options.recipe.model_copy(update={"continue_existing_run": True})
@@ -488,31 +518,47 @@ class OwnedHeadlessInstance:
         async with ModClient(f"http://127.0.0.1:{self.port}") as client:
             previous: native.Observation | None = None
             previous_menu: native.Status | None = None
+            port_owner_verified = False
+            needs_receipt = self._mode in (
+                HeadlessLaunchMode.RECIPE,
+                HeadlessLaunchMode.CONTINUE_SAVE,
+            )
+            loop = asyncio.get_running_loop()
+            last_lsof = -1.0
             while True:
                 if self._stop_requested is not None and self._stop_requested.is_set():
                     raise SessionStopped()
                 if self.process.returncode is not None:
                     raise HeadlessError("The owned native process exited before readiness.")
-                listener = await asyncio.create_subprocess_exec(
-                    "/usr/sbin/lsof",
-                    "-nP",
-                    f"-iTCP:{self.port}",
-                    "-sTCP:LISTEN",
-                    "-t",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                stdout, _ = await self._await_with_stop(listener.communicate())
-                owners = {int(value) for value in stdout.split()}
-                if owners and owners != {self.process.pid}:
-                    raise _PortCollision()
-                if not owners or (
-                    self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE)
-                    and not receipt.exists()
-                ):
+                if not port_owner_verified:
+                    now = loop.time()
+                    receipt_ready = not needs_receipt or receipt.exists()
+                    if receipt_ready or now - last_lsof >= 1.0:
+                        last_lsof = now
+                        listener = await asyncio.create_subprocess_exec(
+                            "/usr/sbin/lsof",
+                            "-nP",
+                            f"-iTCP:{self.port}",
+                            "-sTCP:LISTEN",
+                            "-t",
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                        )
+                        stdout, _ = await self._await_with_stop(listener.communicate())
+                        owners = {int(value) for value in stdout.split()}
+                        if owners and owners != {self.process.pid}:
+                            raise _PortCollision()
+                        if owners == {self.process.pid}:
+                            port_owner_verified = True
+                    if not port_owner_verified or not receipt_ready:
+                        previous = None
+                        previous_menu = None
+                        await self._await_with_stop(asyncio.sleep(0.05))
+                        continue
+                elif needs_receipt and not receipt.exists():
                     previous = None
                     previous_menu = None
-                    await self._await_with_stop(asyncio.sleep(0.1))
+                    await self._await_with_stop(asyncio.sleep(0.05))
                     continue
                 try:
                     if self._mode in (HeadlessLaunchMode.RECIPE, HeadlessLaunchMode.CONTINUE_SAVE):

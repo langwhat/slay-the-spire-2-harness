@@ -1,5 +1,6 @@
 using Godot;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Modding;
 using MegaCrit.Sts2.Core.Runs;
@@ -36,6 +37,8 @@ public static class ModEntry
     public static void Initialize()
     {
         GD.Print("[sts2agent] Initializing Slay the Spire 2 agent bridge.");
+        if (ViewerPacing.IsHeadless)
+            PreloadManager.Enabled = false;
         ObservationHub.Initialize();
         SubscribeLifecycle();
         ReplayTimeScalePatch.Configure();

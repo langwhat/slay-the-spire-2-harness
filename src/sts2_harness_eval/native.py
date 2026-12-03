@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from types import TracebackType
+from typing import Self
 from uuid import uuid4
 
 from pydantic import MISSING
@@ -381,9 +383,85 @@ class _CaptureReplay:
 
 
 class NativeRestorer:
-    def __init__(self, launch: NativeLaunch, store: CaseStore) -> None:
+    def __init__(
+        self, launch: NativeLaunch, store: CaseStore, *, warm_standby: bool = False
+    ) -> None:
         self.launch = launch
         self.store = store
+        self._warm_standby = warm_standby
+        self._closed = False
+        self._standby_task: asyncio.Task[OwnedHeadlessInstance] | None = None
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        task = self._standby_task
+        self._standby_task = None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+            with suppress(BaseException):
+                await task
+        if not task.cancelled():
+            with suppress(BaseException):
+                owner = task.result()
+                await asyncio.shield(owner.aclose())
+
+    async def _start_fresh_menu(self, recipe: StandardRunRecipe) -> OwnedHeadlessInstance:
+        owner = OwnedHeadlessInstance(
+            self.launch.options(recipe),
+            mode=HeadlessLaunchMode.FRESH_MENU,
+            development_checkpoints=True,
+            development_replay=self.launch.fast_replay,
+            replay_instant_presentation=self.launch.instant_presentation,
+            replay_time_scale=self.launch.replay_time_scale,
+        )
+        return await owner.__aenter__()
+
+    def _schedule_standby(self, recipe: StandardRunRecipe) -> None:
+        if (
+            not self._warm_standby
+            or self._closed
+            or self.launch.port is not None
+            or self._standby_task is not None
+        ):
+            return
+        self._standby_task = asyncio.create_task(self._start_fresh_menu(recipe))
+
+    @asynccontextmanager
+    async def _fresh_menu_owner(
+        self, recipe: StandardRunRecipe
+    ) -> AsyncGenerator[OwnedHeadlessInstance]:
+        owner: OwnedHeadlessInstance | None = None
+        task = self._standby_task
+        self._standby_task = None
+        if task is not None:
+            try:
+                candidate = await task
+                if candidate.process is not None and candidate.process.returncode is None:
+                    owner = candidate
+                else:
+                    await asyncio.shield(candidate.aclose())
+            except Exception:
+                owner = None
+        if owner is None:
+            owner = await self._start_fresh_menu(recipe)
+        self._schedule_standby(recipe)
+        try:
+            yield owner
+        finally:
+            await asyncio.shield(owner.aclose())
 
     async def capture(
         self, plan: AdmissionPlan, existing: CheckpointRef | None = None
@@ -520,14 +598,7 @@ class NativeRestorer:
         self._recipe(plan, case.checkpoint)
         path = self.store.checkpoint_path(case.checkpoint)
         recipe = self._launch_recipe(plan)
-        async with OwnedHeadlessInstance(
-            self.launch.options(recipe),
-            mode=HeadlessLaunchMode.FRESH_MENU,
-            development_checkpoints=True,
-            development_replay=self.launch.fast_replay,
-            replay_instant_presentation=self.launch.instant_presentation,
-            replay_time_scale=self.launch.replay_time_scale,
-        ) as owner:
+        async with self._fresh_menu_owner(recipe) as owner:
             url = f"http://127.0.0.1:{owner.port}"
             async with ModClient(url) as client, CheckpointClient(url) as checkpoints:
                 proof = await checkpoints.load(path, case.checkpoint.sha256, case.checkpoint.target)

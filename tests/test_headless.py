@@ -303,7 +303,9 @@ def test_headless_ready_requires_the_requested_ascension_and_canonical_seed(
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="The native launcher targets macOS.")
-def test_headless_owns_two_concurrent_children_and_runs_one_session_each(tmp_path: Path) -> None:
+def test_headless_owns_two_concurrent_children_and_runs_one_session_each(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import asyncio
 
     import httpx2 as httpx
@@ -317,6 +319,7 @@ def test_headless_owns_two_concurrent_children_and_runs_one_session_each(tmp_pat
     from sts2_harness.live_session import live_session
     from sts2_harness.llm.client import Llm
 
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     executable, template = game_fixture(tmp_path)
     paths: list[Path] = []
 
@@ -372,6 +375,7 @@ def test_headless_owns_two_concurrent_children_and_runs_one_session_each(tmp_pat
         )
 
     asyncio.run(scenario())
+
     assert len(paths) == 2 and paths[0] != paths[1]
     manifests: list[Manifest] = []
     for archive in paths:
@@ -412,9 +416,7 @@ def test_headless_owns_two_concurrent_children_and_runs_one_session_each(tmp_pat
         )
         assert status["lifecycle"] == "terminal"
         assert not Path(status["user_data_alias"]).exists()
-        assert (
-            archive.parent / "probe-user-data/logs/godot.log"
-        ).read_text() == "probe startup log"
+        assert (archive.parent / "engine/audio/overlay.pck").read_bytes() == b"audio"
         import os
 
         with pytest.raises(ProcessLookupError):
@@ -448,6 +450,7 @@ def test_explicit_port_conflict_preserves_the_other_listener_and_cleans_alias(
                     pytest.fail("An occupied listener must not be adopted.")
 
         asyncio.run(scenario())
+
         assert other.fileno() >= 0
     assert not directory.exists()
     assert not (tmp_path / "runs").exists()
@@ -560,5 +563,36 @@ def test_headless_writes_default_and_custom_max_fps_and_rejects_nonpositive(
                 ):
                     pytest.fail("Non-positive max_fps must be rejected.")
             assert not bad_dir.exists()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The native launcher targets macOS.")
+def test_headless_caches_audio_overlay_and_skips_repeat_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from sts2_harness.headless import HeadlessOptions, OwnedHeadlessInstance, StandardRunRecipe
+    from sts2_harness.journal import StandardCharacter
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    executable, template = game_fixture(tmp_path)
+    recipe = StandardRunRecipe(character=StandardCharacter.IRONCLAD)
+
+    async def scenario() -> None:
+        first_dir = tmp_path / "first"
+        async with OwnedHeadlessInstance(
+            HeadlessOptions(executable, template, tmp_path / "runs", first_dir, recipe=recipe)
+        ):
+            assert (first_dir / "probe-user-data/logs/godot.log").read_text() == "probe startup log"
+            assert (first_dir / "engine/audio/overlay.pck").read_bytes() == b"audio"
+
+        second_dir = tmp_path / "second"
+        async with OwnedHeadlessInstance(
+            HeadlessOptions(executable, template, tmp_path / "runs", second_dir, recipe=recipe)
+        ):
+            assert not (second_dir / "probe-user-data").exists()
+            assert (second_dir / "engine/audio/overlay.pck").read_bytes() == b"audio"
 
     asyncio.run(scenario())

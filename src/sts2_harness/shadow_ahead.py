@@ -103,6 +103,15 @@ class ShadowSpawner(Protocol):
     async def spawn_continue_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None: ...
 
 
+@dataclass(slots=True)
+class _PendingShadowSpawn:
+    task: asyncio.Task[ShadowHandle | None]
+    mode_label: str
+    allow_unloaded_room: bool
+    target_location: native.Location
+    target_digest: str
+
+
 def _rejected_presentation_route_changed(
     route: native.RouteKey, edges: tuple[native.PresentationEdge, ...], number: int
 ) -> GameReply[Presented]:
@@ -205,6 +214,7 @@ class ShadowAheadGame:
         stop_requested: Callable[[], bool] | None = None,
         transient_settle_seconds: float = 2.5,
         terminal_drain_timeout_seconds: float = _TERMINAL_DRAIN_TIMEOUT_SECONDS,
+        attach_wait_seconds: float = 0.05,
     ) -> None:
         self._gui_client = gui_client
         # Foreground DIRECT_GUI LiveGame (may carry Journal audit); never used by _mirror_task.
@@ -234,10 +244,14 @@ class ShadowAheadGame:
         self._stop_requested = stop_requested
         self._transient_settle_seconds = transient_settle_seconds
         self._terminal_drain_timeout_seconds = terminal_drain_timeout_seconds
+        self._attach_wait_seconds = attach_wait_seconds
 
         self._mode: MirrorMode = MirrorMode.DIRECT_GUI
         self._shadow: ShadowHandle | None = None
         self._corr: MirrorCorrespondence | None = None
+        self._pending_spawn: _PendingShadowSpawn | None = None
+        self._last_activation_ref_map: dict[str, str] = {}
+        self._direct_batch_gui_to_shadow: dict[str, str] | None = None
         self._bootstrap_supported: bool = True
         self._gui_long_poll_supported: bool = True
         self._attempted_frontiers: set[str] = set()
@@ -662,6 +676,7 @@ class ShadowAheadGame:
         return "present_unconfirmed"
 
     async def admit(self) -> GameReply[Admitted]:
+        self._direct_batch_gui_to_shadow = None
         if self._gui_ended:
             loc = self._gui_ended_location
             await self._close_shadow()
@@ -809,8 +824,7 @@ class ShadowAheadGame:
             return GameReply[Inspected](
                 outcome=ReadFailure(
                     message=(
-                        "Shadow worker closed during inspect; "
-                        "re-read state from foreground GUI."
+                        "Shadow worker closed during inspect; re-read state from foreground GUI."
                     )
                 )
             )
@@ -866,7 +880,35 @@ class ShadowAheadGame:
             if self._last_admitted_in_shadow:
                 self._synthetic_counter += 1
                 return _rejected_route_changed(route, step, self._synthetic_counter)
-            return await self._gui.settle(route, step)
+            if self._pending_spawn is not None:
+                if self._pending_spawn.task.done():
+                    gui_obs = await self._read_gui_observation()
+                    if gui_obs is not None:
+                        await self._harvest_pending_spawn(gui_obs)
+                    else:
+                        await self._cancel_pending_spawn()
+                else:
+                    await self._cancel_pending_spawn()
+            if not self._is_direct_gui():
+                gui_to_shadow = {
+                    gui_ref: shadow_ref
+                    for shadow_ref, gui_ref in self._last_activation_ref_map.items()
+                }
+                translated = translate_step(step, gui_to_shadow)
+                if translated is None:
+                    await self._fallback_to_direct_gui("direct_batch_ref_translation_failed")
+                    return await self._gui.settle(route, step)
+                self._direct_batch_gui_to_shadow = gui_to_shadow
+                step = translated
+            else:
+                return await self._gui.settle(route, step)
+        elif self._direct_batch_gui_to_shadow is not None:
+            translated = translate_step(step, self._direct_batch_gui_to_shadow)
+            if translated is None:
+                await self._fallback_to_direct_gui("direct_batch_followup_ref_translation_failed")
+                self._synthetic_counter += 1
+                return _rejected_route_changed(route, step, self._synthetic_counter)
+            step = translated
 
         # Always run the live GUI gate on the first step of EVERY batch (including Batch 1)
         # so an idle pause right after admit() cannot let a Shadow action slip through.
@@ -1066,14 +1108,29 @@ class ShadowAheadGame:
         ):
             return
 
+        # First harvest or prune any background shadow spawn already in flight.
+        if self._pending_spawn is not None:
+            if self._pending_spawn.task.done():
+                await self._harvest_pending_spawn(gui_obs)
+                if self.mode is MirrorMode.SHADOW_AHEAD:
+                    return
+            elif (
+                gui_obs.location == self._pending_spawn.target_location
+                and canonical_digest(gui_obs) == self._pending_spawn.target_digest
+            ):
+                return
+            else:
+                await self._cancel_pending_spawn()
+
         # Mode A: Act 1 opening standard run (seed + read-only profile copy, no current_run.save).
         if self._can_mode_a_bootstrap(bootstrap, gui_obs):
             self._attempted_frontiers.add("mode_a_opening")
-            handle = await self._spawner.spawn_new_run(bootstrap)
-            if handle is not None:
-                await self._activate_shadow_if_matched(
-                    handle, gui_obs, allow_unloaded_room=False, mode_label="new_run"
-                )
+            await self._start_shadow_spawn(
+                self._spawner.spawn_new_run(bootstrap),
+                gui_obs,
+                allow_unloaded_room=False,
+                mode_label="new_run",
+            )
             return
 
         # Mode B: Fresh Room Entry read-only current_run.save continue (mid-run attach or resync).
@@ -1081,19 +1138,78 @@ class ShadowAheadGame:
             room_key = f"room:{bootstrap.act}:{bootstrap.floor}"
             if room_key in self._attempted_frontiers:
                 return
-            handle = await self._spawner.spawn_continue_run(bootstrap)
-            if handle is not None:
-                self._attempted_frontiers.add(room_key)
-                await self._activate_shadow_if_matched(
-                    handle, gui_obs, allow_unloaded_room=True, mode_label="room_entry"
-                )
-            elif (
-                bootstrap.profile_files.current_run_save_path is not None
-                and is_fresh_room_entry_run_save(
-                    Path(bootstrap.profile_files.current_run_save_path)
-                )
-            ):
-                self._attempted_frontiers.add(room_key)
+            self._attempted_frontiers.add(room_key)
+            await self._start_shadow_spawn(
+                self._spawner.spawn_continue_run(bootstrap),
+                gui_obs,
+                allow_unloaded_room=True,
+                mode_label="room_entry",
+            )
+
+    async def _start_shadow_spawn(
+        self,
+        coro: Awaitable[ShadowHandle | None],
+        gui_obs: native.Observation,
+        *,
+        allow_unloaded_room: bool,
+        mode_label: str,
+    ) -> None:
+        task: asyncio.Task[ShadowHandle | None] = asyncio.create_task(self._await_spawn(coro))
+        self._pending_spawn = _PendingShadowSpawn(
+            task=task,
+            mode_label=mode_label,
+            allow_unloaded_room=allow_unloaded_room,
+            target_location=gui_obs.location,
+            target_digest=canonical_digest(gui_obs),
+        )
+        if self._attach_wait_seconds > 0:
+            await asyncio.wait((task,), timeout=self._attach_wait_seconds)
+        if task.done():
+            await self._harvest_pending_spawn(gui_obs)
+
+    @staticmethod
+    async def _await_spawn(coro: Awaitable[ShadowHandle | None]) -> ShadowHandle | None:
+        return await coro
+
+    async def _harvest_pending_spawn(self, gui_obs: native.Observation) -> None:
+        pending = self._pending_spawn
+        self._pending_spawn = None
+        if pending is None:
+            return
+        try:
+            handle = pending.task.result()
+        except BaseException:
+            return
+        if handle is None:
+            return
+        if (
+            gui_obs.location != pending.target_location
+            or canonical_digest(gui_obs) != pending.target_digest
+        ):
+            await asyncio.shield(handle.aclose())
+            return
+        await self._activate_shadow_if_matched(
+            handle,
+            gui_obs,
+            allow_unloaded_room=pending.allow_unloaded_room,
+            mode_label=pending.mode_label,
+        )
+
+    async def _cancel_pending_spawn(self) -> None:
+        pending = self._pending_spawn
+        self._pending_spawn = None
+        if pending is None:
+            return
+        task = pending.task
+        if not task.done():
+            task.cancel()
+            with suppress(BaseException):
+                await task
+        if not task.cancelled():
+            with suppress(BaseException):
+                handle = task.result()
+                if handle is not None:
+                    await asyncio.shield(handle.aclose())
 
     async def _activate_shadow_if_matched(
         self,
@@ -1125,6 +1241,7 @@ class ShadowAheadGame:
 
             self._shadow = handle
             self._corr = corr
+            self._last_activation_ref_map = dict(match.ref_map)
             self._mode = MirrorMode.SHADOW_AHEAD
             self._diverged_reason = None
             self._gui_ended = False
@@ -1160,9 +1277,7 @@ class ShadowAheadGame:
 
             self._mirror_task = asyncio.create_task(self._mirror_loop())
             if self._diagnostics is not None:
-                self._diagnostics.emit(
-                    Event(event=EventKind.SHADOW_ATTACHED, result=mode_label)
-                )
+                self._diagnostics.emit(Event(event=EventKind.SHADOW_ATTACHED, result=mode_label))
             return True
         except BaseException:
             if self._shadow is not handle:
@@ -1252,9 +1367,7 @@ class ShadowAheadGame:
                     return
 
                 if not any(queued.batch_id == item.batch_id for queued in self._pending_items):
-                    self._gui_completed_batch_id = max(
-                        self._gui_completed_batch_id, item.batch_id
-                    )
+                    self._gui_completed_batch_id = max(self._gui_completed_batch_id, item.batch_id)
 
                 if not self._pending_items:
                     self._gui_idle.set()
@@ -1382,9 +1495,7 @@ class ShadowAheadGame:
             return None
         return state_reply.observation
 
-    async def _execute_mirrored_step(
-        self, item: QueuedStep, gui_obs: native.Observation
-    ) -> bool:
+    async def _execute_mirrored_step(self, item: QueuedStep, gui_obs: native.Observation) -> bool:
         """Execute one mirrored step on GUI. Returns True if step must be re-queued after Pause."""
         assert self._corr is not None
         if is_already_preview_opened_reward(item, gui_obs, self._corr):
@@ -1637,8 +1748,7 @@ class ShadowAheadGame:
                     return _rejected_route_changed(route, step, self._synthetic_counter)
                 if (
                     gui_status.presentation is not None
-                    and gui_status.presentation.phase
-                    is native.PresentationPhase.SETTLED_UNVERIFIED
+                    and gui_status.presentation.phase is native.PresentationPhase.SETTLED_UNVERIFIED
                 ):
                     await self._fallback_to_direct_gui("present_gate_locked")
                     self._synthetic_counter += 1
@@ -1863,6 +1973,7 @@ class ShadowAheadGame:
         shadow = self._shadow
         self._shadow = None
         try:
+            await self._cancel_pending_spawn()
             await self._cancel_shadow_preview_task()
             if task is not None and not task.done():
                 task.cancel()
@@ -1884,6 +1995,8 @@ class ShadowAheadGame:
             self._last_settled_step = None
             self._unloaded_room_shadow_node_id = None
             self._corr = None
+            self._last_activation_ref_map.clear()
+            self._direct_batch_gui_to_shadow = None
             self._shadow_to_virtual_node.clear()
             self._virtual_to_shadow_node.clear()
             self._last_gui_location = None
@@ -2083,9 +2196,7 @@ class ShadowAheadGame:
                 result = result.model_copy(
                     update={"observation": self._virtualize_observation(result.observation)}
                 )
-            return GameReply[Inspected](
-                outcome=Inspected(result=result), observations=observations
-            )
+            return GameReply[Inspected](outcome=Inspected(result=result), observations=observations)
         return GameReply[Inspected](
             outcome=self._virtualize_failure(reply.outcome), observations=observations
         )

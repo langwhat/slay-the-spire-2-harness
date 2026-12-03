@@ -555,29 +555,59 @@ def test_shadow_ahead_overlap1_pipelining_ref_translation_and_foreground_hooks(
     async def scenario() -> None:
         # Shadow uses interaction:1:1 -> interaction:2:1; GUI uses shifted ordinals 1:4 -> 2:9.
         sh_obs1 = _make_run_obs(
-            instance_id="sh-1", run_id="run-s", node_id="n1", seq=1, floor=0,
-            action_ref="interaction:1:1", relic_ref="relic:1:2",
+            instance_id="sh-1",
+            run_id="run-s",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+            relic_ref="relic:1:2",
         )
         sh_obs2 = _make_run_obs(
-            instance_id="sh-1", run_id="run-s", node_id="n2", seq=2, floor=1,
-            action_ref="interaction:2:1", relic_ref="relic:1:2",
+            instance_id="sh-1",
+            run_id="run-s",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:1",
+            relic_ref="relic:1:2",
         )
         sh_obs3 = _make_run_obs(
-            instance_id="sh-1", run_id="run-s", node_id="n3", seq=3, floor=2,
-            action_ref="interaction:3:1", relic_ref="relic:1:2",
+            instance_id="sh-1",
+            run_id="run-s",
+            node_id="n3",
+            seq=3,
+            floor=2,
+            action_ref="interaction:3:1",
+            relic_ref="relic:1:2",
         )
 
         gui_obs1 = _make_run_obs(
-            instance_id="gui-1", run_id="run-g", node_id="g-n1", seq=1, floor=0,
-            action_ref="interaction:1:4", relic_ref="relic:1:8",
+            instance_id="gui-1",
+            run_id="run-g",
+            node_id="g-n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:4",
+            relic_ref="relic:1:8",
         )
         gui_obs2 = _make_run_obs(
-            instance_id="gui-1", run_id="run-g", node_id="g-n2", seq=2, floor=1,
-            action_ref="interaction:2:9", relic_ref="relic:1:8",
+            instance_id="gui-1",
+            run_id="run-g",
+            node_id="g-n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:9",
+            relic_ref="relic:1:8",
         )
         gui_obs3 = _make_run_obs(
-            instance_id="gui-1", run_id="run-g", node_id="g-n3", seq=3, floor=2,
-            action_ref="interaction:3:5", relic_ref="relic:1:8",
+            instance_id="gui-1",
+            run_id="run-g",
+            node_id="g-n3",
+            seq=3,
+            floor=2,
+            action_ref="interaction:3:5",
+            relic_ref="relic:1:8",
         )
 
         gui_gate = asyncio.Event()
@@ -728,9 +758,7 @@ def test_shadow_ahead_falls_back_to_direct_gui_on_canonical_digest_mismatch(
         async with ModClient(
             "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
         ) as gui_client:
-            gui_live = LiveGame(
-                gui_client, namespace="gui", game_instance_id="gui", run_id="rg"
-            )
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
             game = ShadowAheadGame(
                 gui_client,
                 gui_live,
@@ -850,9 +878,7 @@ def test_shadow_ahead_pause_resume_clean_and_manual_click_resync_at_room_entry(
         async with ModClient(
             "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
         ) as gui_client:
-            gui_live = LiveGame(
-                gui_client, namespace="gui", game_instance_id="gui", run_id="rg"
-            )
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
             game = ShadowAheadGame(
                 gui_client,
                 gui_live,
@@ -980,9 +1006,7 @@ def test_shadow_ahead_drains_gui_until_terminal_and_handles_previewed_card_rewar
         async with ModClient(
             "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
         ) as gui_client:
-            gui_live = LiveGame(
-                gui_client, namespace="gui", game_instance_id="gui", run_id="rg"
-            )
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
             game = ShadowAheadGame(
                 gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
             )
@@ -1207,13 +1231,23 @@ def test_live_session_with_recorded_game_journal_and_shadow_ahead(tmp_path: Path
 
     async def scenario() -> None:
         sh1 = _make_run_obs(
-            instance_id="sh", run_id="rs", node_id="n1", seq=1, floor=0,
-            action_ref="interaction:1:1", relic_ref="relic:1:2",
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+            relic_ref="relic:1:2",
         )
         sh2 = terminal(sh1)
         gui1 = _make_run_obs(
-            instance_id="gui", run_id="rg", node_id="g1", seq=1, floor=0,
-            action_ref="interaction:1:6", relic_ref="relic:1:9",
+            instance_id="gui",
+            run_id="rg",
+            node_id="g1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:6",
+            relic_ref="relic:1:9",
         )
         gui2 = terminal(gui1)
 
@@ -1422,12 +1456,22 @@ def test_opening_node_fallback_never_forwards_untranslated_shadow_refs() -> None
 
     async def scenario() -> None:
         sh1 = _make_run_obs(
-            instance_id="sh", run_id="rs", node_id="n1", seq=1, floor=0,
-            action_ref="interaction:1:1", relic_ref="relic:1:2",
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+            relic_ref="relic:1:2",
         )
         gui1 = _make_run_obs(
-            instance_id="gui", run_id="rg", node_id="n1", seq=1, floor=0,
-            action_ref="interaction:1:9", relic_ref="relic:1:8",
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:9",
+            relic_ref="relic:1:8",
         )
         gui_server = _FakeModServer(
             [gui1],
@@ -1622,14 +1666,22 @@ def test_bundle_members_ref_translation_transient_enabled_and_strict_preview_sho
 
     # BundleEntry.members must translate shifted card refs cleanly.
     sh = _make_run_obs(
-        instance_id="sh", run_id="rs", node_id="n1",
-        action_ref="interaction:1:1", relic_ref="relic:1:2",
-        offer_ref="offer:1:1", card_refs=["card:1:1", "card:1:2"],
+        instance_id="sh",
+        run_id="rs",
+        node_id="n1",
+        action_ref="interaction:1:1",
+        relic_ref="relic:1:2",
+        offer_ref="offer:1:1",
+        card_refs=["card:1:1", "card:1:2"],
     )
     gui = _make_run_obs(
-        instance_id="gui", run_id="rg", node_id="n1",
-        action_ref="interaction:1:5", relic_ref="relic:1:6",
-        offer_ref="offer:1:7", card_refs=["card:1:10", "card:1:11"],
+        instance_id="gui",
+        run_id="rg",
+        node_id="n1",
+        action_ref="interaction:1:5",
+        relic_ref="relic:1:6",
+        offer_ref="offer:1:7",
+        card_refs=["card:1:10", "card:1:11"],
     )
     sh_data = json.loads(sh.to_json())
     gui_data = json.loads(gui.to_json())
@@ -1653,15 +1705,25 @@ def test_bundle_members_ref_translation_transient_enabled_and_strict_preview_sho
 
     # Strict preview shortcut must NOT skip when GUI has a different offer ref open!
     gui_wrong_offer_open = _make_run_obs(
-        instance_id="gui", run_id="rg", node_id="n1", screen="rewards",
-        action_ref="interaction:1:5", relic_ref="relic:1:6",
-        offer_ref="offer:1:99", card_refs=["card:1:10", "card:1:11"],
+        instance_id="gui",
+        run_id="rg",
+        node_id="n1",
+        screen="rewards",
+        action_ref="interaction:1:5",
+        relic_ref="relic:1:6",
+        offer_ref="offer:1:99",
+        card_refs=["card:1:10", "card:1:11"],
         selection_candidates=["card:1:10", "card:1:11"],
     )
     sh_closed = _make_run_obs(
-        instance_id="sh", run_id="rs", node_id="n1", screen="rewards",
-        action_ref="interaction:1:1", relic_ref="relic:1:2",
-        offer_ref="offer:1:1", card_refs=["card:1:1", "card:1:2"],
+        instance_id="sh",
+        run_id="rs",
+        node_id="n1",
+        screen="rewards",
+        action_ref="interaction:1:1",
+        relic_ref="relic:1:2",
+        offer_ref="offer:1:1",
+        card_refs=["card:1:1", "card:1:2"],
     )
     queued = QueuedStep(
         batch_id=1,
@@ -2808,9 +2870,7 @@ def test_f8_shadow_inspect_catalog_unavailable_fallback_and_direct_inspect_guard
             return await base_sh.handle(request)
 
         # Part A: Shadow inspect READ_UNAVAILABLE triggers fallback & guards ref-scoped inspect!
-        sh_client1 = ModClient(
-            "http://sh.test", transport=httpx.MockTransport(sh_unavail_handler)
-        )
+        sh_client1 = ModClient("http://sh.test", transport=httpx.MockTransport(sh_unavail_handler))
         sh_live1 = LiveGame(sh_client1, namespace="sh1", game_instance_id="sh", run_id="rs")
 
         class _UnavailHandle:
@@ -2865,9 +2925,7 @@ def test_f8_shadow_inspect_catalog_unavailable_fallback_and_direct_inspect_guard
                 await game.aclose()
 
         # Part B: Shadow catalog CATALOG_UNAVAILABLE triggers fallback and retries on GUI!
-        sh_client2 = ModClient(
-            "http://sh.test", transport=httpx.MockTransport(sh_unavail_handler)
-        )
+        sh_client2 = ModClient("http://sh.test", transport=httpx.MockTransport(sh_unavail_handler))
         sh_live2 = LiveGame(sh_client2, namespace="sh2", game_instance_id="sh", run_id="rs")
         h2 = _UnavailHandle(sh_client2, sh_live2)
         spawner2 = _FakeSpawner(new_run_handles=[cast(_FakeShadowHandle, h2)])
@@ -2884,9 +2942,7 @@ def test_f8_shadow_inspect_catalog_unavailable_fallback_and_direct_inspect_guard
                 assert game.mode is MirrorMode.SHADOW_AHEAD
 
                 cat_reply = await game.catalog(
-                    native.LookupQuery(
-                        mode=native.CatalogMode.LOOKUP, ids=("CARD.STRIKE_SILENT",)
-                    )
+                    native.LookupQuery(mode=native.CatalogMode.LOOKUP, ids=("CARD.STRIKE_SILENT",))
                 )
                 assert isinstance(cat_reply.outcome, Cataloged)
                 assert isinstance(cat_reply.outcome.result, native.CatalogCompleted)
@@ -3605,6 +3661,190 @@ def test_p1_mode_b_skips_stale_pre_finished_room_save_without_consuming_floor(
                 assert unwrap(await game.admit()).allowed
                 assert game.mode is MirrorMode.SHADOW_AHEAD
                 assert len(spawner.continue_calls) == 1
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_async_shadow_attach_returns_immediately_and_activates_on_settle() -> None:
+    async def scenario() -> None:
+        gui_obs1 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=1,
+            screen="event",
+            action_ref="action:1:10",
+        )
+        gui_obs2 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            screen="map",
+            action_ref="action:2:20",
+        )
+        sh_obs1 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="sn1",
+            seq=1,
+            floor=1,
+            screen="event",
+            action_ref="action:1:99",
+        )
+        sh_obs2 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="sn2",
+            seq=2,
+            floor=1,
+            screen="map",
+            action_ref="action:2:88",
+        )
+        gui_server = _FakeModServer(
+            [gui_obs1, gui_obs2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=1),
+        )
+        sh_server = _FakeModServer([sh_obs1, sh_obs2])
+        sh_handle = _FakeShadowHandle(sh_server)
+        release_spawn = asyncio.Event()
+
+        class SlowSpawner:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def spawn_new_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None:
+                self.calls += 1
+                await release_spawn.wait()
+                return sh_handle
+
+            async def spawn_continue_run(
+                self, bootstrap: native.RunBootstrap
+            ) -> ShadowHandle | None:
+                return None
+
+        spawner = SlowSpawner()
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui",
+                gui_run_id="rg",
+                attach_wait_seconds=0.01,
+            )
+            try:
+                # 1. admit() returns DIRECT_GUI immediately without blocking on slow spawn!
+                admitted = unwrap(await game.admit())
+                assert admitted.allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert spawner.calls == 1
+
+                # 2. While "LLM thinks", the background shadow spawn finishes.
+                release_spawn.set()
+                await asyncio.sleep(0.02)
+
+                # 3. settle() with GUI ref translates to Shadow ref, activates SHADOW_AHEAD,
+                #    executes on Shadow, and mirrors on GUI!
+                route = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                step = native.Interact(kind=native.StepKind.INTERACT, action="action:1:10")
+                settled = unwrap(await game.settle(route, step))
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                assert len(sh_server.actions) == 1
+                assert isinstance(sh_server.actions[0].step, native.Interact)
+                assert sh_server.actions[0].step.action == "action:1:99"
+                # Wait briefly for mirror worker to replay on GUI with GUI ref.
+                await asyncio.sleep(0.05)
+                assert len(gui_server.actions) == 1
+                assert isinstance(gui_server.actions[0].step, native.Interact)
+                assert gui_server.actions[0].step.action == "action:1:10"
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_async_shadow_attach_cancels_pending_spawn_when_settle_arrives_first() -> None:
+    async def scenario() -> None:
+        gui_obs1 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=1,
+            screen="event",
+            action_ref="action:1:10",
+        )
+        gui_obs2 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            screen="map",
+            action_ref="action:2:20",
+        )
+        gui_server = _FakeModServer(
+            [gui_obs1, gui_obs2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=1),
+        )
+        cancelled = False
+
+        class HangingSpawner:
+            async def spawn_new_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None:
+                nonlocal cancelled
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    cancelled = True
+                    raise
+                return None
+
+            async def spawn_continue_run(
+                self, bootstrap: native.RunBootstrap
+            ) -> ShadowHandle | None:
+                return None
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                HangingSpawner(),
+                gui_instance_id="gui",
+                gui_run_id="rg",
+                attach_wait_seconds=0.01,
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                route = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                step = native.Interact(kind=native.StepKind.INTERACT, action="action:1:10")
+                settled = unwrap(await game.settle(route, step))
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert cancelled
+                assert len(gui_server.actions) == 1
             finally:
                 await game.aclose()
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import httpx2 as httpx
 import pytest
@@ -283,5 +284,58 @@ def test_laboratory_error_reply_decodes_cleanly() -> None:
         assert reply.error is not None
         assert reply.error.code is LaboratoryErrorCode.INVALID_RECIPE
         assert isinstance(CheckpointUncertain(reply.error.message), CheckpointUncertain)
+
+    asyncio.run(scenario())
+
+
+def test_native_restorer_warm_standby_prewarms_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sts2_harness.headless import StandardRunRecipe
+    from sts2_harness_eval.cases import CaseStore
+    from sts2_harness_eval.native import NativeLaunch, NativeRestorer
+
+    class _FakeProcess:
+        returncode: int | None = None
+
+    class _FakeOwner:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.process = _FakeProcess()
+            self.closed = False
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    created: list[_FakeOwner] = []
+
+    async def fake_start(self: NativeRestorer, recipe: StandardRunRecipe) -> object:
+        owner = _FakeOwner(len(created) + 1)
+        created.append(owner)
+        return owner
+
+    monkeypatch.setattr(NativeRestorer, "_start_fresh_menu", fake_start)
+
+    async def scenario() -> None:
+        restorer = NativeRestorer(
+            NativeLaunch(tmp_path, tmp_path, tmp_path),
+            CaseStore(tmp_path),
+            warm_standby=True,
+        )
+        recipe = StandardRunRecipe()
+        async with restorer:
+            async with restorer._fresh_menu_owner(recipe) as first:  # pyright: ignore[reportPrivateUsage]
+                assert first is created[0]
+                await asyncio.sleep(0)
+                # Standby #2 already prewarmed while #1 is in use.
+                assert len(created) == 2
+            assert created[0].closed
+            async with restorer._fresh_menu_owner(recipe) as second:  # pyright: ignore[reportPrivateUsage]
+                assert second is created[1]
+                await asyncio.sleep(0)
+                assert len(created) == 3
+            assert created[1].closed
+        # Exiting restorer closes unused standby #3 cleanly.
+        assert created[2].closed
 
     asyncio.run(scenario())
