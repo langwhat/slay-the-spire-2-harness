@@ -13,7 +13,8 @@ public readonly record struct HandTurnEndDamage(
     int Amount,
     bool Unblockable,
     bool Ethereal = false,
-    bool ShouldEtherealTrigger = true);
+    bool ShouldEtherealTrigger = true,
+    int PostEffectExhaustBlock = 0);
 
 public readonly record struct EnemyAttackHit(int DamagePerHit, int Repeats);
 
@@ -46,8 +47,9 @@ public sealed record EndTurnPreviewInput(
     public int PlayerDoomAmount { get; init; }
     public int DisintegrationDamage { get; init; }
 
-    // Stage 5: ShouldTakeExtraTurn
+    // Stage 5: ShouldTakeExtraTurn & poison-cleared combat end
     public bool TakesExtraTurn { get; init; }
+    public bool CombatEndsBeforeEnemyTurn { get; init; }
 
     // Stage 6: Visible enemy attacks & player HP-loss modifiers
     public ImmutableArray<EnemyAttackHit> EnemyAttacks { get; init; } = [];
@@ -144,12 +146,16 @@ public static class EndTurnPreviewCalculator
             {
                 foreach (var cardDamage in input.HandSelfDamages)
                 {
-                    if (cardDamage.Ethereal && cardDamage.ShouldEtherealTrigger)
-                        continue;
-                    if (cardDamage.Amount <= 0 || shadow.PlayerHp <= 0)
-                        continue;
-                    shadow.HandSelfDamage += cardDamage.Amount;
-                    ApplyDamage(ref shadow, cardDamage.Amount, cardDamage.Unblockable, isPoweredAttack: false, input);
+                    if (cardDamage.Amount > 0 && shadow.PlayerHp > 0)
+                    {
+                        shadow.HandSelfDamage += cardDamage.Amount;
+                        ApplyDamage(ref shadow, cardDamage.Amount, cardDamage.Unblockable, isPoweredAttack: false, input);
+                    }
+
+                    // CombatManager.ResolveTurnEndCardEffects exhausts Ethereal HasTurnEndInHandEffect cards
+                    // after OnTurnEndInHand resolves, so Feel No Pain block arrives in hand order after damage.
+                    if (cardDamage.PostEffectExhaustBlock > 0 && shadow.PlayerHp > 0)
+                        shadow.PlayerBlock += cardDamage.PostEffectExhaustBlock;
                 }
             }
 
@@ -175,8 +181,8 @@ public static class EndTurnPreviewCalculator
 
             blockBeforeEnemies = shadow.PlayerBlock;
 
-            // Stage 5 & 6: Extra turn skips enemy turn; otherwise resolve visible enemy AttackIntents in order.
-            if (!input.TakesExtraTurn && !input.EnemyAttacks.IsDefaultOrEmpty)
+            // Stage 5 & 6: Extra turn or enemy-turn-start combat end skips enemy attacks; otherwise resolve visible enemy AttackIntents in order.
+            if (!input.TakesExtraTurn && !input.CombatEndsBeforeEnemyTurn && !input.EnemyAttacks.IsDefaultOrEmpty)
             {
                 foreach (var attack in input.EnemyAttacks)
                 {
@@ -191,8 +197,8 @@ public static class EndTurnPreviewCalculator
                 }
             }
 
-            // Stage 7: Next-turn retained block.
-            retainedBlock = shadow.PlayerHp <= 0
+            // Stage 7: Next-turn retained block (zero when player dies or combat ends before next turn).
+            retainedBlock = (shadow.PlayerHp <= 0 || input.CombatEndsBeforeEnemyTurn)
                 ? 0
                 : input.BlockRetention switch
                 {

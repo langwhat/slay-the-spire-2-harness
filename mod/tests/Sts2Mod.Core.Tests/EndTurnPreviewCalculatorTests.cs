@@ -54,7 +54,6 @@ public sealed class EndTurnPreviewCalculatorTests
             [
                 new HandTurnEndDamage(Amount: 2, Unblockable: false), // Burn
                 new HandTurnEndDamage(Amount: 3, Unblockable: false), // Wither
-                new HandTurnEndDamage(Amount: 4, Unblockable: false, Ethereal: true, ShouldEtherealTrigger: true), // Exhausts before OnTurnEndInHand
             ],
             EnemyAttacks = [new EnemyAttackHit(20, 1)],
         });
@@ -91,6 +90,68 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(23, preview.BlockBeforeEnemies);
         Assert.Equal(11, preview.PlayerHpLoss);
         Assert.Equal(19, preview.PlayerHpAfter);
+        Assert.Equal(false, preview.Lethal);
+    }
+
+    [Fact]
+    public void Stage3_HexedEtherealBurnAndFeelNoPain_DamageResolvesBeforePostEffectExhaustBlock()
+    {
+        // Native CombatManager.DoTurnEnd exhausts non-turn-end Ethereal cards first (EtherealExhaustBlock),
+        // then resolves HasTurnEndInHandEffect cards sequentially and exhausts each Ethereal turn-end card
+        // after its own OnTurnEndInHand effect (PostEffectExhaustBlock).
+        var singleHexedWither = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(20, 80, PlayerBlock: 0)
+        {
+            EtherealExhaustBlock = 0, // no non-turn-end Ethereal card in hand
+            HandSelfDamages =
+            [
+                new HandTurnEndDamage(Amount: 3, Unblockable: false, Ethereal: true, ShouldEtherealTrigger: false, PostEffectExhaustBlock: 3),
+            ],
+            EnemyAttacks = [new EnemyAttackHit(5, 1)],
+        });
+
+        // Hexed Wither (3) hits player BEFORE its own Feel No Pain (3) block arrives -> 3 HP loss, then +3 block -> enemy 5 deals 2 HP loss.
+        Assert.Equal(EndTurnCertainty.Exact, singleHexedWither.Certainty);
+        Assert.Equal(3, singleHexedWither.HandSelfDamage);
+        Assert.Equal(3, singleHexedWither.BlockBeforeEnemies);
+        Assert.Equal(5, singleHexedWither.PlayerHpLoss);
+        Assert.Equal(15, singleHexedWither.PlayerHpAfter);
+        Assert.Equal(false, singleHexedWither.Lethal);
+
+        // Two Hexed Burns (2 dmg each) in hand order: Burn #1 deals 2 HP loss then grants +3 FNP block, which absorbs Burn #2 (2),
+        // then Burn #2 grants +3 FNP block (total 4 block left before enemy).
+        var twoHexedBurns = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(20, 80, PlayerBlock: 0)
+        {
+            HandSelfDamages =
+            [
+                new HandTurnEndDamage(Amount: 2, Unblockable: false, Ethereal: true, ShouldEtherealTrigger: false, PostEffectExhaustBlock: 3),
+                new HandTurnEndDamage(Amount: 2, Unblockable: false, Ethereal: true, ShouldEtherealTrigger: false, PostEffectExhaustBlock: 3),
+            ],
+            EnemyAttacks = [new EnemyAttackHit(4, 1)],
+        });
+
+        Assert.Equal(4, twoHexedBurns.HandSelfDamage);
+        Assert.Equal(4, twoHexedBurns.BlockBeforeEnemies);
+        Assert.Equal(2, twoHexedBurns.PlayerHpLoss);
+        Assert.Equal(18, twoHexedBurns.PlayerHpAfter);
+        Assert.Equal(false, twoHexedBurns.Lethal);
+    }
+
+    [Fact]
+    public void Stage6_CombatEndsBeforeEnemyTurn_SkipsAttacksAndClearsRetainedBlock()
+    {
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(20, 80, PlayerBlock: 12)
+        {
+            CombatEndsBeforeEnemyTurn = true,
+            EnemyAttacks = [new EnemyAttackHit(30, 1)],
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+        });
+
+        Assert.Equal(EndTurnCertainty.Exact, preview.Certainty);
+        Assert.Equal(0, preview.IncomingAttackDamage);
+        Assert.Equal(12, preview.BlockBeforeEnemies);
+        Assert.Equal(0, preview.PlayerHpLoss);
+        Assert.Equal(20, preview.PlayerHpAfter);
+        Assert.Equal(0, preview.RetainedBlock);
         Assert.Equal(false, preview.Lethal);
     }
 

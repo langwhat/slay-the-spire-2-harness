@@ -120,7 +120,7 @@ class DeckStatistics:
             and not {_Keyword.UNPLAYABLE, _Keyword.ETHEREAL}.issubset(words)
         ]
         playable_fixed_costs = [
-            (card_type, cost)
+            (card_type, cost, card.cost.stars)
             for card, card_type, words in zip(cards, card_types, keywords, strict=True)
             if _Keyword.UNPLAYABLE not in words
             and card.playable is not False
@@ -153,11 +153,21 @@ class DeckStatistics:
             "upgradeable": upgradeable,
             "circulating": len(circulating),
             "non_circulating": len(cards) - len(circulating),
-            "zero_cost_playable": sum(1 for _, cost in playable_fixed_costs if cost == 0),
+            "zero_cost_playable": sum(
+                1
+                for _, cost, stars in playable_fixed_costs
+                if cost == 0
+                and (
+                    stars is MISSING
+                    or stars is None
+                    or stars is native.CostSymbol.NONE
+                    or stars == 0
+                )
+            ),
             "high_cost_circulating": sum(1 for cost in fixed_costs if cost >= 2),
             "high_cost_powers": sum(
                 1
-                for card_type, cost in playable_fixed_costs
+                for card_type, cost, _ in playable_fixed_costs
                 if card_type == _CardType.POWER and cost >= 2
             ),
             "added": choices[True],

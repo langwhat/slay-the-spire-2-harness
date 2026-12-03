@@ -91,6 +91,25 @@ def test_current_deck_counts_are_independent_of_battle_history() -> None:
     assert DeckStatistics().view(current)[0] == stats
 
 
+def test_zero_cost_playable_excludes_positive_or_x_star_costs() -> None:
+    current = observation(0, 0, 0, 0)
+    objects = dict(current.objects)
+    for ref, stars in {
+        "c0": native.CostSymbol.NONE,
+        "c1": 0,
+        "c2": 3,
+        "c3": native.CostSymbol.X,
+    }.items():
+        card = objects[ref]
+        assert isinstance(card, native.CardEntry)
+        objects[ref] = card.model_copy(
+            update={"cost": native.ResourceCosts(energy=0, stars=stars)}
+        )
+
+    stats, _ = DeckStatistics().view(current.model_copy(update={"objects": objects}))
+    assert stats["zero_cost_playable"] == 2
+
+
 def test_average_energy_counts_only_playable_circulating_copies_with_fixed_cost() -> None:
     current = observation(1, 1, 3, 8, 8, 8, 8, native.CostSymbol.X, native.CostSymbol.NONE, None)
     objects = dict(current.objects)

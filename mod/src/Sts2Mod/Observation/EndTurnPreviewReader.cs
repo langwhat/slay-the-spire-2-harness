@@ -552,16 +552,23 @@ internal static class EndTurnPreviewReader
         }
 
         // Stage 3b: Hand ethereal exhaust & OnTurnEndInHand cards.
+        // CombatManager.DoTurnEnd first exhausts Ethereal cards WITHOUT HasTurnEndInHandEffect,
+        // then runs OnTurnEndInHand sequentially and exhausts Ethereal turn-end cards afterward.
         var handCards = pcs.Hand.Cards;
         var handCountBeforeEthereal = handCards.Count;
-        var exhaustingCardCount = 0;
+        var preHandEffectExhaustCount = 0;
+        var totalExhaustingCardCount = 0;
         var hasExhaustingSkill = false;
+        var feelNoPainBlockPerCard = feelNoPainPerCard > 0
+            ? ModifyUnpoweredBlock(combat, actor, feelNoPainPerCard)
+            : 0;
         var handDamages = ImmutableArray.CreateBuilder<HandTurnEndDamage>();
 
         if (paelsEyeArmed)
         {
             // PaelsEye.BeforeSideTurnEndEarly exhausts the entire hand before CloakClasp and OnTurnEndInHand.
-            exhaustingCardCount = handCountBeforeEthereal;
+            preHandEffectExhaustCount = handCountBeforeEthereal;
+            totalExhaustingCardCount = handCountBeforeEthereal;
             hasExhaustingSkill = handCards.Any(card => card.Type == CardType.Skill);
         }
         else
@@ -569,10 +576,24 @@ internal static class EndTurnPreviewReader
             foreach (var card in handCards)
             {
                 var isEthereal = card.Keywords.Contains(CardKeyword.Ethereal);
-                var etherealTriggers = isEthereal && Hook.ShouldEtherealTrigger(combat, card);
-                if (etherealTriggers)
+                var hasTurnEndEffect = card.HasTurnEndInHandEffect;
+                var etherealTriggers = !hasTurnEndEffect && isEthereal && Hook.ShouldEtherealTrigger(combat, card);
+                var postEffectExhaustBlock = 0;
+
+                if (hasTurnEndEffect)
                 {
-                    exhaustingCardCount++;
+                    if (isEthereal)
+                    {
+                        totalExhaustingCardCount++;
+                        if (card.Type == CardType.Skill)
+                            hasExhaustingSkill = true;
+                        postEffectExhaustBlock = feelNoPainBlockPerCard;
+                    }
+                }
+                else if (etherealTriggers)
+                {
+                    preHandEffectExhaustCount++;
+                    totalExhaustingCardCount++;
                     if (card.Type == CardType.Skill)
                         hasExhaustingSkill = true;
                 }
@@ -583,34 +604,36 @@ internal static class EndTurnPreviewReader
                         // Auto-play checks Exhaust / Draw piles in ScanActiveModels, not Hand.
                         break;
                     case Burn:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Decay:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 2), Unblockable: false, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Infection:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Toxic:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 5), Unblockable: false, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 5), Unblockable: false, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Wither:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "Damage", 3), Unblockable: false, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case BadLuck:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 13), Unblockable: true, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 13), Unblockable: true, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Beckon:
-                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 6), Unblockable: true, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(ReadDynamicVarInt(card, "HpLoss", 6), Unblockable: true, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Regret:
-                        handDamages.Add(new HandTurnEndDamage(handCountBeforeEthereal, Unblockable: true, isEthereal, etherealTriggers));
+                        handDamages.Add(new HandTurnEndDamage(handCountBeforeEthereal, Unblockable: true, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     case Debt or Doubt or Shame:
+                        if (postEffectExhaustBlock > 0)
+                            handDamages.Add(new HandTurnEndDamage(0, Unblockable: false, isEthereal, etherealTriggers, postEffectExhaustBlock));
                         break;
                     default:
                         var cardType = card.GetType();
-                        if (card.HasTurnEndInHandEffect
+                        if (hasTurnEndEffect
                             || (EndTurnHookRegistry.OverridesAnyAuditedHook(cardType)
                                 && !EndTurnHookRegistry.BenignModels.Contains(cardType)))
                             uncertain.Add($"unmodeled turn-end hand card: {FormatModel(card)}");
@@ -622,9 +645,7 @@ internal static class EndTurnPreviewReader
         var cloakClaspTotalBlock = !paelsEyeArmed && cloakClaspBlockPerCard > 0 && handCountBeforeEthereal > 0
             ? ModifyUnpoweredBlock(combat, actor, cloakClaspBlockPerCard * handCountBeforeEthereal)
             : 0;
-        var etherealExhaustBlock = feelNoPainPerCard > 0 && exhaustingCardCount > 0
-            ? ModifyUnpoweredBlock(combat, actor, feelNoPainPerCard) * exhaustingCardCount
-            : 0;
+        var etherealExhaustBlock = feelNoPainBlockPerCard * preHandEffectExhaustCount;
 
         // Stage 6a: Pre-block & unblocked target redirection (Osty / Wuppy).
         var preBlockTarget = Hook.ModifyPreBlockDamageTarget(combat, actor, 1m, ValueProp.Move, dealer: null);
@@ -696,59 +717,86 @@ internal static class EndTurnPreviewReader
         var enemyHasCoupling = new bool[livingEnemies.Count];
         var anyAttackIntent = false;
         var anySummonIntent = false;
+        var combatEndsBeforeEnemyTurn = false;
 
         if (!takesExtraTurn && !combatEndsInOrbStage)
         {
+            var poisonOutcomes = new PoisonTurnStartOutcome[livingEnemies.Count];
+            var hasPrimaryEnemy = false;
+            var allPrimaryKilledByPoison = true;
+
             for (var i = 0; i < livingEnemies.Count; i++)
             {
                 var enemy = livingEnemies[i];
-                var nextMove = enemy.Monster?.NextMove;
-                if (nextMove is null)
-                {
-                    uncertain.Add($"{FormatCreature(enemy)} next move unavailable");
-                    continue;
-                }
+                var effectiveHp = ReferenceEquals(enemy, singleLightningTarget) && !lightningTargetUncertain
+                    ? singleTargetHp
+                    : enemy.CurrentHp;
+                poisonOutcomes[i] = TryEvaluatePoisonBeforeEnemyTurn(run, combat, enemy, effectiveHp);
+                if (poisonOutcomes[i] == PoisonTurnStartOutcome.Uncertain)
+                    uncertain.Add($"{FormatModelType(typeof(PoisonPower))} may alter or kill {FormatCreature(enemy)} before enemy intents resolve");
 
-                var hasAttackOrUnknown = false;
-                foreach (var intent in nextMove.Intents)
+                if (enemy.IsPrimaryEnemy)
                 {
-                    if (intent.IntentType is IntentType.Hidden or IntentType.Unknown)
+                    hasPrimaryEnemy = true;
+                    if (poisonOutcomes[i] != PoisonTurnStartOutcome.GuaranteedKill)
+                        allPrimaryKilledByPoison = false;
+                }
+            }
+
+            if (hasPrimaryEnemy && allPrimaryKilledByPoison)
+            {
+                // CreatureCmd.Kill sweeps remaining secondary enemies when the last primary enemy dies.
+                combatEndsBeforeEnemyTurn = true;
+            }
+            else
+            {
+                for (var i = 0; i < livingEnemies.Count; i++)
+                {
+                    if (poisonOutcomes[i] == PoisonTurnStartOutcome.GuaranteedKill)
+                        continue;
+
+                    var enemy = livingEnemies[i];
+                    var nextMove = enemy.Monster?.NextMove;
+                    if (nextMove is null)
                     {
-                        uncertain.Add("hidden or unknown enemy intent");
-                        hasAttackOrUnknown = true;
+                        uncertain.Add($"{FormatCreature(enemy)} next move unavailable");
                         continue;
                     }
-                    if (intent.IntentType == IntentType.DeathBlow)
+
+                    foreach (var intent in nextMove.Intents)
                     {
-                        uncertain.Add($"{FormatCreature(enemy)} deathblow intent");
-                        hasAttackOrUnknown = true;
-                    }
-                    if (intent is AttackIntent attack)
-                    {
-                        anyAttackIntent = true;
-                        enemyHasAttack[i] = true;
-                        hasAttackOrUnknown = true;
-                        try
+                        if (intent.IntentType is IntentType.Hidden or IntentType.Unknown)
                         {
-                            var singleDamage = attack.GetSingleDamage(targets, enemy);
-                            enemyAttacks.Add(new EnemyAttackHit(singleDamage, attack.Repeats));
+                            uncertain.Add("hidden or unknown enemy intent");
+                            continue;
                         }
-                        catch (Exception)
+                        if (intent.IntentType == IntentType.DeathBlow)
                         {
-                            uncertain.Add($"failed to compute attack damage for {FormatCreature(enemy)}");
+                            uncertain.Add($"{FormatCreature(enemy)} deathblow intent");
                         }
-                        continue;
-                    }
-                    if (intent.IntentType is IntentType.Buff or IntentType.Debuff or IntentType.DebuffStrong or IntentType.Summon)
-                    {
-                        enemyHasCoupling[i] = true;
-                        if (intent.IntentType == IntentType.Summon)
-                            anySummonIntent = true;
+                        if (intent is AttackIntent attack)
+                        {
+                            anyAttackIntent = true;
+                            enemyHasAttack[i] = true;
+                            try
+                            {
+                                var singleDamage = attack.GetSingleDamage(targets, enemy);
+                                enemyAttacks.Add(new EnemyAttackHit(singleDamage, attack.Repeats));
+                            }
+                            catch (Exception)
+                            {
+                                uncertain.Add($"failed to compute attack damage for {FormatCreature(enemy)}");
+                            }
+                            continue;
+                        }
+                        if (intent.IntentType is IntentType.Buff or IntentType.Debuff or IntentType.DebuffStrong or IntentType.Summon)
+                        {
+                            enemyHasCoupling[i] = true;
+                            if (intent.IntentType == IntentType.Summon)
+                                anySummonIntent = true;
+                        }
                     }
                 }
-
-                if (hasAttackOrUnknown && enemy.Powers.Any(p => p is PoisonPower && p.Amount > 0))
-                    uncertain.Add($"{FormatModelType(typeof(PoisonPower))} may kill an attacking enemy before its turn");
             }
         }
 
@@ -801,20 +849,20 @@ internal static class EndTurnPreviewReader
 
         // Scan all active combat hook listeners for uncertain or unmodeled end-of-turn/damage hooks.
         var hasPlayerSelfDamage = !combatEndsInOrbStage
-            && (handDamages.Count > 0 || constrictDamage > 0 || disintegrationDamage > 0);
+            && (handDamages.Any(d => d.Amount > 0) || constrictDamage > 0 || disintegrationDamage > 0);
         var hasEndTurnBlockGain = (actor.Block == 0 && (orichalcumBlock > 0 || fakeOrichalcumBlock > 0))
             || platingBlock > 0
             || cloakClaspTotalBlock > 0
             || rippleBasinBlock > 0
             || frostOrbTotalBlock > 0
-            || (!combatEndsInOrbStage && etherealExhaustBlock > 0);
+            || (!combatEndsInOrbStage && (etherealExhaustBlock > 0 || (feelNoPainBlockPerCard > 0 && totalExhaustingCardCount > 0)));
         ScanActiveModels(
             combat,
             actor,
             livingEnemies.Count > 0,
             anyAttackIntent && !takesExtraTurn && !combatEndsInOrbStage,
             hasFrostOrb,
-            !combatEndsInOrbStage && exhaustingCardCount > 0,
+            !combatEndsInOrbStage && totalExhaustingCardCount > 0,
             !combatEndsInOrbStage && hasExhaustingSkill,
             hasPlayerSelfDamage,
             hasEndTurnBlockGain,
@@ -841,6 +889,7 @@ internal static class EndTurnPreviewReader
             PlayerDoomAmount = playerDoomAmount,
             DisintegrationDamage = disintegrationDamage,
             TakesExtraTurn = takesExtraTurn,
+            CombatEndsBeforeEnemyTurn = combatEndsBeforeEnemyTurn,
             EnemyAttacks = enemyAttacks.ToImmutable(),
             HasIntangible = hasIntangible,
             SlipperyStacks = slipperyStacks,
@@ -1027,6 +1076,94 @@ internal static class EndTurnPreviewReader
                 uncertain.Add($"{FormatModel(model)} end-of-turn/damage effect");
                 break;
         }
+    }
+
+    private enum PoisonTurnStartOutcome
+    {
+        NoPoison,
+        GuaranteedSurvives,
+        GuaranteedKill,
+        Uncertain,
+    }
+
+    private static readonly ImmutableHashSet<string> GlobalDeathReactionHooks =
+    [
+        "BeforeDeath",
+        "AfterDeath",
+        "ShouldDie",
+        "ShouldDieLate",
+        "ShouldStopCombatFromEnding",
+    ];
+
+    private static PoisonTurnStartOutcome TryEvaluatePoisonBeforeEnemyTurn(
+        RunState run,
+        CombatState combat,
+        Creature enemy,
+        int effectiveEnemyHp)
+    {
+        var poison = enemy.Powers.OfType<PoisonPower>().FirstOrDefault(p => p.Amount > 0);
+        if (poison is null)
+            return PoisonTurnStartOutcome.NoPoison;
+
+        if (enemy.Monster is { } monster && OverridesAnyHook(monster.GetType(), EnemyLightningReactionHooks))
+            return PoisonTurnStartOutcome.Uncertain;
+
+        foreach (var power in enemy.Powers)
+        {
+            if (ReferenceEquals(power, poison))
+                continue;
+            if (OverridesAnyHook(power.GetType(), EnemyLightningReactionHooks))
+                return PoisonTurnStartOutcome.Uncertain;
+        }
+
+        const ValueProp poisonProps = ValueProp.Unblockable | ValueProp.Unpowered;
+        var preBlockTarget = Hook.ModifyPreBlockDamageTarget(combat, enemy, poison.Amount, poisonProps, dealer: null);
+        if (preBlockTarget is not null && !ReferenceEquals(preBlockTarget, enemy))
+            return PoisonTurnStartOutcome.Uncertain;
+
+        var unblockedTarget = Hook.ModifyUnblockedDamageTarget(combat, enemy, poison.Amount, poisonProps, dealer: null);
+        if (unblockedTarget is not null && !ReferenceEquals(unblockedTarget, enemy))
+            return PoisonTurnStartOutcome.Uncertain;
+
+        _ = Hook.ModifyHpLost(
+            run,
+            combat,
+            enemy,
+            poison.Amount,
+            poisonProps,
+            dealer: null,
+            cardSource: null,
+            HpLossHookPhase.All,
+            out var hpLostModifiers);
+        if (hpLostModifiers.Any())
+            return PoisonTurnStartOutcome.Uncertain;
+
+        int poisonDamage;
+        try
+        {
+            poisonDamage = poison.CalculateTotalDamageNextTurn();
+        }
+        catch (Exception)
+        {
+            return PoisonTurnStartOutcome.Uncertain;
+        }
+
+        if (poisonDamage < effectiveEnemyHp)
+            return PoisonTurnStartOutcome.GuaranteedSurvives;
+
+        // Before cancelling a Poison-killed enemy's turn, ensure no listener (e.g., Queen Enrage,
+        // revive/split powers, or death-triggered relics) alters combat resolution on its death.
+        foreach (var listener in combat.IterateHookListeners())
+        {
+            var listenerType = listener.GetType();
+            if (OverridesAnyHook(listenerType, GlobalDeathReactionHooks))
+                return PoisonTurnStartOutcome.Uncertain;
+            if (OverridesSingleHook(listenerType, "AfterDamageGiven")
+                && listenerType != typeof(SkillIronclad2Achievement))
+                return PoisonTurnStartOutcome.Uncertain;
+        }
+
+        return PoisonTurnStartOutcome.GuaranteedKill;
     }
 
     private static bool IsBurningSticksUsed(BurningSticks relic)
