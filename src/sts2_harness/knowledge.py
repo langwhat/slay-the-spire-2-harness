@@ -97,6 +97,7 @@ class KnowledgeEntry(native.WireModel):
         if isinstance(definition, native.CardDefinition):
             result: dict[str, JsonValue] = {
                 "category": definition.category,
+                "rarity": definition.native.rarity,
                 **card_rules(definition.native, definition.native.text),
                 "upgrade": upgrade_changes(
                     definition.native, definition.native.text, definition.upgrade

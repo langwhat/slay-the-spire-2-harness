@@ -288,6 +288,7 @@ def test_card_lookup_keeps_rules_and_explicit_upgrade_overrides_without_native_e
     assert isinstance(upgrade, native.UpgradeAvailable)
     base = upgrade.card.model_copy(
         update={
+            "rarity": "event",
             "text": "Deal 6 damage.",
             "keywords": ("exhaust",),
             "cost": native.ResourceCosts(energy=1),
@@ -309,6 +310,7 @@ def test_card_lookup_keeps_rules_and_explicit_upgrade_overrides_without_native_e
             )
         ).to_json()
     )
+    assert result["rarity"] == "event"
     assert result["text"] == "Deal 6 damage." and result["keywords"] == ["exhaust"]
     assert result["upgrade"] == {
         "status": "available",
