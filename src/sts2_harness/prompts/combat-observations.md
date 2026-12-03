@@ -98,7 +98,7 @@ Before exhausting, discarding, or transforming, spend cards outside the core and
 - If a revive or death-prevention effect triggers, on which hit, and is the HP left enough for the hits after it?
 - How many layers of an enemy's debuff protection must be removed before the debuff that matters takes effect?
 
-Keep a limited resource for its actual later use, not for its scarcity. Two cards showing the same one-use bonus cannot both consume it. Before playing an orb-channeling effect—or playing, stacking, or ending a turn with an active multi-turn auto-channel power (including generated free copies)—check whether those immediate or recurring channels will evict essential passive defense or front passive orbs before a heavy attack.
+Keep a limited resource for its actual later use, not for its scarcity. Two cards showing the same one-use bonus cannot both consume it. Before playing any orb-channeling or orb-slot-reducing effect—or playing, stacking, or ending a turn with a delayed or recurring auto-channel effect (Skills or Powers, including generated free copies)—count the full multi-turn passive defense and orb synergies lost (including extra front-orb passive triggers from powers or relics) and avoid trading a recurring passive Block wall for minor one-turn Block or damage unless it prevents lethal or ends the fight.
 
 ## Before using or keeping a potion
 
