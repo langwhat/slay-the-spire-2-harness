@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import MISSING
+
 from sts2_harness.client import ModClient
 from sts2_harness.client import models as native
 from sts2_harness.game import LiveGame, unwrap
@@ -35,7 +37,20 @@ from sts2_harness_eval.cases import (
     UnsupportedCause,
     plan_admission,
 )
-from sts2_harness_eval.checkpoints import CheckpointClient, CheckpointUncertain, IdentityRead
+from sts2_harness_eval.checkpoints import (
+    CheckpointClient,
+    CheckpointUncertain,
+    IdentityRead,
+    MapPointKey,
+)
+from sts2_harness_eval.laboratory import (
+    LaboratoryClient,
+    LaboratoryError,
+    LaboratoryErrorCode,
+    LaboratoryOutcome,
+    LaboratoryRecipe,
+    MutationStage,
+)
 from sts2_harness_eval.verification import (
     AllowedMapDifference,
     KeyedRefs,
@@ -84,9 +99,7 @@ class NativeLaunch:
             recipe=recipe,
             startup_timeout_seconds=self.startup_timeout_seconds,
             presentation=(
-                PresentationMode.INSTANT
-                if self.instant_presentation
-                else PresentationMode.NORMAL
+                PresentationMode.INSTANT if self.instant_presentation else PresentationMode.NORMAL
             ),
         )
 
@@ -155,6 +168,55 @@ async def _write(
     if settlement.receipt.boundary != source.boundary:
         raise VerificationFailure(relation, "receipt.boundary", sequence=source.sequence)
     await _control(client, native.ControlIntent.PAUSED)
+
+
+class MutationUnsupported(Exception):
+    def __init__(self, cause: LaboratoryError) -> None:
+        self.cause = cause
+        super().__init__(cause.message)
+
+
+async def wait_ready_identity(
+    checkpoints: CheckpointClient,
+    *,
+    expected_location: native.Location | None = None,
+    min_sequence: int | None = None,
+) -> IdentityRead:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _RESULT_TIMEOUT_SECONDS
+    while True:
+        read = await checkpoints.identity()
+        ready = read.observation.input_readiness in (
+            native.InputReadiness.READY,
+            native.InputReadiness.SELECTION,
+        )
+        location_ok = expected_location is None or read.observation.location == expected_location
+        sequence_ok = (
+            min_sequence is None or read.observation.stamp.observation_sequence >= min_sequence
+        )
+        if ready and location_ok and sequence_ok:
+            return read
+        if loop.time() >= deadline:
+            raise CheckpointUncertain("The mutated target state did not settle to ready input.")
+        await asyncio.sleep(_RESULT_POLL_SECONDS)
+
+
+def assert_map_only_suffix(spans: tuple[ReplaySpan, ...], bindings: tuple[KeyedRefs, ...]) -> None:
+    for span, keyed in zip(spans, bindings, strict=True):
+        keys_by_ref = {item.source_ref: item.native_key for item in keyed.refs}
+        for step in span.steps:
+            if not isinstance(step.step, native.Interact) or not isinstance(
+                keys_by_ref.get(step.step.action), MapPointKey
+            ):
+                raise MutationUnsupported(
+                    LaboratoryError(
+                        code=LaboratoryErrorCode.UNSUPPORTED,
+                        message=(
+                            "Boundary mutation without an explicit encounter only supports "
+                            "map-travel suffixes."
+                        ),
+                    )
+                )
 
 
 async def _wait_for_result[T](client: ModClient, compare: Callable[[], Awaitable[T]]) -> T:
@@ -435,7 +497,13 @@ class NativeRestorer:
             )
 
     @asynccontextmanager
-    async def loaded(self, case: Case) -> AsyncGenerator[LoadedTarget]:
+    async def loaded(
+        self,
+        case: Case,
+        *,
+        mutation: LaboratoryRecipe | None = None,
+        mutation_stage: MutationStage = MutationStage.BOUNDARY,
+    ) -> AsyncGenerator[LoadedTarget]:
         binding = self.store.binding(case)
         reference = self.store.reference(binding)
         plan = plan_admission(
@@ -482,25 +550,60 @@ class NativeRestorer:
                 )
                 if difference is not None:
                     differences.append(difference)
-                for span, keyed, expected in zip(
-                    plan.suffix, binding.suffix, reference.suffix, strict=True
-                ):
-                    read, difference = await _loaded_result(
-                        client,
-                        checkpoints,
-                        correspondence,
-                        expected,
-                        keyed,
-                        span.steps[0].step,
-                        allow_unloaded_room=True,
+
+                if mutation is not None and mutation_stage is MutationStage.BOUNDARY:
+                    if mutation.encounter is MISSING:
+                        assert_map_only_suffix(plan.suffix, binding.suffix)
+                    read = await self._apply_mutation(url, client, checkpoints, mutation)
+                    if mutation.encounter is MISSING:
+                        for span, keyed in zip(plan.suffix, binding.suffix, strict=True):
+
+                            async def ready_span(
+                                span: ReplaySpan = span,
+                                keyed: KeyedRefs = keyed,
+                            ) -> IdentityRead:
+                                current = await checkpoints.identity()
+                                first = span.steps[0]
+                                translated = translated_step(
+                                    first.step, loaded_refs(keyed, current, first.step)
+                                )
+                                check_control(
+                                    current.observation,
+                                    translated,
+                                    Relation.REPLAY_LOAD,
+                                    first.sequence,
+                                )
+                                return current
+
+                            read = await _wait_for_result(client, ready_span)
+                            prev_seq = read.observation.stamp.observation_sequence
+                            await self._loaded_span(game, client, checkpoints, span, keyed, read)
+                            read = await wait_ready_identity(checkpoints, min_sequence=prev_seq + 1)
+                    refs: Mapping[str, str] = {}
+                else:
+                    for span, keyed, expected in zip(
+                        plan.suffix, binding.suffix, reference.suffix, strict=True
+                    ):
+                        read, difference = await _loaded_result(
+                            client,
+                            checkpoints,
+                            correspondence,
+                            expected,
+                            keyed,
+                            span.steps[0].step,
+                            allow_unloaded_room=True,
+                        )
+                        if difference is not None:
+                            differences.append(difference)
+                        await self._loaded_span(game, client, checkpoints, span, keyed, read)
+                    read, _ = await _loaded_result(
+                        client, checkpoints, correspondence, reference.target
                     )
-                    if difference is not None:
-                        differences.append(difference)
-                    await self._loaded_span(game, client, checkpoints, span, keyed, read)
-                read, _ = await _loaded_result(
-                    client, checkpoints, correspondence, reference.target
-                )
-                refs = loaded_refs(binding.target, read)
+                    if mutation is not None:
+                        read = await self._apply_mutation(url, client, checkpoints, mutation)
+                        refs = {}
+                    else:
+                        refs = loaded_refs(binding.target, read)
                 control = await _control(client, native.ControlIntent.PAUSED)
                 yield LoadedTarget(
                     game,
@@ -534,6 +637,35 @@ class NativeRestorer:
                         mod_sha256=owner.mod_sha256,
                     ),
                 )
+
+    async def _apply_mutation(
+        self,
+        url: str,
+        client: ModClient,
+        checkpoints: CheckpointClient,
+        mutation: LaboratoryRecipe,
+    ) -> IdentityRead:
+        await _control(client, native.ControlIntent.PAUSED)
+        async with LaboratoryClient(url, timeout_seconds=120.0) as laboratory:
+            reply = await laboratory.construct(mutation)
+        if reply.status is LaboratoryOutcome.REJECTED:
+            error = reply.error or LaboratoryError(
+                code=LaboratoryErrorCode.UNSUPPORTED,
+                message="Laboratory mutation was rejected.",
+            )
+            raise MutationUnsupported(error)
+        if reply.status is not LaboratoryOutcome.COMPLETED or reply.observation is None:
+            message = (
+                reply.error.message
+                if reply.error is not None
+                else "Laboratory mutation did not complete."
+            )
+            raise CheckpointUncertain(message)
+        return await wait_ready_identity(
+            checkpoints,
+            expected_location=reply.observation.location,
+            min_sequence=reply.observation.stamp.observation_sequence,
+        )
 
     async def verify_follow_on(
         self,

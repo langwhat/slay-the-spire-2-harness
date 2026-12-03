@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import httpx2 as httpx
+import pytest
 from test_combat import reply
 from test_responses import configuration
 from test_scene_assessment import FreshRestorer
@@ -25,6 +26,7 @@ from sts2_harness_eval.assessment_records import (
 from sts2_harness_eval.cases import Case
 from sts2_harness_eval.checkpoints import CheckpointUncertain
 from sts2_harness_eval.execution_record import CompletedExecution
+from sts2_harness_eval.laboratory import LaboratoryRecipe, MutationStage
 from sts2_harness_eval.native import LoadedTarget, NativeLaunch, NativeRestorer
 from sts2_harness_eval.sample import SampleBudget
 from sts2_harness_eval.suite import ArmDependencies, read_suite, run_suite
@@ -49,9 +51,15 @@ class SuiteRestorer(NativeRestorer):
         self.closed = 0
 
     @asynccontextmanager
-    async def loaded(self, case: Case) -> AsyncGenerator[LoadedTarget]:
+    async def loaded(
+        self,
+        case: Case,
+        *,
+        mutation: LaboratoryRecipe | None = None,
+        mutation_stage: MutationStage = MutationStage.BOUNDARY,
+    ) -> AsyncGenerator[LoadedTarget]:
         child = FreshRestorer(self.directory, case)
-        async with child.loaded(case) as loaded:
+        async with child.loaded(case, mutation=mutation, mutation_stage=mutation_stage) as loaded:
             yield loaded
         self.closed += 1
 
@@ -200,11 +208,17 @@ class UncertainFirstRestorer(SuiteRestorer):
         self.attempts = 0
 
     @asynccontextmanager
-    async def loaded(self, case: Case) -> AsyncGenerator[LoadedTarget]:
+    async def loaded(
+        self,
+        case: Case,
+        *,
+        mutation: LaboratoryRecipe | None = None,
+        mutation_stage: MutationStage = MutationStage.BOUNDARY,
+    ) -> AsyncGenerator[LoadedTarget]:
         self.attempts += 1
         if self.attempts == 1:
             raise CheckpointUncertain("Synthetic uncertain load")
-        async with super().loaded(case) as loaded:
+        async with super().loaded(case, mutation=mutation, mutation_stage=mutation_stage) as loaded:
             yield loaded
 
 
@@ -244,3 +258,95 @@ def test_unrecorded_failure_keeps_unknown_identity_and_runs_sibling_without_retr
         assert report.partitions[0].completed == 1
 
     asyncio.run(scenario())
+
+
+def test_suite_case_requires_identical_mutations_across_paired_arms() -> None:
+    from sts2_harness_eval.laboratory import LaboratoryRecipe, MutationStage
+
+    recipe_a = LaboratoryRecipe(hp=40)
+    recipe_b = LaboratoryRecipe(hp=50)
+    # Matching mutation & stage succeeds.
+    matched = SuiteCase(
+        case_id="case",
+        partition=Partition.DEVELOPMENT,
+        pairs=1,
+        baseline=SuiteVariant(
+            name="baseline",
+            material=MaterialVariant(
+                SceneStart(
+                    NotesState(other="Plan."),
+                    mutation=recipe_a,
+                    mutation_stage=MutationStage.TARGET,
+                ),
+                (),
+            ),
+        ),
+        candidate=SuiteVariant(
+            name="candidate",
+            material=MaterialVariant(
+                SceneStart(
+                    NotesState(other="Plan."),
+                    mutation=recipe_a,
+                    mutation_stage=MutationStage.TARGET,
+                ),
+                (),
+            ),
+        ),
+        budget=SampleBudget(2, 30),
+        standards=AssessmentSelection(),
+    )
+    assert matched.case_id == "case"
+
+    # Different mutation fails.
+    with pytest.raises(ValueError, match="mutation settings"):
+        SuiteCase(
+            case_id="case",
+            partition=Partition.DEVELOPMENT,
+            pairs=1,
+            baseline=SuiteVariant(
+                name="baseline",
+                material=MaterialVariant(
+                    SceneStart(NotesState(other="Plan."), mutation=recipe_a), ()
+                ),
+            ),
+            candidate=SuiteVariant(
+                name="candidate",
+                material=MaterialVariant(
+                    SceneStart(NotesState(other="Plan."), mutation=recipe_b), ()
+                ),
+            ),
+            budget=SampleBudget(2, 30),
+            standards=AssessmentSelection(),
+        )
+
+    # Different mutation_stage fails.
+    with pytest.raises(ValueError, match="mutation settings"):
+        SuiteCase(
+            case_id="case",
+            partition=Partition.DEVELOPMENT,
+            pairs=1,
+            baseline=SuiteVariant(
+                name="baseline",
+                material=MaterialVariant(
+                    SceneStart(
+                        NotesState(other="Plan."),
+                        mutation=recipe_a,
+                        mutation_stage=MutationStage.BOUNDARY,
+                    ),
+                    (),
+                ),
+            ),
+            candidate=SuiteVariant(
+                name="candidate",
+                material=MaterialVariant(
+                    SceneStart(
+                        NotesState(other="Plan."),
+                        mutation=recipe_a,
+                        mutation_stage=MutationStage.TARGET,
+                    ),
+                    (),
+                ),
+            ),
+            budget=SampleBudget(2, 30),
+            standards=AssessmentSelection(),
+        )

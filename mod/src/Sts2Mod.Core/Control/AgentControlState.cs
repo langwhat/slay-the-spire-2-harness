@@ -83,7 +83,7 @@ public sealed class AgentControlState
         return preserveMode;
     }
 
-    public HttpReply WriteJson(string body)
+    public HttpReply WriteJson(string body, Func<bool>? blockRunning = null)
     {
         try
         {
@@ -98,6 +98,12 @@ public sealed class AgentControlState
                 "paused" => AgentControlMode.Paused,
                 _ => throw new JsonException("Unsupported control mode."),
             };
+            if (mode == AgentControlMode.Running && blockRunning?.Invoke() == true)
+                return new HttpReply(
+                    409,
+                    InvalidRequestReply.Json(
+                        "Agent control cannot run while an evaluation laboratory scenario owns input.",
+                        "mode"));
             return new HttpReply(200, JsonContract.Serialize(new ControlReply(SetMode(mode))));
         }
         catch (JsonException)

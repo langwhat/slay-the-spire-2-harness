@@ -3,7 +3,12 @@ using System.Collections.Immutable;
 using System.Text.Json;
 using Godot;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.DevConsole;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Runs;
 using Sts2Mod.Catalog;
 using Sts2Mod.Core.Control;
@@ -16,7 +21,8 @@ using Sts2Mod.Observation;
 namespace Sts2Mod.Developer;
 
 /// <summary>
-/// Owns <c>/operator/eval/scenario</c> one-shot combat laboratory construction in headless developer sessions.
+/// Owns <c>/operator/eval/scenario</c> unified laboratory construction and post-reload state mutation
+/// in headless developer sessions.
 /// </summary>
 internal sealed class LaboratoryService(
     bool enabled,
@@ -52,10 +58,10 @@ internal sealed class LaboratoryService(
 
     public async Task<HttpReply> PrepareScenarioAsync(string body, Func<bool> otherDeveloperWorkBusy)
     {
-        CombatEvalScenario recipe;
+        LaboratoryScenario recipe;
         try
         {
-            recipe = JsonContract.DeserializeUnique<CombatEvalScenario>(body) ?? throw new JsonException();
+            recipe = JsonContract.DeserializeUnique<LaboratoryScenario>(body) ?? throw new JsonException();
         }
         catch (JsonException)
         {
@@ -63,7 +69,7 @@ internal sealed class LaboratoryService(
                 200,
                 LaboratoryOutcome.Rejected,
                 LaboratoryErrorCode.InvalidRecipe,
-                "The request must contain exactly deck, relics, potions, and encounter.");
+                "The laboratory scenario request JSON is invalid.");
         }
 
         if (!enabled)
@@ -85,35 +91,44 @@ internal sealed class LaboratoryService(
         }
 
         long expectedRunInstanceId;
+        ObservationOwner initialOwner;
         lock (admissionLock)
         {
             var status = readStepStatus();
             var current = ObservationHub.Current.Reply as CompletedStateRead;
+            var acceptableReadiness = status.Location.Owner == ObservationOwner.Combat
+                ? status.InputReadiness is NativeInputReadiness.Ready or NativeInputReadiness.Selection
+                : status.InputReadiness == NativeInputReadiness.Ready;
+            var currentReadinessOk = status.Location.Owner == ObservationOwner.Combat
+                ? current?.Observation.InputReadiness is NativeInputReadiness.Ready or NativeInputReadiness.Selection
+                : current?.Observation.InputReadiness == NativeInputReadiness.Ready;
+
             if (_active
                 || _ownsInput
                 || otherDeveloperWorkBusy()
                 || control.Mode != AgentControlMode.Paused
-                || status.InputReadiness != NativeInputReadiness.Ready
+                || !acceptableReadiness
+                || !currentReadinessOk
                 || status.Receipt is PendingStep or UnknownStep
                 || status.Presentation is { Gate: PresentationGate.Locked }
-                || status.Location.Owner != ObservationOwner.Run
-                || status.Location.RunId != $"run-{ObservationHub.CurrentRunInstanceId}"
-                || current?.Observation.State is not RunStateView { Screen: RunScreen.Map }
-                || current.Observation.InputReadiness != NativeInputReadiness.Ready)
+                || status.Location.Owner is not (ObservationOwner.Run or ObservationOwner.Combat)
+                || status.Location.RunId != $"run-{ObservationHub.CurrentRunInstanceId}")
             {
                 return Reply(
                     200,
                     LaboratoryOutcome.Rejected,
                     LaboratoryErrorCode.NativeBusy,
-                    "Laboratory setup requires a ready, paused single-player map without pending input.");
+                    "Laboratory setup requires a ready, paused single-player Run or Combat state without pending input.");
             }
 
             expectedRunInstanceId = ObservationHub.CurrentRunInstanceId;
+            initialOwner = status.Location.Owner.Value;
             _active = true;
             _ownsInput = true;
         }
 
         var mutated = false;
+        var completedCleanly = false;
         NativeObservation? prepared = null;
         try
         {
@@ -126,10 +141,10 @@ internal sealed class LaboratoryService(
                     LaboratoryErrorCode.NativeBusy,
                     "Native run state is unavailable for laboratory setup.");
             }
-            IReadOnlyList<CombatEvalStep> steps;
+
             try
             {
-                steps = recipe.Prepare(initialState);
+                recipe.ValidateAgainstState(initialState);
             }
             catch (ArgumentException error)
             {
@@ -150,56 +165,72 @@ internal sealed class LaboratoryService(
 
             void MarkMutated() => mutated = true;
 
-            foreach (var step in steps)
+            var mutationError = await ApplyStructuredMutationsAsync(recipe, expectedRunInstanceId, MarkMutated)
+                .ConfigureAwait(false);
+            if (mutationError is not null)
             {
-                if (!await ExecuteStepAsync(step, expectedRunInstanceId, waitReady: true, MarkMutated).ConfigureAwait(false))
+                return mutated
+                    ? Unknown(LaboratoryErrorCode.NativeIncomplete, prepared)
+                    : Reply(200, LaboratoryOutcome.Rejected, LaboratoryErrorCode.InvalidRecipe, mutationError);
+            }
+
+            foreach (var command in recipe.ConsoleCommands ?? [])
+            {
+                if (!await ExecuteConsoleCommandAsync(command, expectedRunInstanceId, MarkMutated).ConfigureAwait(false))
+                    return Unknown(LaboratoryErrorCode.NativeIncomplete, prepared);
+            }
+
+            long minSequence = 0;
+            await RunOnGameThreadAsync(() =>
+            {
+                minSequence = (ObservationHub.Current.Reply as CompletedStateRead)?.Observation.Stamp.ObservationSequence ?? 0;
+                ObservationHub.Identities?.RegisterCurrent();
+                ObservationHub.PublishCurrentFrame();
+            }).ConfigureAwait(false);
+
+            var settledAfterMutation = await WaitSettledObservationAsync(
+                expectedRunInstanceId,
+                expectedOwner: null,
+                minSequence: minSequence).ConfigureAwait(false);
+            if (settledAfterMutation is null || ObservationHub.CurrentRunInstanceId != expectedRunInstanceId)
+                return Unknown(LaboratoryErrorCode.NativeIncomplete, prepared);
+
+            if (recipe.Encounter is not null)
+            {
+                prepared = settledAfterMutation;
+                var fightCommand = $"fight {LaboratoryScenario.EntryName(recipe.Encounter)}";
+                if (!await ExecuteConsoleCommandAsync(fightCommand, expectedRunInstanceId, MarkMutated).ConfigureAwait(false))
+                    return Unknown(LaboratoryErrorCode.NativeIncomplete, prepared);
+
+                var combatObservation = await WaitSettledObservationAsync(
+                    expectedRunInstanceId,
+                    ObservationOwner.Combat,
+                    minSequence: settledAfterMutation.Stamp.ObservationSequence).ConfigureAwait(false);
+                var finalState = await CapturePlayerStateOnGameThreadAsync().ConfigureAwait(false);
+                if (combatObservation is null
+                    || finalState is null
+                    || ObservationHub.CurrentRunInstanceId != expectedRunInstanceId
+                    || finalState.EncounterId != recipe.Encounter)
                 {
-                    return mutated
-                        ? Unknown(LaboratoryErrorCode.NativeIncomplete, prepared)
-                        : Reply(200, LaboratoryOutcome.Rejected, LaboratoryErrorCode.NativeBusy,
-                            "The native run changed before laboratory setup.");
+                    return Unknown(LaboratoryErrorCode.NativeConflict, prepared);
                 }
+
+                var completedJson = JsonContract.Serialize(new LaboratoryReply(
+                    LaboratoryOutcome.Completed,
+                    Error: null,
+                    PreparedObservation: prepared,
+                    Observation: combatObservation));
+                completedCleanly = true;
+                return new HttpReply(200, SemanticText.Json(completedJson, combatObservation.GameLanguage));
             }
 
-            var midState = await CapturePlayerStateOnGameThreadAsync().ConfigureAwait(false);
-            if (midState is null
-                || ObservationHub.CurrentRunInstanceId != expectedRunInstanceId
-                || !recipe.MatchesResources(midState))
-            {
-                return Unknown(LaboratoryErrorCode.NativeConflict, prepared);
-            }
-
-            var fill = recipe.FillHealth(midState);
-            if (!await ExecuteStepAsync(fill, expectedRunInstanceId, waitReady: true, MarkMutated).ConfigureAwait(false))
-                return Unknown(LaboratoryErrorCode.NativeIncomplete, prepared);
-
-            prepared = await WaitSettledObservationAsync(expectedRunInstanceId, ObservationOwner.Run).ConfigureAwait(false);
-            var afterFill = await CapturePlayerStateOnGameThreadAsync().ConfigureAwait(false);
-            if (prepared is null || afterFill is null || !recipe.MatchesResources(afterFill))
-                return Unknown(LaboratoryErrorCode.NativeConflict, prepared);
-
-            if (!await ExecuteStepAsync(recipe.Fight(), expectedRunInstanceId, waitReady: false, MarkMutated).ConfigureAwait(false))
-                return Unknown(LaboratoryErrorCode.NativeIncomplete, prepared);
-
-            var combatObservation = await WaitSettledObservationAsync(expectedRunInstanceId, ObservationOwner.Combat).ConfigureAwait(false);
-            var finalState = await CapturePlayerStateOnGameThreadAsync().ConfigureAwait(false);
-            if (combatObservation is null
-                || finalState is null
-                || ObservationHub.CurrentRunInstanceId != expectedRunInstanceId
-                || !recipe.MatchesResources(finalState)
-                || finalState.EncounterId != recipe.Encounter)
-            {
-                return Unknown(LaboratoryErrorCode.NativeConflict, prepared);
-            }
-
-            var completedJson = JsonContract.Serialize(new LaboratoryReply(
+            var finalJson = JsonContract.Serialize(new LaboratoryReply(
                 LaboratoryOutcome.Completed,
                 Error: null,
-                PreparedObservation: prepared,
-                Observation: combatObservation));
-            var reply = new HttpReply(200, SemanticText.Json(completedJson, combatObservation.GameLanguage));
-            _ownsInput = false;
-            return reply;
+                PreparedObservation: initialOwner == ObservationOwner.Run ? settledAfterMutation : null,
+                Observation: settledAfterMutation));
+            completedCleanly = true;
+            return new HttpReply(200, SemanticText.Json(finalJson, settledAfterMutation.GameLanguage));
         }
         catch (Exception error)
         {
@@ -216,18 +247,335 @@ internal sealed class LaboratoryService(
         }
         finally
         {
-            if (!mutated)
+            if (!mutated || completedCleanly)
             {
-                _ownsInput = false;
-                _active = false;
+                lock (admissionLock)
+                {
+                    _ownsInput = false;
+                    _active = false;
+                }
             }
         }
     }
 
-    private async Task<bool> ExecuteStepAsync(
-        CombatEvalStep step,
+    private async Task<string?> ApplyStructuredMutationsAsync(
+        LaboratoryScenario recipe,
         long expectedRunInstanceId,
-        bool waitReady,
+        Action markMutated)
+    {
+        Task? workTask = null;
+        string? validationFailure = null;
+
+        await RunOnGameThreadAsync(() =>
+        {
+            var run = RunManager.Instance.DebugOnlyGetState();
+            if (!ObservationHub.IsRunActive
+                || ObservationHub.CurrentRunInstanceId != expectedRunInstanceId
+                || control.Mode != AgentControlMode.Paused
+                || run is null
+                || run.Players.Count != 1)
+            {
+                validationFailure = "Native run state changed before laboratory mutation.";
+                return;
+            }
+
+            var player = run.Players[0];
+            var combat = CombatManager.Instance.IsInProgress ? CombatManager.Instance.DebugOnlyGetState() : null;
+            var catalogs = LoadCatalogMaps();
+            validationFailure = PrevalidateAgainstLivePlayer(run, combat, player, recipe, catalogs);
+            if (validationFailure is not null)
+                return;
+
+            workTask = ExecuteMutationsOnGameThreadAsync(run, combat, player, recipe, catalogs, markMutated);
+        }).ConfigureAwait(false);
+
+        if (validationFailure is not null)
+            return validationFailure;
+
+        if (workTask is not null)
+            await workTask.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+
+        return null;
+    }
+
+    private sealed record CatalogMaps(
+        Dictionary<string, CardModel> Cards,
+        Dictionary<string, RelicModel> Relics,
+        Dictionary<string, PotionModel> Potions,
+        Dictionary<string, EnchantmentModel> Enchantments);
+
+    private static CatalogMaps LoadCatalogMaps() => new(
+        ModelDb.AllCards
+            .Where(model => !model.IsMock)
+            .ToDictionary(model => model.Id.ToString(), StringComparer.Ordinal),
+        ModelDb.AllRelics
+            .Where(model => !model.IsMock)
+            .ToDictionary(model => model.Id.ToString(), StringComparer.Ordinal),
+        ModelDb.AllPotions
+            .Where(model => !model.IsMock)
+            .ToDictionary(model => model.Id.ToString(), StringComparer.Ordinal),
+        ModelDb.DebugEnchantments
+            .Where(model => !model.IsMock)
+            .ToDictionary(model => model.Id.ToString(), StringComparer.Ordinal));
+
+    private static string? PrevalidateAgainstLivePlayer(
+        RunState run,
+        CombatState? combat,
+        Player player,
+        LaboratoryScenario recipe,
+        CatalogMaps catalogs)
+    {
+        // Validate hand capacity before adding cards to Hand.
+        if (combat is not null)
+        {
+            var handRemove = (recipe.RemoveCards ?? [])
+                .Where(item => item.Pile == LaboratoryPile.Hand)
+                .Sum(item => item.Count);
+            var handAdd = (recipe.AddCards ?? []).Count(item => item.Pile == LaboratoryPile.Hand);
+            if (handAdd > 0)
+            {
+                var currentHand = PileType.Hand.GetPile(player).Cards.Count;
+                if (currentHand - handRemove + handAdd > CardPile.MaxCardsInHand)
+                    return $"Adding {handAdd} hand card(s) exceeds hand capacity ({CardPile.MaxCardsInHand}).";
+            }
+        }
+
+        // Validate enchantments before mutating anything.
+        foreach (var add in recipe.AddCards ?? [])
+        {
+            if (add.EnchantmentId is null)
+                continue;
+            var cardModel = catalogs.Cards[add.Id];
+            var enchantment = catalogs.Enchantments[add.EnchantmentId].ToMutable();
+            var probe = cardModel.ToMutable();
+            if (!enchantment.CanEnchant(probe))
+                return $"Enchantment '{add.EnchantmentId}' cannot be applied to '{add.Id}'.";
+        }
+
+        // Validate target counts for explicit removals / upgrades so requests never silently no-op.
+        foreach (var match in recipe.RemoveCards ?? [])
+        {
+            var pile = ToPileType(match.Pile).GetPile(player);
+            var available = pile.Cards.Count(card =>
+                card.Id.ToString() == match.Id
+                && (match.Upgrades is null || card.CurrentUpgradeLevel == match.Upgrades.Value));
+            if (available < match.Count)
+                return $"Cannot remove {match.Count} copy(s) of '{match.Id}' from {match.Pile}; only {available} available.";
+        }
+
+        foreach (var match in recipe.UpgradeCards ?? [])
+        {
+            var pile = ToPileType(match.Pile).GetPile(player);
+            var available = pile.Cards.Count(card =>
+                card.Id.ToString() == match.Id
+                && card.IsUpgradable
+                && (match.Upgrades is null || card.CurrentUpgradeLevel == match.Upgrades.Value));
+            if (available < match.Count)
+                return $"Cannot upgrade {match.Count} copy(s) of '{match.Id}' in {match.Pile}; only {available} upgradable.";
+        }
+
+        foreach (var id in recipe.RemoveRelics ?? [])
+        {
+            if (player.Relics.All(relic => relic.Id.ToString() != id))
+                return $"Cannot remove relic '{id}'; player does not own it.";
+        }
+
+        var ownedPotions = player.Potions.Select(p => p.Id.ToString()).ToList();
+        foreach (var id in recipe.RemovePotions ?? [])
+        {
+            if (!ownedPotions.Remove(id))
+                return $"Cannot remove potion '{id}'; player does not own enough copies.";
+        }
+
+        return null;
+    }
+
+    private static async Task ExecuteMutationsOnGameThreadAsync(
+        RunState run,
+        CombatState? combat,
+        Player player,
+        LaboratoryScenario recipe,
+        CatalogMaps catalogs,
+        Action markMutated)
+    {
+        // 1. Relics FIRST (so removed relics such as Eggs cannot mutate newly added deck cards,
+        // and added relics such as Potion Belt take effect before potion procurement).
+        if (recipe.Relics is not null)
+        {
+            markMutated();
+            foreach (var relic in player.Relics.ToList())
+                await RelicCmd.Remove(relic);
+            foreach (var id in recipe.Relics)
+                await RelicCmd.Obtain(catalogs.Relics[id].ToMutable(), player);
+        }
+        else
+        {
+            foreach (var id in recipe.RemoveRelics ?? [])
+            {
+                var target = player.Relics.First(relic => relic.Id.ToString() == id);
+                markMutated();
+                await RelicCmd.Remove(target);
+            }
+            foreach (var id in recipe.AddRelics ?? [])
+            {
+                if (player.Relics.Any(relic => relic.Id.ToString() == id))
+                    continue;
+                markMutated();
+                await RelicCmd.Obtain(catalogs.Relics[id].ToMutable(), player);
+            }
+        }
+
+        // 2. Cards: optional full Deck replacement + incremental card ops (including combat piles).
+        if (recipe.Deck is not null)
+        {
+            markMutated();
+            var existing = player.Deck.Cards.ToList();
+            if (existing.Count > 0)
+                await CardPileCmd.RemoveFromDeck(existing, showPreview: false);
+            foreach (var id in recipe.Deck)
+            {
+                var card = run.CreateCard(catalogs.Cards[id], player);
+                var added = await CardPileCmd.Add(card, PileType.Deck, skipVisuals: true);
+                if (!added.success || card.Pile?.Type != PileType.Deck)
+                    throw new InvalidOperationException($"Failed to add '{id}' to Deck.");
+            }
+        }
+
+        foreach (var match in recipe.RemoveCards ?? [])
+        {
+            var pileType = ToPileType(match.Pile);
+            var pile = pileType.GetPile(player);
+            var targets = pile.Cards
+                .Where(card => card.Id.ToString() == match.Id
+                               && (match.Upgrades is null || card.CurrentUpgradeLevel == match.Upgrades.Value))
+                .Take(match.Count)
+                .ToList();
+            if (targets.Count < match.Count)
+                throw new InvalidOperationException($"Missing targets while removing '{match.Id}' from {match.Pile}.");
+            markMutated();
+            if (pileType == PileType.Deck)
+                await CardPileCmd.RemoveFromDeck(targets, showPreview: false);
+            else
+                await CardPileCmd.RemoveFromCombat(targets, skipVisuals: pileType != PileType.Hand);
+        }
+
+        foreach (var add in recipe.AddCards ?? [])
+        {
+            var pileType = ToPileType(add.Pile);
+            ICardScope scope = pileType.IsCombatPile()
+                ? combat ?? throw new InvalidOperationException("Combat pile requires active combat.")
+                : run;
+            markMutated();
+            var card = scope.CreateCard(catalogs.Cards[add.Id], player);
+            for (var level = 0; level < add.Upgrades && card.IsUpgradable; level++)
+                CardCmd.Upgrade(card, CardPreviewStyle.None);
+            if (add.EnchantmentId is not null)
+                CardCmd.Enchant(catalogs.Enchantments[add.EnchantmentId].ToMutable(), card, add.EnchantmentAmount);
+            var added = await CardPileCmd.Add(card, pileType, skipVisuals: pileType != PileType.Hand);
+            if (!added.success || card.Pile?.Type != pileType)
+                throw new InvalidOperationException($"Failed to add '{add.Id}' to {add.Pile}.");
+        }
+
+        foreach (var match in recipe.UpgradeCards ?? [])
+        {
+            var pileType = ToPileType(match.Pile);
+            var pile = pileType.GetPile(player);
+            var targets = pile.Cards
+                .Where(card => card.Id.ToString() == match.Id
+                               && card.IsUpgradable
+                               && (match.Upgrades is null || card.CurrentUpgradeLevel == match.Upgrades.Value))
+                .Take(match.Count)
+                .ToList();
+            if (targets.Count < match.Count)
+                throw new InvalidOperationException($"Missing targets while upgrading '{match.Id}' in {match.Pile}.");
+            markMutated();
+            foreach (var card in targets)
+                CardCmd.Upgrade(card, CardPreviewStyle.None);
+        }
+
+        // 3. Potions (replace or incremental remove then add)
+        if (recipe.Potions is not null)
+        {
+            markMutated();
+            foreach (var potion in player.Potions.ToList())
+                await PotionCmd.Discard(potion);
+            foreach (var id in recipe.Potions)
+            {
+                var procured = await PotionCmd.TryToProcure(catalogs.Potions[id].ToMutable(), player);
+                if (!procured.success)
+                    throw new InvalidOperationException($"Failed to procure potion '{id}'.");
+            }
+        }
+        else
+        {
+            foreach (var id in recipe.RemovePotions ?? [])
+            {
+                var target = player.Potions.First(potion => potion.Id.ToString() == id);
+                markMutated();
+                await PotionCmd.Discard(target);
+            }
+            foreach (var id in recipe.AddPotions ?? [])
+            {
+                markMutated();
+                var procured = await PotionCmd.TryToProcure(catalogs.Potions[id].ToMutable(), player);
+                if (!procured.success)
+                    throw new InvalidOperationException($"Failed to procure potion '{id}'.");
+            }
+        }
+
+        // 4. MaxHP (direct SetMaxHp without heal/damage hooks), HP, Gold
+        if (recipe.MaxHp is not null && recipe.MaxHp.Value != player.Creature.MaxHp)
+        {
+            markMutated();
+            await CreatureCmd.SetMaxHp(player.Creature, recipe.MaxHp.Value);
+        }
+
+        if (recipe.HealFull)
+        {
+            markMutated();
+            await CreatureCmd.SetCurrentHp(player.Creature, player.Creature.MaxHp);
+        }
+        else if (recipe.Hp is not null)
+        {
+            markMutated();
+            var clamped = Math.Clamp(recipe.Hp.Value, 1, player.Creature.MaxHp);
+            await CreatureCmd.SetCurrentHp(player.Creature, clamped);
+        }
+
+        if (recipe.Gold is not null)
+        {
+            markMutated();
+            await PlayerCmd.SetGold(recipe.Gold.Value, player);
+        }
+
+        // 5. Post-mutation verification: never claim Completed if native hooks blocked a requested stat or resource.
+        if (recipe.MaxHp is not null && player.Creature.MaxHp != recipe.MaxHp.Value)
+            throw new InvalidOperationException($"MaxHp settled to {player.Creature.MaxHp} instead of {recipe.MaxHp.Value}.");
+        if (recipe.HealFull && player.Creature.CurrentHp != player.Creature.MaxHp)
+            throw new InvalidOperationException($"HealFull settled to {player.Creature.CurrentHp}/{player.Creature.MaxHp}.");
+        if (recipe.Hp is not null)
+        {
+            var expectedHp = Math.Clamp(recipe.Hp.Value, 1, player.Creature.MaxHp);
+            if (player.Creature.CurrentHp != expectedHp)
+                throw new InvalidOperationException($"Hp settled to {player.Creature.CurrentHp} instead of {expectedHp}.");
+        }
+        if (recipe.Gold is not null && player.Gold != recipe.Gold.Value)
+            throw new InvalidOperationException($"Gold settled to {player.Gold} instead of {recipe.Gold.Value}.");
+    }
+
+    private static PileType ToPileType(LaboratoryPile pile) => pile switch
+    {
+        LaboratoryPile.Deck => PileType.Deck,
+        LaboratoryPile.Hand => PileType.Hand,
+        LaboratoryPile.Draw => PileType.Draw,
+        LaboratoryPile.Discard => PileType.Discard,
+        LaboratoryPile.Exhaust => PileType.Exhaust,
+        _ => throw new ArgumentOutOfRangeException(nameof(pile), pile, null),
+    };
+
+    private async Task<bool> ExecuteConsoleCommandAsync(
+        string command,
+        long expectedRunInstanceId,
         Action markMutated)
     {
         Task? commandTask = null;
@@ -245,7 +593,7 @@ internal sealed class LaboratoryService(
             invoked = true;
             _console ??= new DevConsole(shouldAllowDebugCommands: true);
             markMutated();
-            var result = _console.ProcessCommand(step.Command);
+            var result = _console.ProcessCommand(command);
             if (!result.success)
                 failure = result.msg;
             else
@@ -257,35 +605,20 @@ internal sealed class LaboratoryService(
 
         if (failure is not null)
         {
-            GD.PrintErr($"[sts2agent] Laboratory console command rejected '{step.Command}': {failure}");
+            GD.PrintErr($"[sts2agent] Laboratory console command rejected '{command}': {failure}");
             return false;
         }
 
         if (commandTask is not null)
             await commandTask.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
 
-        var deadline = DateTimeOffset.UtcNow.AddSeconds(20);
-        while (DateTimeOffset.UtcNow < deadline)
-        {
-            if (ObservationHub.CurrentRunInstanceId != expectedRunInstanceId)
-                return false;
-
-            var state = await CapturePlayerStateOnGameThreadAsync().ConfigureAwait(false);
-            if (state is not null
-                && step.IsComplete(state)
-                && (!waitReady || (ObservationHub.Current.Reply is CompletedStateRead completed
-                                   && completed.Observation.InputReadiness == NativeInputReadiness.Ready)))
-            {
-                return true;
-            }
-            await Task.Delay(25).ConfigureAwait(false);
-        }
-        return false;
+        return ObservationHub.CurrentRunInstanceId == expectedRunInstanceId;
     }
 
     private static async Task<NativeObservation?> WaitSettledObservationAsync(
         long expectedRunInstanceId,
-        ObservationOwner expectedOwner)
+        ObservationOwner? expectedOwner,
+        long minSequence)
     {
         var deadline = DateTimeOffset.UtcNow.AddSeconds(25);
         while (DateTimeOffset.UtcNow < deadline)
@@ -294,7 +627,8 @@ internal sealed class LaboratoryService(
                 return null;
 
             if (ObservationHub.Current.Reply is CompletedStateRead completed
-                && completed.Observation.Location.Owner == expectedOwner
+                && completed.Observation.Stamp.ObservationSequence > minSequence
+                && (expectedOwner is null || completed.Observation.Location.Owner == expectedOwner.Value)
                 && completed.Observation.InputReadiness is NativeInputReadiness.Ready or NativeInputReadiness.Selection)
             {
                 return completed.Observation;
@@ -315,16 +649,13 @@ internal sealed class LaboratoryService(
 
             var player = run.Players[0];
             var combat = CombatManager.Instance.IsInProgress ? CombatManager.Instance.DebugOnlyGetState() : null;
-            var currentObs = ObservationHub.Current.Reply as CompletedStateRead;
-            var isMapReady = currentObs?.Observation.State is RunStateView { Screen: RunScreen.Map } mapState
-                             && mapState.Actions.Any(action => action.Enabled && action.Destination is not null);
 
             captured = new LaboratoryPlayerState(
                 run.Players.Count,
                 player.Creature.CurrentHp,
                 player.Creature.MaxHp,
+                player.Gold,
                 player.PotionSlots.Count,
-                isMapReady,
                 combat?.Encounter?.Id.ToString(),
                 combat is not null ? ObservationPhase.Combat : ObservationPhase.Run,
                 player.Deck.Cards.Select(card => new LaboratoryCardState(

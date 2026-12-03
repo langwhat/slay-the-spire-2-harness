@@ -178,59 +178,68 @@ public sealed class DeveloperContractTests
     }
 
     [Fact]
-    public void CombatEvalScenarioAndReplaySettings_ProduceVerifiedCommandsAndGuards()
+    public void LaboratoryScenarioAndReplaySettings_ValidateUnifiedMutationAndGuards()
     {
-        var scenario = new CombatEvalScenario(
+        var scenario = new LaboratoryScenario(
             Deck: ["CARD.STRIKE_RED", "CARD.STRIKE_RED", "CARD.BASH"],
             Relics: ["RELIC.BURNING_BLOOD"],
             Potions: ["POTION.FIRE_POTION"],
+            HealFull: true,
             Encounter: "ENCOUNTER.JAW_WORM");
+        scenario.Validate();
 
         var initialState = new LaboratoryPlayerState(
             PlayerCount: 1,
             Hp: 60,
             MaxHp: 80,
+            Gold: 120,
             PotionSlotCount: 3,
-            IsMapSelectionReady: true,
             EncounterId: null,
             Phase: ObservationPhase.Run,
             Deck: [new LaboratoryCardState("CARD.DEFEND_RED", false, null)],
             Relics: ["RELIC.OLD_COIN"],
             Potions: []);
+        scenario.ValidateAgainstState(initialState);
 
-        var steps = scenario.Prepare(initialState);
-        Assert.Equal(
-            new[]
+        // Incremental post-reload mutation works on Run or Combat states, and partial JSON decodes cleanly.
+        var parsedMutation = JsonContract.DeserializeUnique<LaboratoryScenario>("""
             {
-                "remove_card DEFEND_RED Deck",
-                "relic remove OLD_COIN",
-                "card STRIKE_RED Deck",
-                "card STRIKE_RED Deck",
-                "card BASH Deck",
-                "relic add BURNING_BLOOD",
-                "potion FIRE_POTION",
-            },
-            steps.Select(step => step.Command).ToArray());
+              "add_cards": [{"id": "CARD.TEST_A", "upgrades": 1, "pile": "hand"}],
+              "remove_cards": [{"id": "CARD.DEFEND_RED", "count": 1}],
+              "add_relics": ["RELIC.TEST_R"],
+              "remove_potions": ["POTION.TEST_P"],
+              "hp": 45,
+              "gold": 200,
+              "console_commands": ["gold 10"]
+            }
+            """);
+        Assert.NotNull(parsedMutation);
+        parsedMutation!.Validate();
+        Assert.Equal(LaboratoryPile.Hand, parsedMutation.AddCards![0].Pile);
+        Assert.Equal(LaboratoryPile.Deck, parsedMutation.RemoveCards![0].Pile);
+        parsedMutation.ValidateAgainstState(initialState with { Phase = ObservationPhase.Combat });
 
-        var preparedState = initialState with
-        {
-            Hp = 80,
-            Deck =
-            [
-                new LaboratoryCardState("CARD.STRIKE_RED", false, null),
-                new LaboratoryCardState("CARD.STRIKE_RED", false, null),
-                new LaboratoryCardState("CARD.BASH", false, null),
-            ],
-            Relics = ["RELIC.BURNING_BLOOD"],
-            Potions = ["POTION.FIRE_POTION"],
-        };
-        Assert.True(scenario.MatchesResources(preparedState));
-        Assert.True(scenario.FillHealth(initialState).IsComplete(preparedState));
-        Assert.True(scenario.Fight().IsComplete(preparedState with
-        {
-            Phase = ObservationPhase.Combat,
-            EncounterId = "ENCOUNTER.JAW_WORM",
-        }));
+        // Deck replacement combined with combat-pile card additions is valid in Combat.
+        var deckAndHand = new LaboratoryScenario(
+            Deck: ["CARD.TEST_A"],
+            AddCards: [new LaboratoryCardAdd("CARD.TEST_B", Pile: LaboratoryPile.Hand)]);
+        deckAndHand.Validate();
+        deckAndHand.ValidateAgainstState(initialState with { Phase = ObservationPhase.Combat });
+
+        // Guard rails: empty recipe, conflicting replace+incremental, combat pile in Run, encounter in Combat.
+        Assert.Throws<ArgumentException>(() => new LaboratoryScenario().Validate());
+        Assert.Throws<ArgumentException>(() => new LaboratoryScenario(
+            Deck: ["CARD.TEST_A"],
+            AddCards: [new LaboratoryCardAdd("CARD.TEST_B")]).Validate());
+        Assert.Throws<ArgumentException>(() => new LaboratoryScenario(
+            Hp: 50,
+            HealFull: true).Validate());
+        Assert.Throws<ArgumentException>(() => new LaboratoryScenario(
+            AddCards: [new LaboratoryCardAdd("CARD.TEST_A", Pile: LaboratoryPile.Hand)])
+            .ValidateAgainstState(initialState));
+        Assert.Throws<ArgumentException>(() => new LaboratoryScenario(
+            Encounter: "ENCOUNTER.JAW_WORM")
+            .ValidateAgainstState(initialState with { Phase = ObservationPhase.Combat }));
 
         Assert.False(ReplayPresentation.Parse(null, headless: false, replay: false));
         Assert.True(ReplayPresentation.Parse("instant", headless: true, replay: true));

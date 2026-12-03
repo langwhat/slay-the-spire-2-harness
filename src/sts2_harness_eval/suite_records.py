@@ -54,8 +54,12 @@ class SuiteCase(WireModel):
         if isinstance(baseline.material.start, SceneStart) and (
             not isinstance(candidate.material.start, SceneStart)
             or baseline.material.start.initial_notes != candidate.material.start.initial_notes
+            or baseline.material.start.mutation != candidate.material.start.mutation
+            or baseline.material.start.mutation_stage != candidate.material.start.mutation_stage
         ):
-            raise ValueError("Paired Scene variants require identical initial notes.")
+            raise ValueError(
+                "Paired Scene variants require identical initial notes and mutation settings."
+            )
         if self.budget.requests < 0 or self.budget.seconds < 0 or not isfinite(self.budget.seconds):
             raise ValueError("Live budgets must be finite and nonnegative.")
         return self

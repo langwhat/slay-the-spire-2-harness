@@ -206,7 +206,7 @@ public static class ModEntry
         public HttpReply SetControl(string body)
         {
             lock (inputAdmission)
-                return ControlState.WriteJson(body);
+                return ControlState.WriteJson(body, () => laboratory.OwnsInput);
         }
 
         public HttpReply SubmitDisplay(string body) =>

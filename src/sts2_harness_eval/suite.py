@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
+from pydantic import MISSING
+
 from sts2_harness.client import models as native
 from sts2_harness.journal import ArchiveError, HistoricalVariant, Journal, SceneVariant
 from sts2_harness.journal_models import ConfigurationSnapshot
@@ -349,6 +351,16 @@ def _check_sample(
     declared = item.baseline.material if address.arm is Arm.BASELINE else item.candidate.material
     with closing(Journal.open(report.provenance.archive)) as journal:
         actual = journal.manifest.variant
+        expected_mutation = (
+            declared.start.mutation.model_dump(mode="json")
+            if isinstance(declared.start, SceneStart) and declared.start.mutation is not None
+            else MISSING
+        )
+        expected_stage = (
+            declared.start.mutation_stage.value
+            if isinstance(declared.start, SceneStart) and declared.start.mutation is not None
+            else MISSING
+        )
         if (
             actual is None
             or actual.replacements != replacements(declared)
@@ -358,6 +370,8 @@ def _check_sample(
             and (
                 not isinstance(actual, SceneVariant)
                 or journal.manifest.initial_notes != declared.start.initial_notes
+                or actual.mutation != expected_mutation
+                or actual.mutation_stage != expected_stage
             )
         ):
             raise ValueError("The sample variant differs from its suite declaration.")

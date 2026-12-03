@@ -9,7 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx2 as httpx
-from pydantic import JsonValue, ValidationError
+from pydantic import MISSING, JsonValue, ValidationError
 
 from sts2_harness.capacity import CapacityPolicy, ModelAttemptReference
 from sts2_harness.client import ClientUnavailable
@@ -109,7 +109,8 @@ from sts2_harness_eval.checkpoints import (
     CheckpointUncertain,
 )
 from sts2_harness_eval.identity import IdentityGame, TargetIdentity
-from sts2_harness_eval.native import NativeRestorer
+from sts2_harness_eval.laboratory import LaboratoryError, LaboratoryErrorCode
+from sts2_harness_eval.native import MutationUnsupported, NativeRestorer
 from sts2_harness_eval.results import (
     InputComponent,
     InputDifference,
@@ -157,7 +158,14 @@ class NativeUncertain:
     message: str
 
 
-type Refusal = Rejected | AdmissionUnsupported | Mismatch | CheckpointCause | ProtocolMismatch
+type Refusal = (
+    Rejected
+    | AdmissionUnsupported
+    | Mismatch
+    | CheckpointCause
+    | ProtocolMismatch
+    | LaboratoryError
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,6 +368,8 @@ class _Takeover:
             )
         except CheckpointRejected as error:
             return TakeoverUnsupported(self.branch, error.cause, recording_id=self.recording_id)
+        except MutationUnsupported as error:
+            return TakeoverUnsupported(self.branch, error.cause, recording_id=self.recording_id)
         except (
             CheckpointUncertain,
             ClientUnavailable,
@@ -442,8 +452,23 @@ class _Takeover:
             )
         digest = Journal.archive_sha256(self.case.source.archive)
         self.stage = Stage.LOAD
-        async with self.restorer.loaded(self.case) as loaded:
+        async with self.restorer.loaded(
+            self.case,
+            mutation=start.mutation,
+            mutation_stage=start.mutation_stage,
+        ) as loaded:
             location = loaded.read.observation.location
+            if (
+                not isinstance(loaded.read.observation.state, native.CombatState)
+                or location.owner is not native.DecisionOwner.COMBAT
+                or location.node_id is None
+            ):
+                raise MutationUnsupported(
+                    LaboratoryError(
+                        code=LaboratoryErrorCode.UNSUPPORTED,
+                        message="Scene load did not settle in an active combat state.",
+                    )
+                )
             assert location.run_id is not None
             if loaded.initial.observation != loaded.read.observation:
                 raise CheckpointUncertain("The scene target differs from its loaded evidence.")
@@ -465,6 +490,14 @@ class _Takeover:
                 ),
                 replacements=declared,
                 initial=initial,
+                mutation=(
+                    start.mutation.model_dump(mode="json")
+                    if start.mutation is not None
+                    else MISSING
+                ),
+                mutation_stage=(
+                    start.mutation_stage.value if start.mutation is not None else MISSING
+                ),
             )
             manifest = Manifest(
                 minimal=plan.manifest.minimal,

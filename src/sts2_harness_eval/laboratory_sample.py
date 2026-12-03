@@ -9,7 +9,7 @@ from time import monotonic
 from typing import Annotated
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import MISSING, Field
 
 from sts2_harness.capacity import CapacityPolicy, ModelAttemptReference
 from sts2_harness.client import ModClient
@@ -229,6 +229,10 @@ async def run_laboratory_sample(
 ) -> LaboratoryResult:
     if budget.requests <= 0 or budget.seconds <= 0 or not isfinite(budget.seconds):
         raise ValueError("A laboratory sample requires a positive finite budget.")
+    if recipe.encounter is MISSING:
+        raise ValueError("A laboratory sample requires an explicit encounter.")
+    if recipe.hp is MISSING and recipe.heal_full is MISSING:
+        recipe = recipe.model_copy(update={"heal_full": True})
     started = monotonic()
     directory.mkdir(parents=True)
     construction = await laboratory.construct(recipe)
@@ -251,9 +255,8 @@ async def run_laboratory_sample(
         current = _combat(construction.observation)
         location = current.location
         assert location.run_id is not None and location.node_id is not None
-        if (
-            prepared is None
-            or prepared.location.game_instance_id != location.game_instance_id
+        if prepared is not None and (
+            prepared.location.game_instance_id != location.game_instance_id
             or prepared.location.run_id != location.run_id
         ):
             raise GameReadError("The scenario observations belong to different runs.")

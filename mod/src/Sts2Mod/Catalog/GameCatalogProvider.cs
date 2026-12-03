@@ -19,7 +19,7 @@ namespace Sts2Mod.Catalog;
 internal sealed class GameCatalogProvider
 {
     private sealed record CatalogWork(string Body, TaskCompletionSource<HttpReply> Completion);
-    private sealed record ScenarioWork(CombatEvalScenario Recipe, TaskCompletionSource<bool> Completion);
+    private sealed record ScenarioWork(LaboratoryScenario Recipe, TaskCompletionSource<bool> Completion);
 
     private readonly ConcurrentQueue<CatalogWork> _requests = new();
     private readonly ConcurrentQueue<ScenarioWork> _scenarios = new();
@@ -32,7 +32,7 @@ internal sealed class GameCatalogProvider
         return completion.Task;
     }
 
-    public Task<bool> ValidateScenarioAsync(CombatEvalScenario recipe)
+    public Task<bool> ValidateScenarioAsync(LaboratoryScenario recipe)
     {
         var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _scenarios.Enqueue(new ScenarioWork(recipe, completion));
@@ -57,6 +57,10 @@ internal sealed class GameCatalogProvider
                     .Where(model => !model.IsMock)
                     .Select(model => model.Id.ToString())
                     .ToHashSet(StringComparer.Ordinal);
+                var enchantments = ModelDb.DebugEnchantments
+                    .Where(model => !model.IsMock)
+                    .Select(model => model.Id.ToString())
+                    .ToHashSet(StringComparer.Ordinal);
                 var encounters = ModelDb.All
                     .OfType<EncounterModel>()
                     .Where(model => !model.IsMock)
@@ -65,10 +69,11 @@ internal sealed class GameCatalogProvider
 
                 var recipe = scenario.Recipe;
                 scenario.Completion.SetResult(
-                    recipe.Deck.All(cards.Contains)
-                    && recipe.Relics.All(relics.Contains)
-                    && recipe.Potions.All(potions.Contains)
-                    && encounters.Contains(recipe.Encounter));
+                    recipe.ReferencedCardIds().All(cards.Contains)
+                    && recipe.ReferencedRelicIds().All(relics.Contains)
+                    && recipe.ReferencedPotionIds().All(potions.Contains)
+                    && recipe.ReferencedEnchantmentIds().All(enchantments.Contains)
+                    && (recipe.Encounter is null || encounters.Contains(recipe.Encounter)));
             }
             catch (Exception error)
             {

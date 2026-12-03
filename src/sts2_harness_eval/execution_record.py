@@ -13,6 +13,7 @@ from sts2_harness.journal import DependencyKind
 from sts2_harness_eval import results as replay
 from sts2_harness_eval.cases import IncompleteCause, Mismatch, Stage, Unsupported
 from sts2_harness_eval.checkpoints import CheckpointCause
+from sts2_harness_eval.laboratory import LaboratoryError
 from sts2_harness_eval.sample import (
     AfterDecisions,
     BattleEnd,
@@ -47,6 +48,7 @@ class ReasonKind(StrEnum):
     MISMATCH = "mismatch"
     CHECKPOINT = "checkpoint"
     PROTOCOL = "protocol"
+    LABORATORY = "laboratory"
 
 
 class DetailKind(StrEnum):
@@ -134,6 +136,11 @@ class ProtocolReason(WireModel):
     configured: Protocol
 
 
+class LaboratoryReason(WireModel):
+    kind: Literal[ReasonKind.LABORATORY] = ReasonKind.LABORATORY
+    evidence: LaboratoryError
+
+
 class SampleStop(WireModel):
     kind: Literal[ReasonKind.SAMPLE] = ReasonKind.SAMPLE
     cause: StopCause
@@ -154,7 +161,12 @@ class OperatorStop(WireModel):
 
 type Stop = Annotated[SampleStop | NativeStop | OperatorStop, Field(discriminator="kind")]
 type RefusalRecord = Annotated[
-    ReplayReason | AdmissionReason | MismatchReason | CheckpointReason | ProtocolReason,
+    ReplayReason
+    | AdmissionReason
+    | MismatchReason
+    | CheckpointReason
+    | ProtocolReason
+    | LaboratoryReason,
     Field(discriminator="kind"),
 ]
 
@@ -255,6 +267,8 @@ def _refusal(value: Refusal) -> RefusalRecord:
             return CheckpointReason(evidence=value)
         case ProtocolMismatch(recorded, configured):
             return ProtocolReason(recorded=recorded, configured=configured)
+        case LaboratoryError():
+            return LaboratoryReason(evidence=value)
         case _:
             assert_never(value)
 

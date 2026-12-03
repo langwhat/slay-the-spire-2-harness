@@ -59,6 +59,7 @@ from sts2_harness_eval.checkpoints import (
     IdentityRead,
     ReloadTarget,
 )
+from sts2_harness_eval.laboratory import LaboratoryRecipe, MutationStage
 from sts2_harness_eval.native import LoadedTarget, NativeLaunch, NativeRestorer
 from sts2_harness_eval.sample import SampleBudget
 from sts2_harness_eval.takeover import TakeoverCompleted, TakeoverIncomplete
@@ -375,7 +376,14 @@ class FakeRestorer(NativeRestorer):
         )
 
     @asynccontextmanager
-    async def loaded(self, case: Case) -> AsyncGenerator[LoadedTarget]:
+    async def loaded(
+        self,
+        case: Case,
+        *,
+        mutation: LaboratoryRecipe | None = None,
+        mutation_stage: MutationStage = MutationStage.BOUNDARY,
+    ) -> AsyncGenerator[LoadedTarget]:
+        del mutation, mutation_stage
         self.launches += 1
         if self.uncertain:
             raise CheckpointUncertain("Synthetic uncertain load")
@@ -705,8 +713,16 @@ def test_stop_waits_for_submitted_batch_feedback_before_closing_b(
                 return self.respond(request)
 
             @asynccontextmanager
-            async def loaded(self, case: Case) -> AsyncGenerator[LoadedTarget]:
-                async with super().loaded(case) as loaded:
+            async def loaded(
+                self,
+                case: Case,
+                *,
+                mutation: LaboratoryRecipe | None = None,
+                mutation_stage: MutationStage = MutationStage.BOUNDARY,
+            ) -> AsyncGenerator[LoadedTarget]:
+                async with super().loaded(
+                    case, mutation=mutation, mutation_stage=mutation_stage
+                ) as loaded:
                     async with ModClient(
                         "http://B", transport=httpx.MockTransport(self.pending)
                     ) as client:
@@ -793,5 +809,109 @@ def test_stop_waits_for_submitted_batch_feedback_before_closing_b(
             ]
             assert len(settled) == (1 if failure == "feedback" else 2)
             assert all(record.reply is not None for record in settled)
+
+    asyncio.run(scenario())
+
+
+def test_scene_takeover_records_mutation_and_maps_mutation_unsupported(tmp_path: Path) -> None:
+    from sts2_harness.journal import SceneVariant
+    from sts2_harness_eval.execution_record import LaboratoryReason, execution_record
+    from sts2_harness_eval.laboratory import (
+        LaboratoryError,
+        LaboratoryErrorCode,
+        LaboratoryRecipe,
+        MutationStage,
+    )
+    from sts2_harness_eval.native import MutationUnsupported
+    from sts2_harness_eval.takeover import TakeoverCompleted, TakeoverUnsupported
+
+    class RecordingRestorer(FakeRestorer):
+        def __init__(self, directory: Path, case: Case, *, fail_unsupported: bool = False) -> None:
+            super().__init__(directory, case)
+            self.seen_mutations: list[tuple[LaboratoryRecipe | None, MutationStage]] = []
+            self.fail_unsupported = fail_unsupported
+
+        @asynccontextmanager
+        async def loaded(
+            self,
+            case: Case,
+            *,
+            mutation: LaboratoryRecipe | None = None,
+            mutation_stage: MutationStage = MutationStage.BOUNDARY,
+        ) -> AsyncGenerator[LoadedTarget]:
+            self.seen_mutations.append((mutation, mutation_stage))
+            if self.fail_unsupported:
+                raise MutationUnsupported(
+                    LaboratoryError(
+                        code=LaboratoryErrorCode.INVALID_RECIPE,
+                        message="Unknown card id",
+                    )
+                )
+            async with super().loaded(
+                case, mutation=mutation, mutation_stage=mutation_stage
+            ) as loaded:
+                yield loaded
+
+    async def scenario() -> None:
+        case = await source_case(tmp_path / "source.sqlite", start=False)
+        recipe = LaboratoryRecipe(hp=42, add_relics=("RELIC.DATA_DISK",))
+        variant = MaterialVariant(
+            SceneStart(
+                NotesState(other="Mutated"),
+                mutation=recipe,
+                mutation_stage=MutationStage.TARGET,
+            ),
+            (),
+        )
+        restorer = RecordingRestorer(tmp_path, case)
+        async with Llm(
+            configuration(tmp_path),
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(
+                    200,
+                    content=reply(("turn", "combat_act", '{"steps":[{"kind":"end_turn"}]}')),
+                    headers={"Content-Type": "text/event-stream"},
+                )
+            ),
+        ) as model:
+            branch = tmp_path / "mutated.sqlite"
+            result = await take_over(
+                case,
+                restorer,
+                branch,
+                model,
+                PackagedPrompts(),
+                FileDocuments(),
+                SampleBudget(2, 30),
+                stop_requested=lambda: False,
+                variant=variant,
+            )
+            assert isinstance(result, TakeoverCompleted)
+            assert restorer.seen_mutations == [(recipe, MutationStage.TARGET)]
+            with closing(Journal.open(branch)) as journal:
+                assert isinstance(journal.manifest.variant, SceneVariant)
+                assert journal.manifest.variant.mutation == {
+                    "add_relics": ["RELIC.DATA_DISK"],
+                    "hp": 42,
+                }
+                assert journal.manifest.variant.mutation_stage == "target"
+
+            failing = RecordingRestorer(tmp_path, case, fail_unsupported=True)
+            rejected = await take_over(
+                case,
+                failing,
+                tmp_path / "rejected.sqlite",
+                model,
+                PackagedPrompts(),
+                FileDocuments(),
+                SampleBudget(2, 30),
+                stop_requested=lambda: False,
+                variant=variant,
+            )
+            assert isinstance(rejected, TakeoverUnsupported)
+            record = execution_record(rejected)
+            assert record.kind == "unsupported"
+            assert isinstance(record.reason, LaboratoryReason)
+            assert record.reason.evidence.code is LaboratoryErrorCode.INVALID_RECIPE
 
     asyncio.run(scenario())

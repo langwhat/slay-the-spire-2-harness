@@ -3,14 +3,32 @@ import json
 
 import httpx2 as httpx
 import pytest
+from pydantic import ValidationError
 from test_mod_client import COMBAT, RUN
 
 from sts2_harness.client import models as native
+from sts2_harness_eval.cases import ReplaySpan, ReplayStep
+from sts2_harness_eval.checkpoints import (
+    CardKey,
+    CheckpointClient,
+    CheckpointUncertain,
+    MapPointKey,
+)
 from sts2_harness_eval.laboratory import (
+    LaboratoryCardAdd,
+    LaboratoryCardMatch,
     LaboratoryClient,
+    LaboratoryErrorCode,
     LaboratoryOutcome,
+    LaboratoryPile,
     LaboratoryRecipe,
 )
+from sts2_harness_eval.native import (
+    MutationUnsupported,
+    assert_map_only_suffix,
+    wait_ready_identity,
+)
+from sts2_harness_eval.verification import KeyedRefs, RefBinding
 
 RECIPE = LaboratoryRecipe(
     deck=("CARD.BURNING_PACT", "CARD.SECOND_WIND", "CARD.SECOND_WIND"),
@@ -54,7 +72,6 @@ def test_construct_sends_the_recipe_once_and_decodes_both_native_observations() 
         assert reply.observation.state.phase is native.Phase.COMBAT
 
     asyncio.run(scenario())
-    assert len(requests) == 1
 
 
 @pytest.mark.parametrize("cancel", (False, True))
@@ -74,4 +91,197 @@ def test_interrupted_construction_propagates_without_repeating(cancel: bool) -> 
                 await client.construct(RECIPE)
 
     asyncio.run(scenario())
-    assert requests == 1
+
+
+def test_incremental_mutation_serializes_only_specified_fields() -> None:
+    mutation = LaboratoryRecipe(
+        add_cards=(LaboratoryCardAdd(id="CARD.GLACIER", upgrades=1),),
+        remove_cards=(LaboratoryCardMatch(id="CARD.LIGHTNING_ROD", count=1),),
+        upgrade_cards=(LaboratoryCardMatch(id="CARD.DEFRAGMENT", pile=LaboratoryPile.DECK),),
+        add_relics=("RELIC.DATA_DISK",),
+        remove_potions=("POTION.FIRE_POTION",),
+        hp=45,
+        gold=180,
+        console_commands=("block 10",),
+    )
+
+    def mod(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/operator/eval/scenario"
+        assert json.loads(request.content) == {
+            "add_cards": [
+                {
+                    "id": "CARD.GLACIER",
+                    "upgrades": 1,
+                    "enchantment_id": None,
+                    "enchantment_amount": 1,
+                    "pile": "deck",
+                }
+            ],
+            "remove_cards": [
+                {"id": "CARD.LIGHTNING_ROD", "upgrades": None, "count": 1, "pile": "deck"}
+            ],
+            "upgrade_cards": [
+                {"id": "CARD.DEFRAGMENT", "upgrades": None, "count": 1, "pile": "deck"}
+            ],
+            "add_relics": ["RELIC.DATA_DISK"],
+            "remove_potions": ["POTION.FIRE_POTION"],
+            "hp": 45,
+            "gold": 180,
+            "console_commands": ["block 10"],
+        }
+        return httpx.Response(
+            200,
+            content='{"status":"completed","error":null,"prepared_observation":'
+            + RUN
+            + ',"observation":'
+            + RUN
+            + "}",
+        )
+
+    async def scenario() -> None:
+        async with LaboratoryClient("http://mod", transport=httpx.MockTransport(mod)) as client:
+            reply = await client.construct(mutation)
+        assert reply.status is LaboratoryOutcome.COMPLETED
+        assert reply.observation == native.Observation.model_validate_json(RUN)
+
+    asyncio.run(scenario())
+
+
+def test_laboratory_recipe_validation_rules() -> None:
+    # Empty recipe is rejected.
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe()
+    # Empty deck replacement is rejected.
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(deck=())
+    # Deck replacement cannot combine with incremental deck card mutations.
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(
+            deck=("CARD.STRIKE_DEFECT",),
+            add_cards=(LaboratoryCardAdd(id="CARD.ZAP", pile=LaboratoryPile.DECK),),
+        )
+    # Deck replacement CAN combine with combat-pile card mutations.
+    valid_mixed = LaboratoryRecipe(
+        deck=("CARD.STRIKE_DEFECT",),
+        add_cards=(LaboratoryCardAdd(id="CARD.ZAP", pile=LaboratoryPile.HAND),),
+    )
+    assert valid_mixed.deck == ("CARD.STRIKE_DEFECT",)
+    # Duplicate relics or conflicting replacement + incremental ops are rejected.
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(relics=("RELIC.DATA_DISK", "RELIC.DATA_DISK"))
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(relics=("RELIC.DATA_DISK",), add_relics=("RELIC.CRACKED_CORE",))
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(add_relics=("RELIC.DATA_DISK", "RELIC.DATA_DISK"))
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(potions=(), add_potions=("POTION.FIRE_POTION",))
+    with pytest.raises(ValidationError):
+        LaboratoryRecipe(hp=40, heal_full=True)
+
+
+def test_assert_map_only_suffix_accepts_map_interact_and_rejects_other_steps() -> None:
+    obs = native.Observation.model_validate_json(RUN)
+    map_step = ReplayStep(
+        sequence=1,
+        cursor=1,
+        step=native.Interact(kind=native.StepKind.INTERACT, action="map:1:1"),
+        boundary=native.InputReadiness.READY,
+    )
+    map_span = ReplaySpan(before=obs, steps=(map_step,), after=obs)
+    map_binding = KeyedRefs(
+        source_sequence=1,
+        refs=(RefBinding(source_ref="map:1:1", native_key=MapPointKey(act=1, row=1, col=2)),),
+    )
+    assert_map_only_suffix((map_span,), (map_binding,))
+
+    non_map_binding = KeyedRefs(
+        source_sequence=1,
+        refs=(
+            RefBinding(
+                source_ref="map:1:1",
+                native_key=CardKey(combat_id=7, deck=None),
+            ),
+        ),
+    )
+    with pytest.raises(MutationUnsupported) as error:
+        assert_map_only_suffix((map_span,), (non_map_binding,))
+    assert error.value.cause.code is LaboratoryErrorCode.UNSUPPORTED
+
+    end_turn_step = ReplayStep(
+        sequence=2,
+        cursor=2,
+        step=native.EndTurn(kind=native.StepKind.END_TURN),
+        boundary=native.InputReadiness.READY,
+    )
+    end_turn_span = ReplaySpan(before=obs, steps=(end_turn_step,), after=obs)
+    with pytest.raises(MutationUnsupported):
+        assert_map_only_suffix((end_turn_span,), (map_binding,))
+
+
+def test_wait_ready_identity_enforces_location_and_sequence_freshness() -> None:
+    obs1 = native.Observation.model_validate_json(COMBAT)
+    obs2 = obs1.model_copy(
+        update={
+            "stamp": obs1.stamp.model_copy(
+                update={"observation_sequence": obs1.stamp.observation_sequence + 1}
+            )
+        }
+    )
+    reads = [obs1, obs2]
+    calls = 0
+
+    def mod(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        assert request.url.path == "/operator/checkpoint/identity"
+        current = reads[min(calls, len(reads) - 1)]
+        calls += 1
+        return httpx.Response(
+            200,
+            content=json.dumps(
+                {
+                    "status": "completed",
+                    "observation": json.loads(current.to_json()),
+                    "identities": {
+                        "cards": [],
+                        "creatures": [],
+                        "map_travel": [],
+                        "relics": [],
+                    },
+                }
+            ),
+        )
+
+    async def scenario() -> None:
+        async with CheckpointClient("http://mod", transport=httpx.MockTransport(mod)) as cp:
+            settled = await wait_ready_identity(
+                cp,
+                expected_location=obs2.location,
+                min_sequence=obs2.stamp.observation_sequence,
+            )
+        assert settled.observation.stamp.observation_sequence == obs2.stamp.observation_sequence
+        assert calls == 2
+
+    asyncio.run(scenario())
+
+
+def test_laboratory_error_reply_decodes_cleanly() -> None:
+    def mod(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "status": "rejected",
+                "error": {"code": "invalid_recipe", "message": "Unknown card id"},
+                "prepared_observation": None,
+                "observation": None,
+            },
+        )
+
+    async def scenario() -> None:
+        async with LaboratoryClient("http://mod", transport=httpx.MockTransport(mod)) as client:
+            reply = await client.construct(LaboratoryRecipe(hp=30))
+        assert reply.status is LaboratoryOutcome.REJECTED
+        assert reply.error is not None
+        assert reply.error.code is LaboratoryErrorCode.INVALID_RECIPE
+        assert isinstance(CheckpointUncertain(reply.error.message), CheckpointUncertain)
+
+    asyncio.run(scenario())

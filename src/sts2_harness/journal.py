@@ -15,7 +15,15 @@ from importlib import metadata
 from pathlib import Path
 from typing import Annotated, Literal, Self, TypedDict
 
-from pydantic import MISSING, Field, TypeAdapter, ValidationError, field_validator, model_validator
+from pydantic import (
+    MISSING,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from sts2_harness.capacity import (
     CapacityClassifierConfig,
@@ -313,6 +321,8 @@ class SceneVariant(native.WireModel):
     source: SceneSource
     replacements: tuple[ArchivedReplacement, ...]
     initial: SceneInitialConditions
+    mutation: JsonValue | MISSING = MISSING
+    mutation_stage: native.Nonempty | MISSING = MISSING
 
 
 class GapCause(StrEnum):
