@@ -43,6 +43,47 @@ def _project_end_turn_preview(preview: native.EndTurnPreview) -> dict[str, JsonV
     return row
 
 
+def _project_orbs(orbs: native.Orbs) -> dict[str, JsonValue]:
+    row = _json(orbs)
+    filled = len(orbs.slots)
+    row["filled"] = filled
+    if orbs.capacity is not None:
+        empty = max(0, orbs.capacity - filled)
+        row["empty"] = empty
+        if 0 < orbs.capacity == filled:
+            row["next_channel_evicts"] = _json(orbs.slots[0])
+            row["slot_reduction_removes"] = _json(orbs.slots[-1])
+    totals: dict[str, tuple[str, int, int]] = {}
+    for orb in orbs.slots:
+        if orb.definition_id is MISSING:
+            continue
+        passive = orb.passive
+        if isinstance(passive, bool):
+            continue
+        if isinstance(passive, float):
+            if not passive.is_integer():
+                continue
+            passive = int(passive)
+        if not isinstance(passive, int):
+            continue
+        previous = totals.get(orb.definition_id)
+        if previous is None:
+            totals[orb.definition_id] = (orb.name, 1, passive)
+        else:
+            totals[orb.definition_id] = (previous[0], previous[1] + 1, previous[2] + passive)
+    if totals:
+        row["passive_totals"] = [
+            {
+                "definition_id": definition_id,
+                "name": name,
+                "count": count,
+                "passive_sum": passive_sum,
+            }
+            for definition_id, (name, count, passive_sum) in totals.items()
+        ]
+    return row
+
+
 def _json(value: native.WireModel) -> dict[str, JsonValue]:
     return _JSON_OBJECT.validate_json(value.to_json())
 
@@ -429,7 +470,7 @@ class RunDelivery:
             if state.allies is not MISSING:
                 sections["allies"] = [_json(ally) for ally in state.allies]
             if state.orbs is not MISSING:
-                sections["orbs"] = _json(state.orbs)
+                sections["orbs"] = _project_orbs(state.orbs)
             if state.arrow_slots is not MISSING:
                 sections["arrow_slots"] = [_json(slot) for slot in state.arrow_slots]
             if state.melodies is not MISSING:

@@ -52,6 +52,7 @@ class ReasonCode(StrEnum):
     NO_PLAN = "no_plan"
     PENDING_CHOICE = "pending_choice"
     TRAVEL_NOT_AVAILABLE = "travel_not_available"
+    SHOP_REVIEW_REQUIRED = "shop_review_required"
 
 
 class Reason(SemanticValue):
@@ -192,6 +193,41 @@ class PlanData(SemanticValue):
     restoration: PlanRestoration = PlanRestoration()
 
 
+class ShopReviewTrigger(StrEnum):
+    POTION_WITHOUT_FREE_SLOT = "potion_without_free_slot"
+    SKIPPED_CURSE_REMOVAL = "skipped_curse_removal"
+    EXPENSIVE_CARD_OVER_RELIC_OR_REMOVAL = "expensive_card_over_relic_or_removal"
+    MULTI_CARD_IN_LARGE_DECK_SKIPPING_REMOVAL = "multi_card_in_large_deck_skipping_removal"
+    FINAL_ACT_LAST_SHOP_UNSPENT = "final_act_last_shop_unspent"
+
+
+class ShopReviewItem(SemanticValue):
+    name: native.Nonempty
+    definition_id: native.Nonempty | MISSING = MISSING
+    keywords: tuple[native.Nonempty, ...] | MISSING = MISSING
+
+
+class ShopReviewOffer(SemanticValue):
+    offer_ref: native.Nonempty
+    kind: native.OfferKind
+    price: Annotated[int, Field(ge=0)]
+    items: tuple[ShopReviewItem, ...] = ()
+
+
+class ShopReviewData(SemanticValue):
+    triggers: Annotated[tuple[ShopReviewTrigger, ...], Field(min_length=1)]
+    gold: Annotated[int, Field(ge=0)]
+    proposed_spend: Annotated[int, Field(ge=0)]
+    gold_after: Annotated[int, Field(ge=0)]
+    deck_size: Annotated[int, Field(ge=0)]
+    empty_potion_slots: Annotated[int, Field(ge=0)]
+    later_marked_shop_reachable: bool | None = None
+    proposed_purchases: tuple[ShopReviewOffer, ...] = ()
+    skipped_affordable_relics: tuple[ShopReviewOffer, ...] = ()
+    skipped_card_removal_price: Annotated[int, Field(ge=0)] | None = None
+    removable_non_ethereal_curses: tuple[ShopReviewItem, ...] = ()
+
+
 type QueryData = (
     native.InspectData
     | native.CatalogData
@@ -203,6 +239,7 @@ type QueryData = (
     | NotesText
     | NotesUpdated
     | PlanData
+    | ShopReviewData
 )
 
 

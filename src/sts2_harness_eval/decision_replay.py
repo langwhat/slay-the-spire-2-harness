@@ -469,6 +469,8 @@ class DecisionRun(RunAgent):
                     context.set_route_plan(self._plan)
                 elif event.action and not isinstance(event.outcome, Rejected):
                     anchored = False
+                if event.shop_review is not None and anchored:
+                    self._shop_reviewed_node = current.location
                 if event.notes_after is not MISSING:
                     self._notes.write(
                         NotesState.model_validate_json(event.notes_after.model_dump_json()),
@@ -692,6 +694,8 @@ async def _query_result(
         )
     if event.plan is not None:
         return QueryToolResult(outcome.outcome, event.observation, event.plan)
+    if event.shop_review is not None:
+        return QueryToolResult(outcome.outcome, event.observation, event.shop_review)
     if (
         event.document is not None
         or event.knowledge_ids is not None

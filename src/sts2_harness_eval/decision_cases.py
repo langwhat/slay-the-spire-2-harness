@@ -14,7 +14,7 @@ from sts2_harness.game import Catalog, Inspect
 from sts2_harness.journal import DeckContextPolicy
 from sts2_harness.journal_models import NativeSnapshot
 from sts2_harness.note_values import NotesView
-from sts2_harness.results import ActionOutcome, Outcome, PlanData
+from sts2_harness.results import ActionOutcome, Outcome, PlanData, ShopReviewData
 from sts2_harness.tools import ToolName
 
 
@@ -109,6 +109,7 @@ class ResultEvent(native.WireModel):
     notes_summary: str | MISSING = MISSING
     notes_after: NotesView | MISSING = MISSING
     plan: PlanData | None = None
+    shop_review: ShopReviewData | None = None
     document: tuple[str, str | None] | None = None
     knowledge_ids: tuple[str, ...] | None = None
     skill_listing: tuple[int, int] | None = None

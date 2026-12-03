@@ -10,6 +10,7 @@ from sts2_harness.results import (
     ReadCompleted,
     Reason,
     ReasonCode,
+    Rejected,
     RewardBatchCompleted,
     RewardBatchStopped,
     ToolResult,
@@ -38,6 +39,8 @@ class ToolRecoveryBudget:
         outcome = result.outcome
         if isinstance(outcome, (ActionCompleted, RewardBatchCompleted, ReadCompleted)):
             self.reset()
+            return False
+        if isinstance(outcome, Rejected) and outcome.reason.code is ReasonCode.SHOP_REVIEW_REQUIRED:
             return False
         if isinstance(outcome, (ActionStopped, RewardBatchStopped)) and outcome.reason.code not in (
             ReasonCode.CONTROL_UNAVAILABLE,

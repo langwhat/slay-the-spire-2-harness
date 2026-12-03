@@ -68,7 +68,14 @@ from sts2_harness.llm.messages import (
 )
 from sts2_harness.llm.messages_native import MessagesReply
 from sts2_harness.material_text import MaterialParts, MaterialText
-from sts2_harness.results import HandoffCompletion, NotesText, NotesUpdated, Outcome, PlanData
+from sts2_harness.results import (
+    HandoffCompletion,
+    NotesText,
+    NotesUpdated,
+    Outcome,
+    PlanData,
+    ShopReviewData,
+)
 
 
 class BlobKind(StrEnum):
@@ -288,6 +295,7 @@ class DataKind(StrEnum):
     NATIVE = "native"
     NOTES = "notes"
     PLAN = "plan"
+    SHOP_REVIEW = "shop_review"
 
 
 class KnowledgeData(native.WireModel):
@@ -323,8 +331,19 @@ class PlanArchiveData(native.WireModel):
     value: PlanData
 
 
+class ShopReviewArchiveData(native.WireModel):
+    kind: Literal[DataKind.SHOP_REVIEW] = DataKind.SHOP_REVIEW
+    value: ShopReviewData
+
+
 type ArchivedData = (
-    KnowledgeData | DocumentData | SkillsData | NativeData | NotesData | PlanArchiveData
+    KnowledgeData
+    | DocumentData
+    | SkillsData
+    | NativeData
+    | NotesData
+    | PlanArchiveData
+    | ShopReviewArchiveData
 )
 
 
@@ -357,6 +376,8 @@ def archive_data(data: RunProjectedResult) -> ArchivedData | MISSING:
         return NotesData(value=value)
     if isinstance(value, PlanData):
         return PlanArchiveData(value=value)
+    if isinstance(value, ShopReviewData):
+        return ShopReviewArchiveData(value=value)
     return NativeData(value=value)
 
 

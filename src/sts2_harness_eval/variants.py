@@ -29,6 +29,7 @@ from sts2_harness.journal_models import (
     PlanArchiveData,
     PromptReadResult,
     ResultSnapshot,
+    ShopReviewArchiveData,
     SkillListingResult,
     SkillsData,
     SkillSnapshot,
@@ -145,7 +146,7 @@ def _query_data(source: ArchivedData | MISSING) -> QueryData | MISSING:
             ),
             missing_ids=source.missing_ids,
         )
-    assert isinstance(source, (NativeData, NotesData, PlanArchiveData))
+    assert isinstance(source, (NativeData, NotesData, PlanArchiveData, ShopReviewArchiveData))
     return source.value
 
 

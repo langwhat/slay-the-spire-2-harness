@@ -97,7 +97,7 @@ def test_zero_orb_capacity_is_visible_without_fabricating_base_slots() -> None:
         combat = Context(DecisionOwner.COMBAT)
         combat.append_task(CombatActInput(), result.observation)
         view = json.loads(combat.model_input()[-1].text)["observation"]
-        assert view["orbs"] == {"capacity": 0}
+        assert view["orbs"] == {"capacity": 0, "filled": 0, "empty": 0}
         assert "base_orb_slots" not in view["player"]
 
         run = Context(DecisionOwner.RUN)
@@ -112,5 +112,112 @@ def test_zero_orb_capacity_is_visible_without_fabricating_base_slots() -> None:
         ended_run.append_task(RunActInput(), ended.observation)
         view = json.loads(ended_run.model_input()[-1].text)["observation"]
         assert "base_orb_slots" not in view["player"]
+
+    asyncio.run(read())
+
+
+def test_orbs_projection_reports_queue_facts_whether_full_or_partial() -> None:
+    def with_orbs(orbs_json: str) -> str:
+        updated = COMBAT.replace(
+            '"capacity":1,"slots":[{"name":"闪电",\n'
+            '      "definition_id":"ORB.LIGHTNING","passive":0,"evoke":null}]',
+            orbs_json,
+        )
+        assert updated != COMBAT
+        return updated
+
+    partial_payload = with_orbs(
+        '"capacity":3,"slots":[{"name":"Orb Alpha","definition_id":"ORB.SYNTH_A",'
+        '"passive":3.0,"evoke":8}]'
+    )
+    full_payload = with_orbs(
+        '"capacity":3,"slots":['
+        '{"name":"Orb Beta","definition_id":"ORB.SYNTH_B","passive":7,"evoke":10},'
+        '{"name":"Orb Beta (alt)","definition_id":"ORB.SYNTH_B","passive":7.0,"evoke":10},'
+        '{"name":"Orb Gamma","definition_id":"ORB.SYNTH_C","passive":8,"evoke":16}'
+        "]"
+    )
+    unknown_cap_payload = with_orbs(
+        '"capacity":null,"slots":['
+        '{"name":"Orb Beta","definition_id":"ORB.SYNTH_B","passive":0,"evoke":8},'
+        '{"name":"Orb Unknown","passive":4,"evoke":9},'
+        '{"name":"Orb Null","definition_id":"ORB.SYNTH_D","passive":null,"evoke":5}'
+        "]"
+    )
+    overflow_payload = with_orbs(
+        '"capacity":1,"slots":['
+        '{"name":"Orb Alpha","definition_id":"ORB.SYNTH_A","passive":2,"evoke":4},'
+        '{"name":"Orb Beta","definition_id":"ORB.SYNTH_B","passive":5,"evoke":7}'
+        "]"
+    )
+    zero_cap_with_slot_payload = with_orbs(
+        '"capacity":0,"slots":['
+        '{"name":"Orb Alpha","definition_id":"ORB.SYNTH_A","passive":2,"evoke":4}'
+        "]"
+    )
+
+    async def read() -> None:
+        partial_obs = (await read_observation(partial_payload)).observation
+        full_obs = (await read_observation(full_payload)).observation
+        unknown_obs = (await read_observation(unknown_cap_payload)).observation
+        overflow_obs = (await read_observation(overflow_payload)).observation
+        zero_cap_obs = (await read_observation(zero_cap_with_slot_payload)).observation
+
+        # Multi-turn single-Context diff: full -> partial -> compaction safety
+        combat = Context(DecisionOwner.COMBAT)
+        combat.append_task(CombatActInput(), full_obs)
+        full_orbs = json.loads(combat.model_input()[-1].text)["observation"]["orbs"]
+        assert full_orbs["capacity"] == 3
+        assert full_orbs["filled"] == 3
+        assert full_orbs["empty"] == 0
+        assert full_orbs["next_channel_evicts"] == {
+            "definition_id": "ORB.SYNTH_B",
+            "evoke": 10,
+            "name": "Orb Beta",
+            "passive": 7,
+        }
+        assert full_orbs["slot_reduction_removes"] == {
+            "definition_id": "ORB.SYNTH_C",
+            "evoke": 16,
+            "name": "Orb Gamma",
+            "passive": 8,
+        }
+        # Same definition_id merges across localized names and integral float 7.0.
+        assert full_orbs["passive_totals"] == [
+            {"count": 2, "definition_id": "ORB.SYNTH_B", "name": "Orb Beta", "passive_sum": 14},
+            {"count": 1, "definition_id": "ORB.SYNTH_C", "name": "Orb Gamma", "passive_sum": 8},
+        ]
+
+        combat.append_task(CombatActInput(), partial_obs)
+        partial_orbs = json.loads(combat.model_input()[-1].text)["observation"]["orbs"]
+        assert partial_orbs["capacity"] == 3
+        assert partial_orbs["filled"] == 1
+        assert partial_orbs["empty"] == 2
+        assert "next_channel_evicts" not in partial_orbs
+        assert "slot_reduction_removes" not in partial_orbs
+        assert partial_orbs["passive_totals"] == [
+            {"count": 1, "definition_id": "ORB.SYNTH_A", "name": "Orb Alpha", "passive_sum": 3}
+        ]
+
+        combat_unknown = Context(DecisionOwner.COMBAT)
+        combat_unknown.append_task(CombatActInput(), unknown_obs)
+        unknown_orbs = json.loads(combat_unknown.model_input()[-1].text)["observation"]["orbs"]
+        assert unknown_orbs["filled"] == 3
+        assert "empty" not in unknown_orbs
+        assert "next_channel_evicts" not in unknown_orbs
+        assert "slot_reduction_removes" not in unknown_orbs
+        # Missing definition_id and passive=None are excluded from passive_totals; passive=0 stays.
+        assert unknown_orbs["passive_totals"] == [
+            {"count": 1, "definition_id": "ORB.SYNTH_B", "name": "Orb Beta", "passive_sum": 0}
+        ]
+
+        # Inconsistent capacity (filled > capacity or capacity=0 with orbs) omits single-orb
+        # eviction/reduction predictions.
+        for inconsistent_obs in (overflow_obs, zero_cap_obs):
+            ctx = Context(DecisionOwner.COMBAT)
+            ctx.append_task(CombatActInput(), inconsistent_obs)
+            orbs = json.loads(ctx.model_input()[-1].text)["observation"]["orbs"]
+            assert "next_channel_evicts" not in orbs
+            assert "slot_reduction_removes" not in orbs
 
     asyncio.run(read())

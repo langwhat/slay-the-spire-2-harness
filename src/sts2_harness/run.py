@@ -74,6 +74,7 @@ from sts2_harness.results import (
     Suggestion,
 )
 from sts2_harness.route_plan import MovementStatus, RoutePlan, reconcile_plan
+from sts2_harness.shop_review import review_shop_proposal
 from sts2_harness.tools import ToolCatalog, ToolName, unique_fields
 from sts2_harness.tools.inputs import (
     RunNext,
@@ -250,6 +251,7 @@ class RunAgent(Agent):
         self._pending_auto: tuple[AutomaticProgress, native.Observation] | None = None
         self._force_strategy = False
         self._shop_strategy_node: native.Location | None = None
+        self._shop_reviewed_node: native.Location | None = None
         self._plan: RoutePlan | None = None
         self._plan_identity: tuple[str, str | None, int | None] | None = None
         self._card_reports = card_reports if card_reports is not None else []
@@ -333,7 +335,56 @@ class RunAgent(Agent):
         self, call: ToolCall, task: DecisionTask, observation: native.Observation
     ) -> ActionProposal | CardRewardPlan | QueryToolResult:
         if call.name == ToolName.RUN_ACT:
-            result = await self._tools.dispatch_action(call, task)
+
+            async def review_shop(proposal: ActionProposal) -> QueryToolResult | None:
+                if not (
+                    isinstance(observation.state, native.RunState)
+                    and observation.state.screen is native.RunScreen.SHOP
+                ):
+                    return None
+                current = await self._tools.current()
+                if current is not None:
+                    if isinstance(
+                        task, ActTask
+                    ) and current.location != native.Location.model_validate(
+                        task.expected_route.model_dump()
+                    ):
+                        return self._route_rejected(
+                            ReasonCode.ROLE_CHANGED, "The action route changed.", current
+                        )
+                    target = current
+                else:
+                    target = observation
+                if self._shop_reviewed_node == target.location:
+                    return None
+                review = review_shop_proposal(target, proposal)
+                if review is None:
+                    return None
+                self._shop_reviewed_node = target.location
+                return QueryToolResult(
+                    Rejected(
+                        reason=Reason(
+                            code=ReasonCode.SHOP_REVIEW_REQUIRED,
+                            message=(
+                                "Shop steps and notes were not applied; one-time factual summary "
+                                "of the proposed shop transaction and remaining shop options."
+                            ),
+                        ),
+                        suggested_actions=(
+                            Suggestion(
+                                message=(
+                                    "Submit run_act (unchanged or revised, including any notes "
+                                    "update); this shop node will not trigger "
+                                    "shop_review_required again."
+                                )
+                            ),
+                        ),
+                    ),
+                    None,
+                    review,
+                )
+
+            result = await self._tools.dispatch_action(call, task, before_commit=review_shop)
             return (
                 replace(result, allow_map_travel=False)
                 if isinstance(result, ActionProposal)

@@ -77,6 +77,7 @@ from sts2_harness.results import (
     PlanData,
     QueryToolResult,
     ReadCompleted,
+    ShopReviewData,
 )
 from sts2_harness.route_plan import RoutePlan, reconcile_plan
 from sts2_harness.run import RunRole, run_observation
@@ -681,6 +682,8 @@ def _events(
                     )
                 elif isinstance(data, PlanData):
                     event = event.model_copy(update={"plan": data})
+                elif isinstance(data, ShopReviewData):
+                    event = event.model_copy(update={"shop_review": data})
                 else:
                     event = event.model_copy(update={"native_data": data})
             events.append(event)

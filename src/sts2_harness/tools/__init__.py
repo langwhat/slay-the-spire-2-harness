@@ -255,6 +255,8 @@ class ToolCatalog:
         call: ToolCall,
         task: DecisionTask,
         observation: native.Observation | None = None,
+        *,
+        before_commit: Callable[[ActionProposal], Awaitable[QueryToolResult | None]] | None = None,
     ) -> ActionProposal | QueryToolResult:
         if call.name != self.action_name or call.name not in self._names:
             return QueryToolResult(
@@ -300,17 +302,6 @@ class ToolCatalog:
                 ),
                 observation,
             )
-        if isinstance(query, (RunAct, ExternalRunAct)) and query.notes is not MISSING:
-            current = await self._current()
-            if current is not None and current.location != native.Location.model_validate(
-                task.expected_route.model_dump()
-            ):
-                return QueryToolResult(
-                    _problem(ReasonCode.ROLE_CHANGED, "The action route changed."), current
-                )
-            written = await self.write_notes(query.notes, current)
-            if not isinstance(written.outcome, ReadCompleted):
-                return written
         steps: list[ActionStep | SelectStep | RerollCardRewardStep] = []
         for step in query.steps:
             if isinstance(step, native.Select):
@@ -339,7 +330,23 @@ class ToolCatalog:
                 steps.append(ActionStep(ActionKind.INTERACT, step.action))
             else:
                 steps.append(ActionStep(ActionKind.END_TURN))
-        return ActionProposal(tuple(steps), None if query.reason is MISSING else query.reason)
+        proposal = ActionProposal(tuple(steps), None if query.reason is MISSING else query.reason)
+        if before_commit is not None:
+            blocked = await before_commit(proposal)
+            if blocked is not None:
+                return blocked
+        if isinstance(query, (RunAct, ExternalRunAct)) and query.notes is not MISSING:
+            current = await self._current()
+            if current is not None and current.location != native.Location.model_validate(
+                task.expected_route.model_dump()
+            ):
+                return QueryToolResult(
+                    _problem(ReasonCode.ROLE_CHANGED, "The action route changed."), current
+                )
+            written = await self.write_notes(query.notes, current)
+            if not isinstance(written.outcome, ReadCompleted):
+                return written
+        return proposal
 
     async def _notes(self, call: ToolCall, *, handoff: bool) -> QueryToolResult:
         observation = await self._current()

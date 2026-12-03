@@ -73,6 +73,10 @@ _ROOM_CODES = {
 }
 
 
+def room_code(room: MapRoom) -> str:
+    return _ROOM_CODES[room]
+
+
 def _coordinates(position: str) -> tuple[int, int]:
     row, col = position.removeprefix("map:").split(":")
     return int(row), int(col)
