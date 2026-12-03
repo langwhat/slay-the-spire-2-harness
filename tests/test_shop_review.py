@@ -278,41 +278,50 @@ def _shop_observation(
 
 
 def test_shop_review_triggers_and_counterfactual_guards() -> None:
-    # 1. Expensive card (>=60g) skipping affordable relic and removal in >=30-card deck
+    # 1. Ordinary expensive/multi-card purchases without removable curses do not false-trigger.
     obs = _shop_observation(gold=220, deck_size=32, relic_price=160, removal_price=100)
     proposal = ActionProposal((ActionStep(ActionKind.INTERACT, "buy_card_1"),))
-    review = review_shop_proposal(obs, proposal)
-    assert review is not None
-    assert ShopReviewTrigger.EXPENSIVE_CARD_OVER_RELIC_OR_REMOVAL in review.triggers
-    assert review.gold == 220
-    assert review.proposed_spend == 75
-    assert review.gold_after == 145
-    assert len(review.skipped_affordable_relics) == 1
-    assert review.skipped_card_removal_price == 100
+    assert review_shop_proposal(obs, proposal) is None
 
-    # 2. Trailing over-budget / duplicate / invalid steps cannot bypass review of earlier buy.
+    multi_card = ActionProposal(
+        (
+            ActionStep(ActionKind.INTERACT, "buy_card_1"),
+            ActionStep(ActionKind.INTERACT, "buy_card_2"),
+        )
+    )
+    assert (
+        review_shop_proposal(
+            _shop_observation(gold=200, deck_size=30, with_relic=False, card_prices=(45, 45)),
+            multi_card,
+        )
+        is None
+    )
+
+    # 2. Trailing over-budget / duplicate / invalid steps cannot bypass curse-skip review.
     for trailing in (
         ActionStep(ActionKind.INTERACT, "buy_relic_1"),  # 75 + 160 > 200 over-budget
         ActionStep(ActionKind.INTERACT, "buy_card_1"),  # duplicate offer
         ActionStep(ActionKind.INTERACT, "missing_ref"),  # invalid trailing ref
     ):
         bypass = ActionProposal((ActionStep(ActionKind.INTERACT, "buy_card_1"), trailing))
-        bypass_review = review_shop_proposal(_shop_observation(gold=200, deck_size=32), bypass)
+        bypass_review = review_shop_proposal(
+            _shop_observation(gold=200, deck_size=32, with_curse=True), bypass
+        )
         assert bypass_review is not None
-        assert ShopReviewTrigger.EXPENSIVE_CARD_OVER_RELIC_OR_REMOVAL in bypass_review.triggers
+        assert ShopReviewTrigger.SKIPPED_CURSE_REMOVAL in bypass_review.triggers
         assert bypass_review.proposed_spend == 75
 
     # Disabled buy or post-close buy is not counted as an executable purchase.
     assert (
         review_shop_proposal(
-            _shop_observation(gold=200, deck_size=32, card_enabled=False),
+            _shop_observation(gold=200, deck_size=32, with_curse=True, card_enabled=False),
             ActionProposal((ActionStep(ActionKind.INTERACT, "buy_card_1"),)),
         )
         is None
     )
     assert (
         review_shop_proposal(
-            _shop_observation(gold=200, deck_size=32, later_shop=True),
+            _shop_observation(gold=200, deck_size=32, act=2, with_curse=True, later_shop=True),
             ActionProposal(
                 (
                     ActionStep(ActionKind.INTERACT, "close"),
@@ -388,21 +397,7 @@ def test_shop_review_triggers_and_counterfactual_guards() -> None:
     )
     assert review_shop_proposal(unrem_obs, pot_only) is None
 
-    # 7. Multi-card in >=30-card deck skipping removal triggers
-    multi_card = ActionProposal(
-        (
-            ActionStep(ActionKind.INTERACT, "buy_card_1"),
-            ActionStep(ActionKind.INTERACT, "buy_card_2"),
-        )
-    )
-    multi_review = review_shop_proposal(
-        _shop_observation(gold=200, deck_size=30, with_relic=False, card_prices=(45, 45)),
-        multi_card,
-    )
-    assert multi_review is not None
-    assert multi_review.triggers == (ShopReviewTrigger.MULTI_CARD_IN_LARGE_DECK_SKIPPING_REMOVAL,)
-
-    # 8. Step-order potion slot checks
+    # 7. Step-order potion slot checks
     full_belt_obs = _shop_observation(
         gold=200,
         deck_size=22,
@@ -556,9 +551,7 @@ def test_run_agent_reviews_high_risk_shop_once_without_mutating_notes_or_budget(
         assert isinstance(tool_outputs[0].outcome, Rejected)
         assert tool_outputs[0].outcome.reason.code is ReasonCode.SHOP_REVIEW_REQUIRED
         assert isinstance(tool_outputs[0].data, ShopReviewData)
-        assert (
-            ShopReviewTrigger.EXPENSIVE_CARD_OVER_RELIC_OR_REMOVAL in tool_outputs[0].data.triggers
-        )
+        assert ShopReviewTrigger.SKIPPED_CURSE_REMOVAL in tool_outputs[0].data.triggers
 
     asyncio.run(scenario())
 
@@ -566,7 +559,9 @@ def test_run_agent_reviews_high_risk_shop_once_without_mutating_notes_or_budget(
 def test_run_agent_executes_unchanged_shop_proposal_on_second_call_without_looping(
     tmp_path: Path,
 ) -> None:
-    shop_obs = _shop_observation(gold=220, deck_size=34, relic_price=160, removal_price=100)
+    shop_obs = _shop_observation(
+        gold=220, deck_size=34, with_curse=True, relic_price=160, removal_price=100
+    )
     notes = Notes(NotesState())
     same_call = {"steps": [{"kind": "interact", "action": "buy_card_1"}]}
     http = RunHTTP(

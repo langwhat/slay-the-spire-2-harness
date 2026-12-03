@@ -19,8 +19,6 @@ from sts2_harness.results import (
     ShopReviewTrigger,
 )
 
-_EXPENSIVE_CARD_GOLD = 60
-_LARGE_DECK_CARDS = 30
 _SHOP_ROOM_CODE = room_code(MapRoom.SHOP)
 
 
@@ -192,16 +190,12 @@ def review_shop_proposal(
     proposed_spend = gold - gold_remaining
     gold_after = gold_remaining
 
-    bought_relics = tuple(
-        item for item in proposed_purchases if item.kind is native.OfferKind.RELIC
-    )
     bought_cards = tuple(item for item in proposed_purchases if item.kind is native.OfferKind.CARD)
     bought_potions = tuple(
         item for item in proposed_purchases if item.kind is native.OfferKind.POTION
     )
     bought_removal = any(item.kind is native.OfferKind.SERVICE for item in proposed_purchases)
 
-    card_spend = sum(item.price for item in bought_cards)
     non_relic_spend = sum(
         item.price
         for item in proposed_purchases
@@ -257,26 +251,6 @@ def review_shop_proposal(
         )
     ):
         triggers.append(ShopReviewTrigger.SKIPPED_CURSE_REMOVAL)
-
-    has_expensive_card = any(item.price >= _EXPENSIVE_CARD_GOLD for item in bought_cards)
-    can_afford_skipped_relic = not bought_relics and any(
-        relic.price <= gold_after + card_spend for relic in skipped_relics
-    )
-    can_afford_skipped_removal = (
-        skipped_removal_price is not None
-        and skipped_removal_price <= gold_after + card_spend
-        and (deck_size >= _LARGE_DECK_CARDS or bool(curses))
-    )
-    if has_expensive_card and (can_afford_skipped_relic or can_afford_skipped_removal):
-        triggers.append(ShopReviewTrigger.EXPENSIVE_CARD_OVER_RELIC_OR_REMOVAL)
-
-    if (
-        len(bought_cards) >= 2
-        and deck_size >= _LARGE_DECK_CARDS
-        and skipped_removal_price is not None
-        and skipped_removal_price <= gold_after + card_spend
-    ):
-        triggers.append(ShopReviewTrigger.MULTI_CARD_IN_LARGE_DECK_SKIPPING_REMOVAL)
 
     if exits_shop and is_final_act and later_marked_shop is False:
         unspent_relic = any(relic.price <= gold_after for relic in skipped_relics)

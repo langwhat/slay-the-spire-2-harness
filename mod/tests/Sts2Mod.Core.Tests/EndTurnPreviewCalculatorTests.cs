@@ -365,4 +365,30 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(0, preview.RetainedBlock);
         Assert.Equal(true, preview.Lethal);
     }
+
+    [Fact]
+    public void Stage3a_CombatEndingInOrbStage_SkipsHandSelfDamageStage4AndEnemyAttacks()
+    {
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(25, 75, PlayerBlock: 0)
+        {
+            FrostOrbTotalBlock = 4,
+            CombatEndsInOrbStage = true,
+            HandSelfDamages = [new HandTurnEndDamage(Amount: 6, Unblockable: true)],
+            ConstrictDamage = 10,
+            DisintegrationDamage = 6,
+            PlayerDoomAmount = 99,
+            EnemyAttacks = [new EnemyAttackHit(30, 1)],
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+        });
+
+        Assert.Equal(EndTurnCertainty.Exact, preview.Certainty);
+        Assert.Equal(4, preview.BlockBeforeEnemies);
+        Assert.Equal(0, preview.HandSelfDamage);
+        Assert.Equal(0, preview.OtherSelfDamage);
+        Assert.Equal(0, preview.IncomingAttackDamage);
+        Assert.Equal(0, preview.PlayerHpLoss);
+        Assert.Equal(25, preview.PlayerHpAfter);
+        Assert.Equal(0, preview.RetainedBlock);
+        Assert.Equal(false, preview.Lethal);
+    }
 }

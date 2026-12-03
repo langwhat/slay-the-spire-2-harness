@@ -20,7 +20,7 @@ The current stretch ID in `map.next` continues from the current room; a node ID 
 
 A run races deck power against unavoidable, escalating act Bosses. Power comes from relics, cards, upgrades, removals, and potions; HP and gold pay for them.
 
-- Relics act every remaining fight at zero draw and energy cost, and Elites also raise Rare card odds—so Elites pay most in Act 1 and least in the final act. Relics granting block, energy, or draw also reduce damage taken while the core arrives.
+- Relics act every remaining fight at zero draw and energy cost, and Elites also raise Rare card odds—earlier Elites pay out across more fights, while safe late Elites still add permanent relics and Rare odds for final Bosses. Relics granting block, energy, or draw also reduce damage taken while the core arrives.
 - Keep enough HP to reach the next recovery and enter each Boss safely; spend surplus HP on power (Elites for relics, normal fights for cards and gold). Act 1 is the cheapest place to trade HP for lasting power.
 - Potions answer dangerous fights or turns; the deck must win ordinary fights without them. Distinguish lasting Boss-grade potions (battle-long scaling, free Powers, duplication, permanent debuffs, debuff immunity, multi-turn resources) from disposable flat or single-turn potions, which decay as enemy HP rises and are best spent earlier to save HP, unlock Elites, or free slots for Boss-grade potions.
 - Random card generation in combat draws evenly from its pool without reward/shop rarity weighting, so rare and high-cost cards appear frequently.
@@ -47,7 +47,7 @@ Act-progressive routing:
 
 - Act 1: once early frontload and mitigation hold, favor Elites over extra low-reward normal fights for relics and Rare card odds whenever HP covers a bad opening and recovery or manageable rooms follow.
 - Middle acts: take Elites when normal fights end cleanly with low HP loss and remaining HP reaches the next recovery; detour around Elites whose rules the deck cannot answer. Prefer productive combats over unvetted `?` rooms when fights are clean and the deck still wants gold, cards, or potions.
-- Final act: take late Elites only when every candidate dies cleanly without draining HP or Boss-grade potions needed ahead; favor Shops over unvetted `?` variance when holding gold to convert into relics, removals, or Boss-grade potions before final Boss fight(s) (unless urgent healing or thinning requires events).
+- Final act: weigh each Elite's worst-candidate HP/potion loss and upcoming recovery against competing rooms (such as high-value Shops or campfires)—actively take 1–2 safe Elites when your deck clears candidates cleanly to add relics and Rare odds for final Bosses, detouring when HP is tight, a candidate counters your deck, or a competing Shop converts gold or relic triggers better; favor Shops over unvetted `?` variance when holding gold to convert into relics, removals, or Boss-grade potions before final Boss fight(s) (unless urgent healing or thinning requires events).
 
 Do not default to the safest path or a fixed HP/Elite target. Ask which fights precede recovery, what forks remain after seeing early results, and whether HP spent now would cause a later loss or only trim overflowing healing.
 

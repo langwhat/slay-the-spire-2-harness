@@ -59,7 +59,9 @@ def test_current_deck_counts_are_independent_of_battle_history() -> None:
         "upgraded_pct": 0.0,
         "circulating": 4,
         "non_circulating": 0,
+        "zero_cost_playable": 1,
         "high_cost_circulating": 1,
+        "high_cost_powers": 0,
         "basic_and_curse_pct": 0.0,
         "circulating_avg_energy": 1.33,
         "base_draw": 2,
@@ -266,6 +268,8 @@ def test_card_type_normalization_is_case_insensitive_across_all_counts() -> None
     assert stats["attacks"] == 1
     assert stats["skills"] == 1
     assert stats["powers"] == 1
+    assert stats["zero_cost_playable"] == 0
+    assert stats["high_cost_powers"] == 1
     assert stats["curses_and_statuses"] == 2
     assert stats["circulating"] == 4
     assert stats["basic_and_curse_pct"] == 50.0

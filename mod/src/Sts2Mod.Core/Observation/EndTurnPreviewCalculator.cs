@@ -37,6 +37,7 @@ public sealed record EndTurnPreviewInput(
 
     // Stage 3: OrbQueue.BeforeTurnEnd -> Ethereal -> OnTurnEndInHand
     public int FrostOrbTotalBlock { get; init; }
+    public bool CombatEndsInOrbStage { get; init; }
     public int EtherealExhaustBlock { get; init; }
     public ImmutableArray<HandTurnEndDamage> HandSelfDamages { get; init; } = [];
 
@@ -129,70 +130,77 @@ public static class EndTurnPreviewCalculator
         // Stage 3: OrbQueue.BeforeTurnEnd (FrostOrb passive) -> Ethereal exhaust -> OnTurnEndInHand.
         if (input.FrostOrbTotalBlock > 0)
             shadow.PlayerBlock += input.FrostOrbTotalBlock;
-        if (input.EtherealExhaustBlock > 0)
-            shadow.PlayerBlock += input.EtherealExhaustBlock;
 
-        if (!input.HandSelfDamages.IsDefaultOrEmpty)
-        {
-            foreach (var cardDamage in input.HandSelfDamages)
-            {
-                if (cardDamage.Ethereal && cardDamage.ShouldEtherealTrigger)
-                    continue;
-                if (cardDamage.Amount <= 0 || shadow.PlayerHp <= 0)
-                    continue;
-                shadow.HandSelfDamage += cardDamage.Amount;
-                ApplyDamage(ref shadow, cardDamage.Amount, cardDamage.Unblockable, isPoweredAttack: false, input);
-            }
-        }
-
-        // Stage 4: AfterSideTurnEnd (ConstrictPower, player DoomPower) & AfterSideTurnEndLate (DisintegrationPower).
-        if (input.ConstrictDamage > 0 && shadow.PlayerHp > 0)
-        {
-            shadow.OtherSelfDamage += input.ConstrictDamage;
-            ApplyDamage(ref shadow, input.ConstrictDamage, unblockable: false, isPoweredAttack: false, input);
-        }
-
-        if (input.PlayerDoomAmount > 0 && shadow.PlayerHp > 0 && input.PlayerDoomAmount >= shadow.PlayerHp)
-        {
-            shadow.OtherSelfDamage += shadow.PlayerHp;
-            shadow.PlayerHpLoss += shadow.PlayerHp;
-            shadow.PlayerHp = 0;
-        }
-
-        if (input.DisintegrationDamage > 0 && shadow.PlayerHp > 0)
-        {
-            shadow.OtherSelfDamage += input.DisintegrationDamage;
-            ApplyDamage(ref shadow, input.DisintegrationDamage, unblockable: false, isPoweredAttack: false, input);
-        }
-
-        var blockBeforeEnemies = shadow.PlayerBlock;
-
-        // Stage 5 & 6: Extra turn skips enemy turn; otherwise resolve visible enemy AttackIntents in order.
         var incomingAttackDamage = 0;
-        if (!input.TakesExtraTurn && !input.EnemyAttacks.IsDefaultOrEmpty)
+        var blockBeforeEnemies = shadow.PlayerBlock;
+        var retainedBlock = 0;
+
+        if (!input.CombatEndsInOrbStage)
         {
-            foreach (var attack in input.EnemyAttacks)
-            {
-                var damagePerHit = Math.Max(0, attack.DamagePerHit);
-                var repeats = Math.Max(0, attack.Repeats);
-                if (damagePerHit == 0 || repeats == 0)
-                    continue;
+            if (input.EtherealExhaustBlock > 0)
+                shadow.PlayerBlock += input.EtherealExhaustBlock;
 
-                incomingAttackDamage += damagePerHit * repeats;
-                for (var hit = 0; hit < repeats; hit++)
-                    ApplyDamage(ref shadow, damagePerHit, unblockable: false, isPoweredAttack: true, input);
+            if (!input.HandSelfDamages.IsDefaultOrEmpty)
+            {
+                foreach (var cardDamage in input.HandSelfDamages)
+                {
+                    if (cardDamage.Ethereal && cardDamage.ShouldEtherealTrigger)
+                        continue;
+                    if (cardDamage.Amount <= 0 || shadow.PlayerHp <= 0)
+                        continue;
+                    shadow.HandSelfDamage += cardDamage.Amount;
+                    ApplyDamage(ref shadow, cardDamage.Amount, cardDamage.Unblockable, isPoweredAttack: false, input);
+                }
             }
-        }
 
-        // Stage 7: Next-turn retained block.
-        var retainedBlock = shadow.PlayerHp <= 0
-            ? 0
-            : input.BlockRetention switch
+            // Stage 4: AfterSideTurnEnd (ConstrictPower, player DoomPower) & AfterSideTurnEndLate (DisintegrationPower).
+            if (input.ConstrictDamage > 0 && shadow.PlayerHp > 0)
             {
-                EndTurnBlockRetentionKind.KeepAll => shadow.PlayerBlock,
-                EndTurnBlockRetentionKind.LoseUpTo => Math.Max(0, shadow.PlayerBlock - Math.Max(0, input.BlockRetentionLoss)),
-                _ => 0,
-            };
+                shadow.OtherSelfDamage += input.ConstrictDamage;
+                ApplyDamage(ref shadow, input.ConstrictDamage, unblockable: false, isPoweredAttack: false, input);
+            }
+
+            if (input.PlayerDoomAmount > 0 && shadow.PlayerHp > 0 && input.PlayerDoomAmount >= shadow.PlayerHp)
+            {
+                shadow.OtherSelfDamage += shadow.PlayerHp;
+                shadow.PlayerHpLoss += shadow.PlayerHp;
+                shadow.PlayerHp = 0;
+            }
+
+            if (input.DisintegrationDamage > 0 && shadow.PlayerHp > 0)
+            {
+                shadow.OtherSelfDamage += input.DisintegrationDamage;
+                ApplyDamage(ref shadow, input.DisintegrationDamage, unblockable: false, isPoweredAttack: false, input);
+            }
+
+            blockBeforeEnemies = shadow.PlayerBlock;
+
+            // Stage 5 & 6: Extra turn skips enemy turn; otherwise resolve visible enemy AttackIntents in order.
+            if (!input.TakesExtraTurn && !input.EnemyAttacks.IsDefaultOrEmpty)
+            {
+                foreach (var attack in input.EnemyAttacks)
+                {
+                    var damagePerHit = Math.Max(0, attack.DamagePerHit);
+                    var repeats = Math.Max(0, attack.Repeats);
+                    if (damagePerHit == 0 || repeats == 0)
+                        continue;
+
+                    incomingAttackDamage += damagePerHit * repeats;
+                    for (var hit = 0; hit < repeats; hit++)
+                        ApplyDamage(ref shadow, damagePerHit, unblockable: false, isPoweredAttack: true, input);
+                }
+            }
+
+            // Stage 7: Next-turn retained block.
+            retainedBlock = shadow.PlayerHp <= 0
+                ? 0
+                : input.BlockRetention switch
+                {
+                    EndTurnBlockRetentionKind.KeepAll => shadow.PlayerBlock,
+                    EndTurnBlockRetentionKind.LoseUpTo => Math.Max(0, shadow.PlayerBlock - Math.Max(0, input.BlockRetentionLoss)),
+                    _ => 0,
+                };
+        }
 
         var uncertainFactors = DeduplicateFactors(input.UncertainFactors);
         var certainty = uncertainFactors.IsEmpty ? EndTurnCertainty.Exact : EndTurnCertainty.Partial;

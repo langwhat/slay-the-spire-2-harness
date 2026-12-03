@@ -309,6 +309,43 @@ internal static class EndTurnPreviewReader
     private static readonly PropertyInfo? BurningSticksUsedProp =
         AccessTools.Property(typeof(BurningSticks), "WasUsedThisCombat");
 
+    private static readonly ImmutableHashSet<string> EnemyLightningReactionHooks =
+    [
+        "BeforeDamageReceived",
+        "AfterDamageReceived",
+        "AfterDamageReceivedLate",
+        "AfterBlockBroken",
+        "AfterBlockCleared",
+        "AfterCurrentHpChanged",
+        "ModifyDamageAdditive",
+        "ModifyDamageMultiplicative",
+        "ModifyDamageCap",
+        "ModifyHpLostBeforeOsty",
+        "ModifyHpLostBeforeOstyLate",
+        "ModifyHpLostAfterOsty",
+        "ModifyHpLostAfterOstyLate",
+        "ModifyPreBlockDamageTarget",
+        "ModifyUnblockedDamageTarget",
+        "BeforeDeath",
+        "AfterDeath",
+        "ShouldDie",
+        "ShouldDieLate",
+        "ShouldStopCombatFromEnding",
+    ];
+
+    private static readonly ImmutableHashSet<Type> BaseHookModelTypes =
+    [
+        typeof(AbstractModel),
+        typeof(CardModel),
+        typeof(RelicModel),
+        typeof(PowerModel),
+        typeof(MonsterModel),
+        typeof(OrbModel),
+        typeof(EnchantmentModel),
+        typeof(AfflictionModel),
+        typeof(PotionModel),
+    ];
+
     public static EndTurnPreview? TryCapture(RunState run, CombatState combat, Player player, TurnActivity? turnActivity)
     {
         try
@@ -434,9 +471,16 @@ internal static class EndTurnPreviewReader
         var platingBlock = ModifyUnpoweredBlock(combat, actor, rawPlatingBlock);
         var rippleBasinBlock = ModifyUnpoweredBlock(combat, actor, rawRippleBasinBlock);
 
-        // Stage 3a: OrbQueue.BeforeTurnEnd (FrostOrb passive x ModifyOrbPassiveTriggerCount).
+        // Stage 3a: OrbQueue.BeforeTurnEnd (FrostOrb passive x ModifyOrbPassiveTriggerCount,
+        // plus provable single-target LightningOrb passive when only one clean enemy is hittable).
         var frostOrbTotalBlock = 0;
         var hasFrostOrb = false;
+        var combatEndsInOrbStage = false;
+        var singleLightningTarget = TryFindProvableSingleLightningTarget(combat, actor, livingEnemies);
+        var singleTargetBlock = singleLightningTarget is not null ? Math.Max(0, singleLightningTarget.Block) : 0;
+        var singleTargetHp = singleLightningTarget is not null ? Math.Max(0, singleLightningTarget.CurrentHp) : 0;
+        var lightningTargetUncertain = false;
+
         foreach (var orb in pcs.OrbQueue.Orbs)
         {
             var triggerCount = Hook.ModifyOrbPassiveTriggerCount(combat, orb, 1, out _);
@@ -452,19 +496,59 @@ internal static class EndTurnPreviewReader
                     break;
                 case LightningOrb:
                     if (triggerCount > 0 && livingEnemies.Count > 0)
-                        uncertain.Add($"{FormatModel(orb)} random-target end-of-turn damage");
+                    {
+                        var perHit = Math.Max(0, (int)decimal.Truncate(orb.PassiveVal));
+                        if (!lightningTargetUncertain
+                            && singleLightningTarget is not null
+                            && IsUnmodifiedSingleLightningHit(run, combat, actor, singleLightningTarget, perHit))
+                        {
+                            for (var hit = 0; hit < triggerCount; hit++)
+                            {
+                                var remaining = perHit;
+                                if (singleTargetBlock > 0)
+                                {
+                                    var blocked = Math.Min(singleTargetBlock, remaining);
+                                    singleTargetBlock -= blocked;
+                                    remaining -= blocked;
+                                }
+                                if (remaining > 0)
+                                {
+                                    singleTargetHp = Math.Max(0, singleTargetHp - remaining);
+                                    if (singleTargetHp <= 0)
+                                    {
+                                        combatEndsInOrbStage = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        else
+                        {
+                            lightningTargetUncertain = true;
+                            uncertain.Add($"{FormatModel(orb)} random-target end-of-turn damage");
+                        }
+                    }
                     break;
                 case GlassOrb:
                     if (triggerCount > 0 && livingEnemies.Count > 0)
+                    {
+                        lightningTargetUncertain = true;
                         uncertain.Add($"{FormatModel(orb)} end-of-turn AOE damage may kill an attacker");
+                    }
                     break;
                 case DarkOrb or PlasmaOrb:
                     break;
                 default:
                     if (EndTurnHookRegistry.OverridesAnyAuditedHook(orb.GetType()))
+                    {
+                        lightningTargetUncertain = true;
                         uncertain.Add($"unmodeled end-of-turn orb: {FormatModel(orb)}");
+                    }
                     break;
             }
+
+            if (combatEndsInOrbStage)
+                break;
         }
 
         // Stage 3b: Hand ethereal exhaust & OnTurnEndInHand cards.
@@ -613,7 +697,7 @@ internal static class EndTurnPreviewReader
         var anyAttackIntent = false;
         var anySummonIntent = false;
 
-        if (!takesExtraTurn)
+        if (!takesExtraTurn && !combatEndsInOrbStage)
         {
             for (var i = 0; i < livingEnemies.Count; i++)
             {
@@ -668,7 +752,7 @@ internal static class EndTurnPreviewReader
             }
         }
 
-        if (!takesExtraTurn && anyAttackIntent)
+        if (!takesExtraTurn && !combatEndsInOrbStage && anyAttackIntent)
         {
             var couplingDetected = anySummonIntent;
             for (var i = 0; !couplingDetected && i < livingEnemies.Count; i++)
@@ -716,21 +800,22 @@ internal static class EndTurnPreviewReader
         }
 
         // Scan all active combat hook listeners for uncertain or unmodeled end-of-turn/damage hooks.
-        var hasPlayerSelfDamage = handDamages.Count > 0 || constrictDamage > 0 || disintegrationDamage > 0;
+        var hasPlayerSelfDamage = !combatEndsInOrbStage
+            && (handDamages.Count > 0 || constrictDamage > 0 || disintegrationDamage > 0);
         var hasEndTurnBlockGain = (actor.Block == 0 && (orichalcumBlock > 0 || fakeOrichalcumBlock > 0))
             || platingBlock > 0
             || cloakClaspTotalBlock > 0
             || rippleBasinBlock > 0
             || frostOrbTotalBlock > 0
-            || etherealExhaustBlock > 0;
+            || (!combatEndsInOrbStage && etherealExhaustBlock > 0);
         ScanActiveModels(
             combat,
             actor,
             livingEnemies.Count > 0,
-            anyAttackIntent && !takesExtraTurn,
+            anyAttackIntent && !takesExtraTurn && !combatEndsInOrbStage,
             hasFrostOrb,
-            exhaustingCardCount > 0,
-            hasExhaustingSkill,
+            !combatEndsInOrbStage && exhaustingCardCount > 0,
+            !combatEndsInOrbStage && hasExhaustingSkill,
             hasPlayerSelfDamage,
             hasEndTurnBlockGain,
             ostyActive,
@@ -749,6 +834,7 @@ internal static class EndTurnPreviewReader
             HandCountBeforeEthereal = handCountBeforeEthereal,
             RippleBasinBlock = rippleBasinBlock,
             FrostOrbTotalBlock = frostOrbTotalBlock,
+            CombatEndsInOrbStage = combatEndsInOrbStage,
             EtherealExhaustBlock = etherealExhaustBlock,
             HandSelfDamages = handDamages.ToImmutable(),
             ConstrictDamage = constrictDamage,
@@ -945,6 +1031,118 @@ internal static class EndTurnPreviewReader
 
     private static bool IsBurningSticksUsed(BurningSticks relic)
         => BurningSticksUsedProp?.GetValue(relic) is bool used && used;
+
+    private static Creature? TryFindProvableSingleLightningTarget(
+        CombatState combat,
+        Creature actor,
+        List<Creature> livingEnemies)
+    {
+        if (combat.Enemies.Count != 1 || livingEnemies.Count != 1)
+            return null;
+
+        var target = livingEnemies[0];
+        var hittable = combat.GetOpponentsOf(actor).Where(enemy => enemy.IsHittable).ToList();
+        if (hittable.Count != 1 || !ReferenceEquals(hittable[0], target))
+            return null;
+
+        if (target.Monster is { } monster && OverridesAnyHook(monster.GetType(), EnemyLightningReactionHooks))
+            return null;
+
+        foreach (var power in target.Powers)
+        {
+            if (OverridesAnyHook(power.GetType(), EnemyLightningReactionHooks))
+                return null;
+        }
+
+        foreach (var listener in combat.IterateHookListeners())
+        {
+            var listenerType = listener.GetType();
+            if (OverridesSingleHook(listenerType, "ShouldStopCombatFromEnding"))
+                return null;
+            if (OverridesSingleHook(listenerType, "AfterDamageGiven")
+                && listenerType != typeof(SkillIronclad2Achievement))
+                return null;
+        }
+
+        return target;
+    }
+
+    private static bool IsUnmodifiedSingleLightningHit(
+        RunState run,
+        CombatState combat,
+        Creature actor,
+        Creature target,
+        int perHit)
+    {
+        if (perHit <= 0)
+            return true;
+
+        var preBlockTarget = Hook.ModifyPreBlockDamageTarget(combat, target, perHit, ValueProp.Unpowered, actor);
+        if (preBlockTarget is not null && !ReferenceEquals(preBlockTarget, target))
+            return false;
+
+        var unblockedTarget = Hook.ModifyUnblockedDamageTarget(combat, target, perHit, ValueProp.Unpowered, actor);
+        if (unblockedTarget is not null && !ReferenceEquals(unblockedTarget, target))
+            return false;
+
+        var modifiedDamage = Hook.ModifyDamage(
+            run,
+            combat,
+            target,
+            actor,
+            perHit,
+            ValueProp.Unpowered,
+            cardSource: null,
+            cardPlay: null,
+            ModifyDamageHookType.All,
+            CardPreviewMode.None,
+            out var damageModifiers);
+        if (damageModifiers.Any() || (int)decimal.Truncate(modifiedDamage) != perHit)
+            return false;
+
+        var modifiedHpLoss = Hook.ModifyHpLost(
+            run,
+            combat,
+            target,
+            perHit,
+            ValueProp.Unpowered,
+            actor,
+            cardSource: null,
+            HpLossHookPhase.All,
+            out var hpLostModifiers);
+        if (hpLostModifiers.Any() || (int)decimal.Truncate(modifiedHpLoss) != perHit)
+            return false;
+
+        return true;
+    }
+
+    private static bool OverridesAnyHook(Type type, ImmutableHashSet<string> hooks)
+    {
+        for (var current = type; current is not null && !BaseHookModelTypes.Contains(current); current = current.BaseType)
+        {
+            foreach (var method in current.GetMethods(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                if (method.IsVirtual && !method.IsSpecialName && hooks.Contains(method.Name))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool OverridesSingleHook(Type type, string hookName)
+    {
+        for (var current = type; current is not null && !BaseHookModelTypes.Contains(current); current = current.BaseType)
+        {
+            foreach (var method in current.GetMethods(
+                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            {
+                if (method.IsVirtual && !method.IsSpecialName && string.Equals(method.Name, hookName, StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
 
     private static int ModifyUnpoweredBlock(CombatState combat, Creature actor, int rawBlock)
     {
