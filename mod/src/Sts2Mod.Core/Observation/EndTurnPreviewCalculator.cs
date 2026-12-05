@@ -72,6 +72,9 @@ public sealed record EndTurnPreviewInput(
     // Stage 8: Start-of-next-turn player self-damage hits (Unblockable | Unpowered)
     public ImmutableArray<int> NextTurnStartSelfDamages { get; init; } = [];
 
+    // Player death-prevention listener (e.g., FairyInABottle, unspent LizardTail)
+    public string? DeathPreventionFactor { get; init; }
+
     // Uncertainty factors collected across all stages
     public ImmutableArray<string> UncertainFactors { get; init; } = [];
 }
@@ -292,12 +295,16 @@ public static class EndTurnPreviewCalculator
                 nextTurnStartSelfDamage = totalNextTurnSelfDamage;
         }
 
-        var uncertainFactors = DeduplicateFactors(input.UncertainFactors);
-        var certainty = uncertainFactors.IsEmpty ? EndTurnCertainty.Exact : EndTurnCertainty.Partial;
         var baselineLethal = shadow.PlayerHp <= 0;
-        bool? lethal = certainty == EndTurnCertainty.Exact
-            ? baselineLethal
-            : (baselineLethal ? true : null);
+        var deathPrevented = baselineLethal && !string.IsNullOrWhiteSpace(input.DeathPreventionFactor);
+        var combinedUncertain = deathPrevented
+            ? input.UncertainFactors.Add(input.DeathPreventionFactor!)
+            : input.UncertainFactors;
+        var uncertainFactors = DeduplicateFactors(combinedUncertain);
+        var certainty = uncertainFactors.IsEmpty ? EndTurnCertainty.Exact : EndTurnCertainty.Partial;
+        bool? lethal = deathPrevented
+            ? null
+            : (certainty == EndTurnCertainty.Exact ? baselineLethal : (baselineLethal ? true : null));
 
         return new EndTurnPreview(
             Certainty: certainty,

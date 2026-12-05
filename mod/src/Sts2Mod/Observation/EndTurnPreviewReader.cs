@@ -13,6 +13,7 @@ using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Enchantments;
 using MegaCrit.Sts2.Core.Models.Monsters;
 using MegaCrit.Sts2.Core.Models.Orbs;
+using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
@@ -54,6 +55,8 @@ internal static class EndTurnHookRegistry
         "ModifyOrbPassiveTriggerCounts",
         "OnTurnEndInHand",
         "BeforeTurnEndOrbTrigger",
+        "ShouldDie",
+        "ShouldDieLate",
     ];
 
     internal static readonly ImmutableHashSet<Type> ModeledModels =
@@ -98,6 +101,9 @@ internal static class EndTurnHookRegistry
         // Orbs
         typeof(FrostOrb),
         typeof(DarkOrb),
+        // Death prevention (checked conditionally when baseline reaches 0 HP)
+        typeof(FairyInABottle),
+        typeof(LizardTail),
     ];
 
     internal static readonly ImmutableHashSet<Type> UncertainModels =
@@ -361,6 +367,9 @@ internal static class EndTurnPreviewReader
 
     internal static EndTurnPreview? Capture(RunState run, CombatState combat, Player player, TurnActivity? turnActivity)
     {
+        if (combat.CurrentSide != CombatSide.Player)
+            return null;
+
         var pcs = player.PlayerCombatState;
         if (pcs is null)
             return null;
@@ -980,10 +989,44 @@ internal static class EndTurnPreviewReader
             BlockRetention = blockRetention,
             BlockRetentionLoss = blockRetentionLoss,
             NextTurnStartSelfDamages = nextTurnStartSelfDamages.ToImmutable(),
+            DeathPreventionFactor = FindPlayerDeathPreventer(combat, actor),
             UncertainFactors = [.. uncertain],
         };
 
         return EndTurnPreviewCalculator.Calculate(input);
+    }
+
+    private static string? FindPlayerDeathPreventer(CombatState combat, Creature actor)
+    {
+        AbstractModel? latePreventer = null;
+        foreach (var model in combat.IterateHookListeners())
+        {
+            if (model is FairyInABottle fairy)
+            {
+                if (ReferenceEquals(fairy.Owner?.Creature, actor))
+                    return $"{FormatModel(fairy)} prevents lethal damage and revives player";
+                continue;
+            }
+
+            if (model is LizardTail lizardTail)
+            {
+                if (!lizardTail.IsMelted
+                    && !lizardTail.IsUsedUp
+                    && ReferenceEquals(lizardTail.Owner?.Creature, actor))
+                {
+                    latePreventer ??= lizardTail;
+                }
+                continue;
+            }
+
+            var type = model.GetType();
+            if (OverridesSingleHook(type, "ShouldDie") || OverridesSingleHook(type, "ShouldDieLate"))
+                latePreventer ??= model;
+        }
+
+        return latePreventer is not null
+            ? $"{FormatModel(latePreventer)} may prevent lethal damage and revive player"
+            : null;
     }
 
     private static void ScanActiveModels(

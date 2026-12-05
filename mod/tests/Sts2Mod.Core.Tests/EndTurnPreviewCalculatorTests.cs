@@ -702,4 +702,31 @@ public sealed class EndTurnPreviewCalculatorTests
         });
         Assert.Equal(1, bufferedFirstHit.NextTurnStartSelfDamage);
     }
+
+    [Fact]
+    public void DeathPreventionFactor_MarksLethalPartialAndLeavesNonLethalExact()
+    {
+        const string factor = "Fairy in a Bottle (POTION.FAIRY_IN_A_BOTTLE) prevents lethal damage and revives player";
+
+        var nonLethal = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(30, 80, PlayerBlock: 5)
+        {
+            EnemyAttacks = [new EnemyAttackHit(15, 1)],
+            DeathPreventionFactor = factor,
+        });
+        Assert.Equal(EndTurnCertainty.Exact, nonLethal.Certainty);
+        Assert.Equal(false, nonLethal.Lethal);
+        Assert.Equal(20, nonLethal.PlayerHpAfter);
+        Assert.Empty(nonLethal.UncertainFactors);
+
+        var lethalBlocked = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(17, 97, PlayerBlock: 8)
+        {
+            EnemyAttacks = [new EnemyAttackHit(11, 5)],
+            TungstenRodReduction = 1,
+            DeathPreventionFactor = factor,
+        });
+        Assert.Equal(EndTurnCertainty.Partial, lethalBlocked.Certainty);
+        Assert.Null(lethalBlocked.Lethal);
+        Assert.Equal(0, lethalBlocked.PlayerHpAfter);
+        Assert.Contains(factor, lethalBlocked.UncertainFactors);
+    }
 }
