@@ -1219,8 +1219,11 @@ internal static class EndTurnPreviewReader
     ];
 
     private static bool HasGlobalDeathReactionListener(CombatState combat)
+        => HasGlobalDeathReactionListener(combat.IterateHookListeners());
+
+    internal static bool HasGlobalDeathReactionListener(IEnumerable<AbstractModel> listeners)
     {
-        foreach (var listener in combat.IterateHookListeners())
+        foreach (var listener in listeners)
         {
             var listenerType = listener.GetType();
             if (listenerType == typeof(FairyInABottle) || listenerType == typeof(LizardTail))
@@ -1318,19 +1321,26 @@ internal static class EndTurnPreviewReader
 
         // Before cancelling a Poison-killed enemy's turn, ensure no listener (e.g., Queen Enrage,
         // revive/split powers, or death-triggered relics) alters combat resolution on its death.
-        foreach (var listener in combat.IterateHookListeners())
+        if (HasPoisonKillReactionListener(combat.IterateHookListeners()))
+            return PoisonTurnStartOutcome.Uncertain;
+
+        return PoisonTurnStartOutcome.GuaranteedKill;
+    }
+
+    internal static bool HasPoisonKillReactionListener(IEnumerable<AbstractModel> listeners)
+    {
+        foreach (var listener in listeners)
         {
             var listenerType = listener.GetType();
             if (listenerType == typeof(FairyInABottle) || listenerType == typeof(LizardTail))
                 continue;
             if (OverridesAnyHook(listenerType, GlobalDeathReactionHooks))
-                return PoisonTurnStartOutcome.Uncertain;
+                return true;
             if (OverridesSingleHook(listenerType, "AfterDamageGiven")
                 && listenerType != typeof(SkillIronclad2Achievement))
-                return PoisonTurnStartOutcome.Uncertain;
+                return true;
         }
-
-        return PoisonTurnStartOutcome.GuaranteedKill;
+        return false;
     }
 
     private static bool IsBurningSticksUsed(BurningSticks relic)

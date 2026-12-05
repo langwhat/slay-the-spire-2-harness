@@ -1,6 +1,6 @@
 # Deck
 
-Judge a permanent deck change by how the whole deck plays across upcoming fights and Bosses, read from card and relic text and current numbers rather than printed values alone. Supplied knowledge, when present, gives exact object rules, Elite and Boss mechanics, and candidate cores; treat documented cores as conditional options rather than orders, and read unlisted links the same way from text.
+Judge a permanent deck change by how the whole deck plays across upcoming fights and Bosses, read from card and relic text and current numbers rather than printed values alone. Supplied knowledge, when present, gives exact object rules, Elite and Boss mechanics, and candidate cores; treat documented cores as conditional options rather than orders, and read unlisted links the same way from text. When supplied knowledge flags a card, relic, or build-around as a scaling or tempo trap, default to respecting that constraint unless your current deck's concrete numbers and synergies clearly overturn it.
 
 ## What a winning deck answers
 

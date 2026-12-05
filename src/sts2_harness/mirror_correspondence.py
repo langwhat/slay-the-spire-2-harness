@@ -128,9 +128,7 @@ def canonical_digest(observation: native.Observation) -> str:
             normalized_refs[ref] = f"{kind}:0:{index}"
     payload = _comparable(_translated(raw, normalized_refs))
     if isinstance(payload, dict):
-        payload = {
-            key: value for key, value in payload.items() if key not in ("stamp", "location")
-        }
+        payload = {key: value for key, value in payload.items() if key not in ("stamp", "location")}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 

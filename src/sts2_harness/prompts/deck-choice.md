@@ -10,4 +10,5 @@ Before calling `run_deck_choice`, check in order:
    - Merely beating basic starters once early survival is covered, adding mediocre 1-cost flat filler, repeating a single-job role already reliably covered by stronger owned cards, or conditional synergy slowing your strongest owned anchor;
    - Generic attack buffs, minor relic counters/triggers, one secondary card's conditional bonus, or plain exhaust/discard fodder;
    - Answering deck bloat or starters with middling draw, paid zero-net-draw filters, or redundant defense;
-   - Duplicating a binary/first-time Power, self-limiting utility, or unbacked 2+ cost setup card, starting a bulky conflicting side-engine once a core exists, or adding zero-immediate-impact early energy/setup cards or low-impact 0-cost fillers without draw support.
+   - Duplicating a binary/first-time Power, self-limiting utility, or unbacked 2+ cost setup card, starting a bulky conflicting side-engine once a core exists, or adding zero-immediate-impact early energy/setup cards or low-impact 0-cost fillers without draw support;
+   - Expanding an already large deck (around 30–35+ cards or high `first_pass_turns`) with marginal cards that delay core arrival in back-to-back final Bosses—raise the skip bar sharply unless the card accelerates arrival (true net draw, fetch, 0-cost cycle) or closes a missing Boss ceiling.

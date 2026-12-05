@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
+using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Runs;
@@ -184,6 +185,47 @@ public sealed class EndTurnPreviewAuditTests
         Assert.Contains("POWER.FEEL_NO_PAIN_POWER", NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Powers.FeelNoPainPower)));
         Assert.Contains("RELIC.CHARONS_ASHES", NativeRuleText.ModelLabel(typeof(CharonsAshes)));
         Assert.Contains("RELIC.BURNING_STICKS", NativeRuleText.ModelLabel(typeof(BurningSticks)));
+    }
+
+    [Fact]
+    public void PlayerDeathPreventers_DoNotBlockEnemyDoomOrPoisonKillChecks()
+    {
+        NativeTestBootstrap.EnsureModelDb();
+
+        AbstractModel fairy = ModelDb.GetById<PotionModel>(ModelDb.GetId(typeof(FairyInABottle)));
+        AbstractModel lizardTail = ModelDb.GetById<RelicModel>(ModelDb.GetId(typeof(LizardTail)));
+        AbstractModel bookRepairKnife = ModelDb.GetById<RelicModel>(ModelDb.GetId(typeof(BookRepairKnife)));
+        AbstractModel gremlinHorn = ModelDb.GetById<RelicModel>(ModelDb.GetId(typeof(GremlinHorn)));
+
+        Assert.False(EndTurnPreviewReader.HasGlobalDeathReactionListener([fairy, lizardTail, bookRepairKnife]));
+        Assert.False(EndTurnPreviewReader.HasPoisonKillReactionListener([fairy, lizardTail]));
+        Assert.True(EndTurnPreviewReader.HasGlobalDeathReactionListener([fairy, gremlinHorn]));
+        Assert.True(EndTurnPreviewReader.HasPoisonKillReactionListener([lizardTail, gremlinHorn]));
+    }
+
+    [Fact]
+    public void AllNonMockShouldDieHooks_ArePlayerOnlyDeathPreventers()
+    {
+        var gameAssembly = typeof(AbstractModel).Assembly;
+        var overrides = new List<Type>();
+
+        foreach (var type in gameAssembly.GetTypes())
+        {
+            if (type.IsAbstract || !typeof(AbstractModel).IsAssignableFrom(type))
+                continue;
+            if (type.Namespace is not null && type.Namespace.Contains("Mock", StringComparison.Ordinal))
+                continue;
+
+            var shouldDie = type.GetMethod("ShouldDie", BindingFlags.Public | BindingFlags.Instance);
+            var shouldDieLate = type.GetMethod("ShouldDieLate", BindingFlags.Public | BindingFlags.Instance);
+            if ((shouldDie is not null && shouldDie.DeclaringType != typeof(AbstractModel))
+                || (shouldDieLate is not null && shouldDieLate.DeclaringType != typeof(AbstractModel)))
+            {
+                overrides.Add(type);
+            }
+        }
+
+        Assert.Equal([typeof(FairyInABottle), typeof(LizardTail)], overrides.OrderBy(t => t.Name, StringComparer.Ordinal).ToArray());
     }
 
     private class EmptyCombatProxy : DispatchProxy
