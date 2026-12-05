@@ -538,6 +538,26 @@ def _state_from_observation(
     )
 
 
+def lookup_route_plan(
+    route_plans: dict[tuple[native.Location, native.Stamp], RoutePlan | None] | None,
+    location: native.Location,
+    stamp: native.Stamp,
+) -> RoutePlan | None:
+    if not route_plans:
+        return None
+    exact_key = (location, stamp)
+    if exact_key in route_plans:
+        return route_plans[exact_key]
+    prior = [
+        (recorded_stamp.observation_sequence, plan)
+        for (loc, recorded_stamp), plan in route_plans.items()
+        if loc == location and recorded_stamp.observation_sequence <= stamp.observation_sequence
+    ]
+    if not prior:
+        return None
+    return max(prior, key=lambda item: item[0])[1]
+
+
 def _native_observation(
     delivered: native.Observation,
     originals: tuple[native.Observation, ...],
@@ -548,7 +568,7 @@ def _native_observation(
         for raw in reversed(originals)
         if raw.stamp == delivered.stamp and raw.location == delivered.location
     )
-    route_plan = route_plans.get((delivered.location, delivered.stamp)) if route_plans else None
+    route_plan = lookup_route_plan(route_plans, delivered.location, delivered.stamp)
     for raw in candidates:
         if raw == delivered:
             return raw, ()
@@ -1013,8 +1033,8 @@ async def extract_case(
             updated_events: list[HistoryEvent] = []
             for event in events:
                 if isinstance(event, TaskEvent):
-                    recorded_plan = session.deck_plans.get(
-                        (event.observation.location, event.observation.stamp)
+                    recorded_plan = lookup_route_plan(
+                        session.deck_plans, event.observation.location, event.observation.stamp
                     )
                     if recorded_plan is None and event is last_task:
                         recorded_plan = session.run_role.route_plan

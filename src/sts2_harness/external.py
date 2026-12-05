@@ -131,7 +131,7 @@ class ExternalBackend:
         await self._client.__aexit__(exc_type, exc_value, traceback)
 
     def exposed(self, reply: ExternalReply) -> None:
-        if reply.result.state is not None:
+        if reply.route is not None and reply.result.state is not None:
             self._last_exposed = reply.route
         if reply.shop_reviewed_node is not None:
             self._shop_reviewed_node = reply.shop_reviewed_node
@@ -461,6 +461,7 @@ class ExternalBackend:
         *,
         tool_role: MaterialRole,
         guidance_mode: GuidanceMode = GuidanceMode.ALL,
+        expose_route: bool = True,
     ) -> ExternalReply:
         guidance = (
             await self._resolve_guidance(
@@ -469,7 +470,7 @@ class ExternalBackend:
             if guidance_mode is not GuidanceMode.NONE
             else MISSING
         )
-        return _reply(result, guidance=guidance)
+        return _reply(result, guidance=guidance, expose_route=expose_route)
 
     async def _call(
         self,
@@ -495,7 +496,10 @@ class ExternalBackend:
                     ascension=result.observation.run_rules.ascension,
                 )
                 return reject(
-                    ReasonCode.REFERENCE_EXPIRED, "The current run changed.", result.observation
+                    ReasonCode.REFERENCE_EXPIRED,
+                    "The current run changed.",
+                    result.observation,
+                    expose_route=name is not ToolName.RUN_NOTES,
                 )
             effective_mode = (
                 guidance_mode
@@ -503,7 +507,11 @@ class ExternalBackend:
                 else GuidanceMode.NONE
             )
             return await self._reply_with_guidance(
-                current, result, tool_role=tool_role, guidance_mode=effective_mode
+                current,
+                result,
+                tool_role=tool_role,
+                guidance_mode=effective_mode,
+                expose_route=name is not ToolName.RUN_NOTES,
             )
         observation = await current.execution.observe()
         refused = self._write_problem(status, observation)
@@ -656,6 +664,7 @@ def _reply(
     *,
     guidance: tuple[ExternalGuidance, ...] | MISSING = MISSING,
     shop_reviewed_node: native.Location | None = None,
+    expose_route: bool = True,
 ) -> ExternalReply:
     terminal_observation = (
         result.observation
@@ -665,16 +674,20 @@ def _reply(
     )
     return ExternalReply(
         render(result, guidance=guidance),
-        result.observation.location if result.observation else None,
+        result.observation.location if (expose_route and result.observation) else None,
         shop_reviewed_node=shop_reviewed_node,
         terminal_observation=terminal_observation,
     )
 
 
 def reject(
-    code: ReasonCode, message: str, observation: native.Observation | None = None
+    code: ReasonCode,
+    message: str,
+    observation: native.Observation | None = None,
+    *,
+    expose_route: bool = True,
 ) -> ExternalReply:
-    return _reply(_refusal(code, message, observation))
+    return _reply(_refusal(code, message, observation), expose_route=expose_route)
 
 
 def _refusal(

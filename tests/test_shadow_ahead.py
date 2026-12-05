@@ -1211,4 +1211,291 @@ def test_shadow_ahead_config_cli_and_spawner_graceful_fallback(
     asyncio.run(check_spawner())
 
 
-# ---- 8. Regression Tests for Independent Review P0 & P1 Findings ----
+# ---- 8. Regression Tests for Review Findings (P1 Preview, P2 Drain, P2 Replay Step) ----
+
+
+def test_shadow_ahead_prefetched_card_reward_records_cleanly_in_journal(tmp_path: Path) -> None:
+    import sqlite3
+
+    from sts2_harness.journal import Journal, Manifest, RecordedGame, SessionMaterials
+
+    async def scenario() -> None:
+        sh_obs = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:1",
+            offer_ref="offer:1:1",
+            card_refs=["card:1:1", "card:1:2"],
+        )
+        gui_obs = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:5",
+            offer_ref="offer:1:3",
+            card_refs=["card:1:8", "card:1:9"],
+        )
+
+        class _PreviewServer(_FakeModServer):
+            async def handle(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/rewards/open":
+                    return httpx.Response(200, json={"status": "opened"})
+                return await super().handle(request)
+
+        gui_server = _PreviewServer(
+            [gui_obs],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+        sh_server = _FakeModServer([sh_obs])
+        spawner = _FakeSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        manifest = Manifest(
+            materials=SessionMaterials(
+                entry_documents_enabled=False, act_guidance={}, battle_guidance=()
+            ),
+            recording_id="rec-preview",
+            core_version="test",
+            game_instance_id="gui",
+            run_id="rg",
+            run_context_policy="act_local_v1",
+            initial_notes="",
+        )
+        archive_path = tmp_path / "archive.sqlite"
+        journal = Journal.create(archive_path, manifest)
+        try:
+            async with ModClient(
+                "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+            ) as gui_client:
+                gui_live = LiveGame(
+                    gui_client,
+                    namespace="gui",
+                    audit=journal,
+                    game_instance_id="gui",
+                    run_id="rg",
+                    present_card_rewards=True,
+                )
+                shadow = ShadowAheadGame(
+                    gui_client,
+                    gui_live,
+                    spawner,
+                    gui_instance_id="gui",
+                    gui_run_id="rg",
+                )
+                recorded = RecordedGame(shadow, journal)
+                try:
+                    assert unwrap(await recorded.admit()).allowed
+                    assert shadow.mode is MirrorMode.SHADOW_AHEAD
+                    route = native.RouteKey(
+                        game_instance_id="gui",
+                        run_id="rg",
+                        node_id="n1",
+                        owner=native.DecisionOwner.RUN,
+                    )
+                    # Start background preview and let GUI finish BEFORE RecordedGame opens op.
+                    recorded.start_open_card_reward(route, "offer:1:1")
+                    await asyncio.sleep(0.05)
+                    assert recorded.pending_card_reward_open() == (route, "offer:1:1")
+                    # Consuming preview inside RecordedGame records cleanly with zero RuntimeError.
+                    opened = unwrap(await recorded.open_card_reward(route, "offer:1:1"))
+                    assert opened.result.status is native.RewardOpenStatus.OPENED
+                finally:
+                    await shadow.aclose()
+        finally:
+            journal.close()
+        with sqlite3.connect(archive_path) as conn:
+            rows = conn.execute(
+                "SELECT count(*) FROM records WHERE kind = 'open_card_reward'"
+            ).fetchone()
+        assert rows == (1,)
+
+    asyncio.run(scenario())
+
+
+def test_shadow_admit_failure_drains_pending_gui_actions_before_fallback() -> None:
+    async def scenario() -> None:
+        sh_n1 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+        )
+        sh_n2 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:1",
+        )
+        gui_n1 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:44",
+        )
+        gui_n2 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:44",
+        )
+
+        gate = asyncio.Event()
+        gui_server = _FakeModServer(
+            [gui_n1, gui_n2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+            action_gate=gate,
+        )
+
+        class _FlakyShadowServer(_FakeModServer):
+            fail_status = False
+
+            async def handle(self, request: httpx.Request) -> httpx.Response:
+                if self.fail_status and request.url.path == "/status":
+                    raise httpx.ConnectError("shadow crashed")
+                return await super().handle(request)
+
+        sh_server = _FlakyShadowServer([sh_n1, sh_n2])
+        spawner = _FakeSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client, gui_live, spawner, gui_instance_id="gui", gui_run_id="rg"
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                route = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                settled = unwrap(
+                    await game.settle(
+                        route,
+                        native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1"),
+                    )
+                )
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+                # Shadow now disconnects before next admit while GUI is still gated.
+                sh_server.fail_status = True
+                admit_task = asyncio.create_task(game.admit())
+                await asyncio.sleep(0.05)
+                gate.set()
+                admitted = unwrap(await admit_task)
+                assert admitted.allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                # Pending GUI action MUST have drained before fallback (never dropped!).
+                assert len(gui_server.actions) == 1
+                assert isinstance(gui_server.actions[0].step, native.Interact)
+                assert gui_server.actions[0].step.action == "interaction:1:44"
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_mid_decision_shadow_activation_preserves_caller_step_in_receipt() -> None:
+    async def scenario() -> None:
+        gui_n1 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:44",
+        )
+        gui_n2 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:44",
+        )
+        sh_n1 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+        )
+        sh_n2 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:1",
+        )
+
+        spawn_gate = asyncio.Event()
+
+        class _DelayedSpawner(_FakeSpawner):
+            async def spawn_new_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None:
+                await spawn_gate.wait()
+                return await super().spawn_new_run(bootstrap)
+
+        gui_server = _FakeModServer(
+            [gui_n1, gui_n2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+        sh_server = _FakeModServer([sh_n1, sh_n2])
+        spawner = _DelayedSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui",
+                gui_run_id="rg",
+                attach_wait_seconds=0.01,
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                assert game.mode is MirrorMode.DIRECT_GUI
+                # Wait for background shadow spawn before caller submits interaction:1:44.
+                spawn_gate.set()
+                await asyncio.sleep(0.05)
+                route = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                caller_step = native.Interact(
+                    kind=native.StepKind.INTERACT, action="interaction:1:44"
+                )
+                settled = unwrap(await game.settle(route, caller_step))
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                # Shadow ran translated interaction:1:1; outward receipt preserves caller_step.
+                assert len(sh_server.actions) == 1
+                assert isinstance(sh_server.actions[0].step, native.Interact)
+                assert sh_server.actions[0].step.action == "interaction:1:1"
+                assert settled.request.step == caller_step
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())

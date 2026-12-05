@@ -1526,3 +1526,115 @@ def test_boss2_boundary_unification_and_hard_handoff_precedence(
         assert len(reqs) == 2
     finally:
         server.shutdown()
+
+
+def test_clip_notes_aborts_on_busy_preread_and_tiny_budget_preserves_completed_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("STS2_CLI_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("STS2_CLI_URL", raising=False)
+    monkeypatch.delenv("STS2_CLI_SESSION", raising=False)
+    monkeypatch.delenv("STS2_CLI_MAX_BYTES", raising=False)
+
+    # 1. --clip-notes aborts locally when pre-reading existing notes returns busy.
+    busy_reply: JsonObj = {
+        "outcome": {"status": "rejected", "reason": {"code": "busy", "message": "Busy."}},
+        "state": None,
+    }
+    server1, url1, reqs1 = _start_fake_server([busy_reply])
+    try:
+        long_plan = "a" * 500
+        rc = _cmd_call(
+            url1,
+            "run_act",
+            json.dumps(
+                {
+                    "steps": [{"kind": "interact", "action": "travel"}],
+                    "notes": {"plan": long_plan},
+                }
+            ),
+            session="clip-busy",
+            full=False,
+            raw=False,
+            clip_notes=True,
+        )
+        assert rc == 2
+        assert "could not read existing notes" in capsys.readouterr().err
+        assert [path for path, _ in reqs1] == ["/tools/run_notes"]
+    finally:
+        server1.shutdown()
+
+    # 2. Tiny --max-bytes after a completed run_act exits 0 with outcome summary (no retry hazard),
+    # and respects the exact byte budget including trailing newline (routing overflow to stderr).
+    act_reply: JsonObj = {
+        "outcome": {"status": "completed", "completed_steps": 1},
+        "state": _base_run_payload()["state"],
+    }
+    server2, url2, reqs2 = _start_fake_server([act_reply, act_reply])
+    try:
+        rc = _cmd_call(
+            url2,
+            "run_act",
+            json.dumps({"steps": [{"kind": "interact", "action": "travel"}]}),
+            session="tiny-budget",
+            full=False,
+            raw=False,
+            max_bytes=128,
+        )
+        captured = capsys.readouterr()
+        assert rc == 0
+        assert len(captured.out.encode("utf-8")) <= 128
+        assert "OUTCOME: completed (completed_steps=1)" in captured.out
+        assert "do not retry" in captured.out.lower()
+
+        rc_tight = _cmd_call(
+            url2,
+            "run_act",
+            json.dumps({"steps": [{"kind": "interact", "action": "travel"}]}),
+            session="tiny-budget-tight",
+            full=False,
+            raw=False,
+            max_bytes=119,
+        )
+        captured_tight = capsys.readouterr()
+        assert rc_tight == 0
+        assert captured_tight.out == ""
+        assert "OUTCOME: completed (completed_steps=1)" in captured_tight.err
+        assert "do not retry" in captured_tight.err.lower()
+        assert len(reqs2) == 2
+    finally:
+        server2.shutdown()
+
+    # 3. run_inspect --auto that executed auto-advance writes also exits 0 under tiny budget.
+    inspect_with_proceed = _base_run_payload(
+        screen="rewards",
+        actions=[
+            {"ref": "act-proceed", "label": "Proceed", "enabled": True, "operation": "proceed"}
+        ],
+    )
+    after_proceed = _base_run_payload(
+        screen="map",
+        actions=[{"ref": "act-m1", "label": "Room 1", "enabled": True}],
+    )
+    after_proceed["outcome"] = {"status": "completed", "completed_steps": 1}
+    server3, url3, reqs3 = _start_fake_server([inspect_with_proceed, after_proceed])
+    try:
+        rc_auto = _cmd_call(
+            url3,
+            "run_inspect",
+            json.dumps({"area": "state"}),
+            session="tiny-auto",
+            full=False,
+            raw=False,
+            auto=True,
+            max_bytes=128,
+        )
+        captured_auto = capsys.readouterr()
+        assert rc_auto == 0
+        assert len(captured_auto.out.encode("utf-8")) <= 128
+        combined = captured_auto.out + captured_auto.err
+        assert "auto_steps=1" in combined
+        assert "do not retry" in combined.lower()
+        assert [path for path, _ in reqs3] == ["/tools/run_inspect", "/tools/run_act"]
+    finally:
+        server3.shutdown()

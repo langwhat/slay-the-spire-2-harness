@@ -8,6 +8,7 @@ using MegaCrit.Sts2.Core.DevConsole;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Runs;
 using Sts2Mod.Catalog;
@@ -340,38 +341,117 @@ internal sealed class LaboratoryService(
             }
         }
 
-        // Validate enchantments before mutating anything.
+        // Validate upgrades and enchantments on added cards before mutating anything.
         foreach (var add in recipe.AddCards ?? [])
         {
+            var cardModel = catalogs.Cards[add.Id];
+            var probe = cardModel.ToMutable();
+            if (add.Upgrades > 0 && (!probe.IsUpgradable || add.Upgrades > probe.MaxUpgradeLevel))
+                return $"Card '{add.Id}' cannot be upgraded to level {add.Upgrades} (max {probe.MaxUpgradeLevel}).";
             if (add.EnchantmentId is null)
                 continue;
-            var cardModel = catalogs.Cards[add.Id];
             var enchantment = catalogs.Enchantments[add.EnchantmentId].ToMutable();
-            var probe = cardModel.ToMutable();
             if (!enchantment.CanEnchant(probe))
                 return $"Enchantment '{add.EnchantmentId}' cannot be applied to '{add.Id}'.";
         }
 
-        // Validate target counts for explicit removals / upgrades so requests never silently no-op.
+        // Compute effective relics after relic mutations (which run before card mutations) so Deck
+        // AddCards/Deck replacement accurately account for Egg auto-upgrades.
+        var effectiveRelics = new HashSet<string>(
+            recipe.Relics is not null
+                ? recipe.Relics
+                : player.Relics.Select(relic => relic.Id.ToString()),
+            StringComparer.Ordinal);
+        if (recipe.Relics is null)
+        {
+            foreach (var id in recipe.RemoveRelics ?? [])
+                effectiveRelics.Remove(id);
+            foreach (var id in recipe.AddRelics ?? [])
+                effectiveRelics.Add(id);
+        }
+        bool HasMatchingEgg(CardModel probe) =>
+            effectiveRelics.Any(id =>
+                catalogs.Relics.TryGetValue(id, out var relic)
+                && ((probe.Type == CardType.Attack && relic is MoltenEgg)
+                    || (probe.Type == CardType.Skill && relic is ToxicEgg)
+                    || (probe.Type == CardType.Power && relic is FrozenEgg)));
+
+        // Validate target counts sequentially per pile so duplicate removal/upgrade clauses fail before mutating.
+        var simulatedPiles = new Dictionary<PileType, List<(string Id, int Upgrades, bool IsUpgradable, int MaxUpgradeLevel)>>();
+        List<(string Id, int Upgrades, bool IsUpgradable, int MaxUpgradeLevel)> GetSimulatedPile(PileType pileType)
+        {
+            if (!simulatedPiles.TryGetValue(pileType, out var list))
+            {
+                if (pileType == PileType.Deck && recipe.Deck is not null)
+                {
+                    list = recipe.Deck
+                        .Select(id =>
+                        {
+                            var probe = catalogs.Cards[id].ToMutable();
+                            var upgrades = probe.IsUpgradable && HasMatchingEgg(probe) ? 1 : 0;
+                            return (id, upgrades, probe.IsUpgradable && upgrades < probe.MaxUpgradeLevel, probe.MaxUpgradeLevel);
+                        })
+                        .ToList();
+                }
+                else
+                {
+                    var pile = pileType.GetPile(player);
+                    list = pile.Cards
+                        .Select(card => (card.Id.ToString(), card.CurrentUpgradeLevel, card.IsUpgradable, card.MaxUpgradeLevel))
+                        .ToList();
+                }
+                simulatedPiles[pileType] = list;
+            }
+            return list;
+        }
+
         foreach (var match in recipe.RemoveCards ?? [])
         {
-            var pile = ToPileType(match.Pile).GetPile(player);
-            var available = pile.Cards.Count(card =>
-                card.Id.ToString() == match.Id
-                && (match.Upgrades is null || card.CurrentUpgradeLevel == match.Upgrades.Value));
-            if (available < match.Count)
-                return $"Cannot remove {match.Count} copy(s) of '{match.Id}' from {match.Pile}; only {available} available.";
+            var sim = GetSimulatedPile(ToPileType(match.Pile));
+            var matchedIndices = new List<int>(match.Count);
+            for (var i = 0; i < sim.Count && matchedIndices.Count < match.Count; i++)
+            {
+                if (sim[i].Id == match.Id && (match.Upgrades is null || sim[i].Upgrades == match.Upgrades.Value))
+                    matchedIndices.Add(i);
+            }
+            if (matchedIndices.Count < match.Count)
+                return $"Cannot remove {match.Count} copy(s) of '{match.Id}' from {match.Pile}; only {matchedIndices.Count} available.";
+            for (var j = matchedIndices.Count - 1; j >= 0; j--)
+                sim.RemoveAt(matchedIndices[j]);
+        }
+
+        foreach (var add in recipe.AddCards ?? [])
+        {
+            var probe = catalogs.Cards[add.Id].ToMutable();
+            var pileType = ToPileType(add.Pile);
+            var effectiveUpgrades = add.Upgrades;
+            if (pileType == PileType.Deck && effectiveUpgrades == 0 && probe.IsUpgradable && HasMatchingEgg(probe))
+                effectiveUpgrades = 1;
+            GetSimulatedPile(pileType)
+                .Add((add.Id, effectiveUpgrades, effectiveUpgrades < probe.MaxUpgradeLevel && probe.IsUpgradable, probe.MaxUpgradeLevel));
         }
 
         foreach (var match in recipe.UpgradeCards ?? [])
         {
-            var pile = ToPileType(match.Pile).GetPile(player);
-            var available = pile.Cards.Count(card =>
-                card.Id.ToString() == match.Id
-                && card.IsUpgradable
-                && (match.Upgrades is null || card.CurrentUpgradeLevel == match.Upgrades.Value));
-            if (available < match.Count)
-                return $"Cannot upgrade {match.Count} copy(s) of '{match.Id}' in {match.Pile}; only {available} upgradable.";
+            var sim = GetSimulatedPile(ToPileType(match.Pile));
+            var matchedIndices = new List<int>(match.Count);
+            for (var i = 0; i < sim.Count && matchedIndices.Count < match.Count; i++)
+            {
+                if (sim[i].Id == match.Id
+                    && sim[i].IsUpgradable
+                    && (match.Upgrades is null || sim[i].Upgrades == match.Upgrades.Value))
+                {
+                    matchedIndices.Add(i);
+                }
+            }
+            if (matchedIndices.Count < match.Count)
+                return $"Cannot upgrade {match.Count} copy(s) of '{match.Id}' in {match.Pile}; only {matchedIndices.Count} upgradable.";
+            foreach (var idx in matchedIndices)
+            {
+                var entry = sim[idx];
+                var nextLevel = entry.Upgrades + 1;
+                sim[idx] = (entry.Id, nextLevel, nextLevel < entry.MaxUpgradeLevel, entry.MaxUpgradeLevel);
+            }
         }
 
         foreach (var id in recipe.RemoveRelics ?? [])
@@ -436,7 +516,8 @@ internal sealed class LaboratoryService(
             {
                 var card = run.CreateCard(catalogs.Cards[id], player);
                 var added = await CardPileCmd.Add(card, PileType.Deck, skipVisuals: true);
-                if (!added.success || card.Pile?.Type != PileType.Deck)
+                var addedCard = added.cardAdded ?? card;
+                if (!added.success || addedCard.Pile?.Type != PileType.Deck)
                     throw new InvalidOperationException($"Failed to add '{id}' to Deck.");
             }
         }
@@ -469,11 +550,18 @@ internal sealed class LaboratoryService(
             var card = scope.CreateCard(catalogs.Cards[add.Id], player);
             for (var level = 0; level < add.Upgrades && card.IsUpgradable; level++)
                 CardCmd.Upgrade(card, CardPreviewStyle.None);
+            if (card.CurrentUpgradeLevel != add.Upgrades)
+                throw new InvalidOperationException(
+                    $"Card '{add.Id}' reached upgrade level {card.CurrentUpgradeLevel}, expected {add.Upgrades}.");
             if (add.EnchantmentId is not null)
                 CardCmd.Enchant(catalogs.Enchantments[add.EnchantmentId].ToMutable(), card, add.EnchantmentAmount);
             var added = await CardPileCmd.Add(card, pileType, skipVisuals: pileType != PileType.Hand);
-            if (!added.success || card.Pile?.Type != pileType)
+            var addedCard = added.cardAdded ?? card;
+            if (!added.success || addedCard.Pile?.Type != pileType)
                 throw new InvalidOperationException($"Failed to add '{add.Id}' to {add.Pile}.");
+            if (addedCard.CurrentUpgradeLevel < add.Upgrades)
+                throw new InvalidOperationException(
+                    $"Card '{add.Id}' ended at upgrade level {addedCard.CurrentUpgradeLevel} after adding to {add.Pile}, expected at least {add.Upgrades}.");
         }
 
         foreach (var match in recipe.UpgradeCards ?? [])

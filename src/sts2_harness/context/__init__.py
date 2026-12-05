@@ -51,9 +51,13 @@ from sts2_harness.llm.messages import (
 )
 from sts2_harness.note_values import NotesView
 from sts2_harness.results import (
+    ActionStopped,
     ActionToolResult,
     QueryToolResult,
     ReadCompleted,
+    ReasonCode,
+    Rejected,
+    RewardBatchStopped,
     ToolResult,
 )
 from sts2_harness.route_plan import MovementStatus, RoutePlan
@@ -592,6 +596,13 @@ class Context:
         delivery = (
             self._run_delivery if self._role is native.DecisionOwner.RUN else self._combat_delivery
         )
+        if isinstance(
+            result.outcome, (Rejected, ActionStopped, RewardBatchStopped)
+        ) and result.outcome.reason.code in (
+            ReasonCode.REFERENCE_EXPIRED,
+            ReasonCode.ILLEGAL_ACTION,
+        ):
+            delivery.invalidate_action_surface()
         defer = defer_observation and (
             result.observation is not None
             and (

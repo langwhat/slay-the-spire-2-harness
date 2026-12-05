@@ -6,7 +6,7 @@ public enum EndTurnBlockRetentionKind
 {
     Clear,
     KeepAll,
-    LoseUpTo,
+    KeepUpTo,
 }
 
 public readonly record struct HandTurnEndDamage(
@@ -67,7 +67,7 @@ public sealed record EndTurnPreviewInput(
 
     // Stage 7: Next-turn block retention
     public EndTurnBlockRetentionKind BlockRetention { get; init; } = EndTurnBlockRetentionKind.Clear;
-    public int BlockRetentionLoss { get; init; }
+    public int BlockRetentionCap { get; init; }
 
     // Stage 8: Start-of-next-turn player self-damage hits (Unblockable | Unpowered)
     public ImmutableArray<int> NextTurnStartSelfDamages { get; init; } = [];
@@ -218,7 +218,7 @@ public static class EndTurnPreviewCalculator
                 : input.BlockRetention switch
                 {
                     EndTurnBlockRetentionKind.KeepAll => shadow.PlayerBlock,
-                    EndTurnBlockRetentionKind.LoseUpTo => Math.Max(0, shadow.PlayerBlock - Math.Max(0, input.BlockRetentionLoss)),
+                    EndTurnBlockRetentionKind.KeepUpTo => Math.Min(shadow.PlayerBlock, Math.Max(0, input.BlockRetentionCap)),
                     _ => 0,
                 };
         }

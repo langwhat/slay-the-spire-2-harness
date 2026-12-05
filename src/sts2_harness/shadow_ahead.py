@@ -277,7 +277,8 @@ class ShadowAheadGame:
         self._mirror_version: int = 0
         self._mirror_task: asyncio.Task[None] | None = None
         self._shadow_preview_key: tuple[native.RouteKey, str] | None = None
-        self._shadow_preview_task: asyncio.Task[GameReply[CardRewardOpened]] | None = None
+        self._shadow_preview_dispatched_key: tuple[native.RouteKey, str] | None = None
+        self._shadow_preview_task: asyncio.Task[tuple[native.RouteKey, str] | None] | None = None
 
         self._pending_displays: list[QueuedDisplay] = []
         self._active_batch_id: int = 0
@@ -320,8 +321,11 @@ class ShadowAheadGame:
     def pending_card_reward_open(self) -> tuple[native.RouteKey, str] | None:
         if self._mode is MirrorMode.DIRECT_GUI:
             return self._gui.pending_card_reward_open()
-        if self._shadow_preview_task is not None and not self._shadow_preview_task.done():
-            return self._shadow_preview_key
+        if (
+            self._shadow_preview_dispatched_key is not None
+            and self._gui.pending_card_reward_open() is not None
+        ):
+            return self._shadow_preview_dispatched_key
         return None
 
     def start_open_card_reward(self, route: native.RouteKey, offer: str) -> None:
@@ -335,7 +339,7 @@ class ShadowAheadGame:
             return
         if self._shadow_preview_task is not None and not self._shadow_preview_task.done():
             self._shadow_preview_task.cancel()
-        task = asyncio.create_task(self._run_locked_open_card_reward(route, offer))
+        task = asyncio.create_task(self._prefetch_locked_open_card_reward(route, offer))
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         self._shadow_preview_key = (route, offer)
         self._shadow_preview_task = task
@@ -360,29 +364,28 @@ class ShadowAheadGame:
                         cancellation = error
                 except Exception:
                     break
+            await self._gui.cancel_open_card_reward()
+            self._shadow_preview_dispatched_key = None
             if cancellation is not None:
                 raise cancellation
 
-    async def _run_locked_open_card_reward(
+    async def _prefetch_locked_open_card_reward(
         self, route: native.RouteKey, offer: str
-    ) -> GameReply[CardRewardOpened]:
+    ) -> tuple[native.RouteKey, str] | None:
         async with self._gui_mutation_lock:
             if not self._can_preview_on_gui() or not self._mirror_resume_gate.is_set():
-                return GameReply[CardRewardOpened](
-                    outcome=CardRewardOpened(
-                        result=native.RewardOpenReply(status=native.RewardOpenStatus.SKIPPED)
-                    )
-                )
+                return None
             translated = await self._resolve_preview_target(route, offer)
             if translated is None:
-                return GameReply[CardRewardOpened](
-                    outcome=CardRewardOpened(
-                        result=native.RewardOpenReply(status=native.RewardOpenStatus.SKIPPED)
-                    )
-                )
+                return None
             gui_route, gui_offer = translated
+            # Dispatch raw HTTP prefetch under the lock without invoking Journal recording;
+            # open_card_reward() consumes and records the result inside the active operation.
+            self._shadow_preview_dispatched_key = (route, offer)
+            self._gui.start_open_card_reward(gui_route, gui_offer)
             try:
-                return await self._gui.open_card_reward(gui_route, gui_offer)
+                await self._gui.wait_prefetched_card_reward_open(gui_route, gui_offer)
+                return gui_route, gui_offer
             except asyncio.CancelledError:
                 # Drain any shielded in-flight /rewards/open inside LiveGame BEFORE releasing
                 # _gui_mutation_lock so no concurrent GUI mutation can overlap it.
@@ -390,6 +393,7 @@ class ShadowAheadGame:
                 while not drain.done():
                     with suppress(asyncio.CancelledError):
                         await asyncio.shield(drain)
+                self._shadow_preview_dispatched_key = None
                 raise
 
     async def open_card_reward(
@@ -409,22 +413,35 @@ class ShadowAheadGame:
                     result=native.RewardOpenReply(status=native.RewardOpenStatus.SKIPPED)
                 )
             )
+        translated: tuple[native.RouteKey, str] | None
         if self._shadow_preview_key == (route, offer) and self._shadow_preview_task is not None:
             active = self._shadow_preview_task
             try:
-                return await asyncio.shield(active)
+                translated = await asyncio.shield(active)
             finally:
                 if active.done() and self._shadow_preview_task is active:
                     self._shadow_preview_task = None
                     self._shadow_preview_key = None
-        await self._cancel_shadow_preview_task()
-        if not self._can_preview_on_gui():
+        else:
+            await self._cancel_shadow_preview_task()
+            if not self._can_preview_on_gui():
+                return GameReply[CardRewardOpened](
+                    outcome=CardRewardOpened(
+                        result=native.RewardOpenReply(status=native.RewardOpenStatus.SKIPPED)
+                    )
+                )
+            translated = await self._prefetch_locked_open_card_reward(route, offer)
+        if translated is None:
             return GameReply[CardRewardOpened](
                 outcome=CardRewardOpened(
                     result=native.RewardOpenReply(status=native.RewardOpenStatus.SKIPPED)
                 )
             )
-        return await self._run_locked_open_card_reward(route, offer)
+        gui_route, gui_offer = translated
+        try:
+            return await self._gui.open_card_reward(gui_route, gui_offer)
+        finally:
+            self._shadow_preview_dispatched_key = None
 
     async def close_card_reward(
         self, route: native.RouteKey, offer: str
@@ -745,8 +762,29 @@ class ShadowAheadGame:
         assert self._shadow is not None
         reply = await self._shadow.live.admit()
         if not isinstance(reply.outcome, Admitted):
+            drained = await self._drain_on_shadow_failure()
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                self._last_admitted_in_shadow = False
+                return GameReply[Admitted](outcome=LifetimeEnded(location=loc))
+            queue_empty = (
+                self._gui_idle.is_set() and not self._pending_items and self._active_item is None
+            )
+            lossless_pause = (
+                queue_empty and self._diverged_reason is None and self._gui_paused_in_mirror
+            )
             await self._fallback_to_direct_gui(f"shadow_admit_failed:{reply.outcome.kind}")
             self._last_admitted_in_shadow = False
+            if not drained and not lossless_pause:
+                return GameReply[Admitted](
+                    outcome=ReadFailure(
+                        message=(
+                            "Shadow worker closed during admit before pending GUI actions "
+                            "drained; foreground GUI may have diverged."
+                        )
+                    )
+                )
             return await self._gui.admit()
 
         if reply.outcome.allowed and reply.observations:
@@ -868,6 +906,7 @@ class ShadowAheadGame:
     async def settle(
         self, route: native.RouteKey, step: native.NativeStep
     ) -> GameReply[Settlement]:
+        caller_step = step
         if self._gui_ended:
             loc = self._gui_ended_location
             await self._close_shadow()
@@ -875,11 +914,11 @@ class ShadowAheadGame:
         if self._diverged_reason is not None:
             await self._fallback_to_direct_gui(self._diverged_reason)
             self._synthetic_counter += 1
-            return _rejected_route_changed(route, step, self._synthetic_counter)
+            return _rejected_route_changed(route, caller_step, self._synthetic_counter)
         if self._mode is MirrorMode.DIRECT_GUI:
             if self._last_admitted_in_shadow:
                 self._synthetic_counter += 1
-                return _rejected_route_changed(route, step, self._synthetic_counter)
+                return _rejected_route_changed(route, caller_step, self._synthetic_counter)
             if self._pending_spawn is not None:
                 if self._pending_spawn.task.done():
                     gui_obs = await self._read_gui_observation()
@@ -894,26 +933,26 @@ class ShadowAheadGame:
                     gui_ref: shadow_ref
                     for shadow_ref, gui_ref in self._last_activation_ref_map.items()
                 }
-                translated = translate_step(step, gui_to_shadow)
+                translated = translate_step(caller_step, gui_to_shadow)
                 if translated is None:
                     await self._fallback_to_direct_gui("direct_batch_ref_translation_failed")
-                    return await self._gui.settle(route, step)
+                    return await self._gui.settle(route, caller_step)
                 self._direct_batch_gui_to_shadow = gui_to_shadow
                 step = translated
             else:
-                return await self._gui.settle(route, step)
+                return await self._gui.settle(route, caller_step)
         elif self._direct_batch_gui_to_shadow is not None:
-            translated = translate_step(step, self._direct_batch_gui_to_shadow)
+            translated = translate_step(caller_step, self._direct_batch_gui_to_shadow)
             if translated is None:
                 await self._fallback_to_direct_gui("direct_batch_followup_ref_translation_failed")
                 self._synthetic_counter += 1
-                return _rejected_route_changed(route, step, self._synthetic_counter)
+                return _rejected_route_changed(route, caller_step, self._synthetic_counter)
             step = translated
 
         # Always run the live GUI gate on the first step of EVERY batch (including Batch 1)
         # so an idle pause right after admit() cannot let a Shadow action slip through.
         if self._batch_gate_pending or not self._settled_in_current_batch:
-            gate_result = await self._wait_batch_gate(route, step)
+            gate_result = await self._wait_batch_gate(route, caller_step)
             if gate_result is not None:
                 return gate_result
             if self._batch_gate_pending:
@@ -924,14 +963,14 @@ class ShadowAheadGame:
         shadow_route = self._to_shadow_route(route)
         if shadow_route is None:
             self._synthetic_counter += 1
-            return _rejected_route_changed(route, step, self._synthetic_counter)
+            return _rejected_route_changed(route, caller_step, self._synthetic_counter)
 
         shadow_before = await self._read_shadow_observation()
         if shadow_before is None:
             await self._drain_on_shadow_failure()
             await self._fallback_to_direct_gui("shadow_observe_failed_before_settle")
             self._synthetic_counter += 1
-            return _rejected_route_changed(route, step, self._synthetic_counter)
+            return _rejected_route_changed(route, caller_step, self._synthetic_counter)
 
         reply = await self._shadow.live.settle(shadow_route, step)
         shadow_unconfirmed = isinstance(reply.outcome, Settlement) and (
@@ -951,7 +990,7 @@ class ShadowAheadGame:
             )
             await self._fallback_to_direct_gui(reason_tag)
             self._synthetic_counter += 1
-            return _rejected_route_changed(route, step, self._synthetic_counter)
+            return _rejected_route_changed(route, caller_step, self._synthetic_counter)
 
         if isinstance(reply.outcome, Settlement) and isinstance(
             reply.outcome.receipt, native.ReceiptCompleted
@@ -976,7 +1015,7 @@ class ShadowAheadGame:
             await self._enqueue_mirror_item(queued_step)
             if boundary is native.InputReadiness.TERMINAL:
                 # Virtualize before _close_shadow() clears the Shadow-to-GUI node map.
-                virtualized_terminal = self._virtualize_settlement(reply)
+                virtualized_terminal = self._virtualize_settlement(reply, caller_step=caller_step)
                 drain = await self._drain_gui_until_terminal(queued_step)
                 if drain is TerminalDrainOutcome.CONFIRMED_TERMINAL:
                     await self._close_shadow()
@@ -990,8 +1029,8 @@ class ShadowAheadGame:
                     return GameReply[Settlement](outcome=LifetimeEnded(location=loc))
                 await self._fallback_to_direct_gui(f"terminal_drain:{drain.value}")
                 self._synthetic_counter += 1
-                return _rejected_route_changed(route, step, self._synthetic_counter)
-        return self._virtualize_settlement(reply)
+                return _rejected_route_changed(route, caller_step, self._synthetic_counter)
+        return self._virtualize_settlement(reply, caller_step=caller_step)
 
     async def pause_until_resumed(self, reason: Reason | None) -> GameReply[Resumed]:
         if self._mode is MirrorMode.DIRECT_GUI:
@@ -2201,14 +2240,20 @@ class ShadowAheadGame:
             outcome=self._virtualize_failure(reply.outcome), observations=observations
         )
 
-    def _virtualize_settlement(self, reply: GameReply[Settlement]) -> GameReply[Settlement]:
+    def _virtualize_settlement(
+        self,
+        reply: GameReply[Settlement],
+        *,
+        caller_step: native.NativeStep | None = None,
+    ) -> GameReply[Settlement]:
         observations = self._virtualize_observations(reply.observations)
         if isinstance(reply.outcome, Settlement):
-            request = reply.outcome.request.model_copy(
-                update={
-                    "expected_route": self._virtualize_route(reply.outcome.request.expected_route)
-                }
-            )
+            updates: dict[str, object] = {
+                "expected_route": self._virtualize_route(reply.outcome.request.expected_route)
+            }
+            if caller_step is not None:
+                updates["step"] = caller_step
+            request = reply.outcome.request.model_copy(update=updates)
             receipt = reply.outcome.receipt
             if isinstance(receipt, native.ReceiptRejected) and isinstance(
                 receipt.error, native.RouteChanged

@@ -4471,7 +4471,7 @@ def _prepare_notes_payload(
     arg_text: str,
     *,
     clip_notes: bool,
-    fetch_existing_other: Callable[[], str] | None = None,
+    fetch_existing_other: Callable[[], str | None] | None = None,
 ) -> tuple[str, str | None, str | None]:
     if tool_name not in ("run_notes", "run_act"):
         return arg_text, None, None
@@ -4528,9 +4528,16 @@ def _prepare_notes_payload(
         fields["plan"] = clipped
         if tail:
             if "other" in fields:
-                existing_other = _str(fields.get("other"))
+                existing_other: str | None = _str(fields.get("other"))
             elif fetch_existing_other is not None:
                 existing_other = fetch_existing_other()
+                if existing_other is None:
+                    return (
+                        arg_text,
+                        None,
+                        "run_notes rejected locally: --clip-notes could not read existing notes "
+                        "from server (busy or unavailable); retry or supply notes.other explicitly",
+                    )
             else:
                 existing_other = ""
             fields["other"] = f"{tail}\n{existing_other}" if existing_other else tail
@@ -4726,10 +4733,10 @@ def cmd_call(
     clip_notice: str | None = None
     if not raw:
 
-        def _read_existing_other() -> str:
+        def _read_existing_other() -> str | None:
             existing = _fetch_server_notes(url)
             if existing is None:
-                return ""
+                return None
             other_val = existing.get("other")
             return other_val if isinstance(other_val, str) else ""
 
@@ -4843,6 +4850,35 @@ def cmd_call(
             has_session=session is not None,
         )
     except BudgetTooSmallError as err:
+        is_notes_write = False
+        if tool_name == "run_notes":
+            try:
+                parsed_arg = json.loads(arg_text)
+                is_notes_write = isinstance(parsed_arg, dict) and parsed_arg.get("mode") == "write"
+            except json.JSONDecodeError:
+                is_notes_write = False
+        is_write_call = tool_name in ("run_act", "combat_act") or is_notes_write
+        direct_write_sent = is_write_call and caller_status in ("completed", "stopped", "unknown")
+        if direct_write_sent or bool(auto_log):
+            parts: list[str] = []
+            if direct_write_sent:
+                steps_key = "confirmed_steps" if caller_status == "unknown" else "completed_steps"
+                steps_val = caller_outcome.get(steps_key)
+                if isinstance(steps_val, int):
+                    parts.append(f"{steps_key}={steps_val}")
+            if auto_log:
+                parts.append(f"auto_steps={len(auto_log)}")
+            detail = f" ({', '.join(parts)})" if parts else ""
+            fallback = (
+                f"OUTCOME: {caller_status}{detail}\n"
+                "Write already sent; do not retry. Use read-only inspect with larger --max-bytes."
+            )
+            if max_bytes is None or len(f"{fallback}\n".encode()) <= max_bytes:
+                print(fallback)
+            else:
+                print(fallback, file=sys.stderr)
+            _save_cache(session, cache, url=url)
+            return 0
         print(str(err), file=sys.stderr)
         return 2
     print(rendered)

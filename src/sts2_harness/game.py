@@ -396,6 +396,17 @@ class LiveGame:
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         self._prefetched_reward_open = (route, offer, started, task)
 
+    async def wait_prefetched_card_reward_open(self, route: native.RouteKey, offer: str) -> None:
+        """Await in-flight prefetched HTTP completion without recording or consuming it."""
+        prefetched = self._prefetched_reward_open
+        if prefetched is None or prefetched[0] != route or prefetched[1] != offer:
+            return
+        task = prefetched[3]
+        try:
+            await asyncio.shield(task)
+        except ClientUnavailable:
+            return
+
     async def _drain_prefetched_reward_open(self) -> bool:
         prefetched = self._prefetched_reward_open
         if prefetched is None:

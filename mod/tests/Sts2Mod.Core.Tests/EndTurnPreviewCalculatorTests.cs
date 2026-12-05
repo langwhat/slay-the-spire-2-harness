@@ -193,8 +193,8 @@ public sealed class EndTurnPreviewCalculatorTests
         {
             TakesExtraTurn = true,
             EnemyAttacks = [new EnemyAttackHit(30, 2)],
-            BlockRetention = EndTurnBlockRetentionKind.LoseUpTo,
-            BlockRetentionLoss = 10,
+            BlockRetention = EndTurnBlockRetentionKind.KeepUpTo,
+            BlockRetentionCap = 10,
         });
 
         Assert.Equal(EndTurnCertainty.Exact, preview.Certainty);
@@ -202,7 +202,7 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(18, preview.BlockBeforeEnemies);
         Assert.Equal(0, preview.PlayerHpLoss);
         Assert.Equal(20, preview.PlayerHpAfter);
-        Assert.Equal(8, preview.RetainedBlock);
+        Assert.Equal(10, preview.RetainedBlock);
         Assert.Equal(false, preview.Lethal);
     }
 
@@ -294,18 +294,26 @@ public sealed class EndTurnPreviewCalculatorTests
         var sturdyClamp = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(50, 80, PlayerBlock: 25)
         {
             EnemyAttacks = [new EnemyAttackHit(10, 1)],
-            BlockRetention = EndTurnBlockRetentionKind.LoseUpTo,
-            BlockRetentionLoss = 10,
+            BlockRetention = EndTurnBlockRetentionKind.KeepUpTo,
+            BlockRetentionCap = 10,
         });
-        Assert.Equal(5, sturdyClamp.RetainedBlock);
+        Assert.Equal(10, sturdyClamp.RetainedBlock);
 
-        var sturdyClampFloor = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(50, 80, PlayerBlock: 16)
+        var sturdyClampHigh = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(50, 80, PlayerBlock: 40)
         {
             EnemyAttacks = [new EnemyAttackHit(10, 1)],
-            BlockRetention = EndTurnBlockRetentionKind.LoseUpTo,
-            BlockRetentionLoss = 10,
+            BlockRetention = EndTurnBlockRetentionKind.KeepUpTo,
+            BlockRetentionCap = 10,
         });
-        Assert.Equal(0, sturdyClampFloor.RetainedBlock);
+        Assert.Equal(10, sturdyClampHigh.RetainedBlock);
+
+        var sturdyClampUnderCap = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(50, 80, PlayerBlock: 16)
+        {
+            EnemyAttacks = [new EnemyAttackHit(10, 1)],
+            BlockRetention = EndTurnBlockRetentionKind.KeepUpTo,
+            BlockRetentionCap = 10,
+        });
+        Assert.Equal(6, sturdyClampUnderCap.RetainedBlock);
     }
 
     [Fact]

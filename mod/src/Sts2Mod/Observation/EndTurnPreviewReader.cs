@@ -911,7 +911,7 @@ internal static class EndTurnPreviewReader
 
         // Stage 7: Next-turn block retention via Hook.ShouldClearBlock.
         var blockRetention = EndTurnBlockRetentionKind.Clear;
-        var blockRetentionLoss = 0;
+        var blockRetentionCap = 0;
         if (!Hook.ShouldClearBlock(combat, actor, out var preventer))
         {
             switch (preventer)
@@ -920,8 +920,8 @@ internal static class EndTurnPreviewReader
                     blockRetention = EndTurnBlockRetentionKind.KeepAll;
                     break;
                 case SturdyClamp sturdyClamp:
-                    blockRetention = EndTurnBlockRetentionKind.LoseUpTo;
-                    blockRetentionLoss = ReadDynamicVarInt(sturdyClamp, "Block", 10);
+                    blockRetention = EndTurnBlockRetentionKind.KeepUpTo;
+                    blockRetentionCap = ReadDynamicVarInt(sturdyClamp, "Block", 10);
                     break;
                 default:
                     blockRetention = EndTurnBlockRetentionKind.KeepAll;
@@ -987,7 +987,7 @@ internal static class EndTurnPreviewReader
             BufferStacks = bufferStacks,
             HasDemonTongue = hasDemonTongue,
             BlockRetention = blockRetention,
-            BlockRetentionLoss = blockRetentionLoss,
+            BlockRetentionCap = blockRetentionCap,
             NextTurnStartSelfDamages = nextTurnStartSelfDamages.ToImmutable(),
             DeathPreventionFactor = FindPlayerDeathPreventer(combat, actor),
             UncertainFactors = [.. uncertain],
@@ -1223,6 +1223,8 @@ internal static class EndTurnPreviewReader
         foreach (var listener in combat.IterateHookListeners())
         {
             var listenerType = listener.GetType();
+            if (listenerType == typeof(FairyInABottle) || listenerType == typeof(LizardTail))
+                continue;
             if (OverridesAnyHook(listenerType, GlobalDeathReactionHooks))
                 return true;
             if (listenerType != typeof(BookRepairKnife) && OverridesSingleHook(listenerType, "AfterDiedToDoom"))
@@ -1319,6 +1321,8 @@ internal static class EndTurnPreviewReader
         foreach (var listener in combat.IterateHookListeners())
         {
             var listenerType = listener.GetType();
+            if (listenerType == typeof(FairyInABottle) || listenerType == typeof(LizardTail))
+                continue;
             if (OverridesAnyHook(listenerType, GlobalDeathReactionHooks))
                 return PoisonTurnStartOutcome.Uncertain;
             if (OverridesSingleHook(listenerType, "AfterDamageGiven")

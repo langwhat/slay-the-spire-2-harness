@@ -203,6 +203,7 @@ class RunDelivery:
     )
     delivered_defs: set[str] = field(default_factory=lambda: set[str]())
     sections: dict[str, JsonValue] = field(default_factory=lambda: dict[str, JsonValue]())
+    force_reemit_action_surface: bool = False
 
     generated_entries: list[JsonValue] = field(default_factory=lambda: list[JsonValue]())
     delivered_generated: set[str] = field(default_factory=lambda: set[str]())
@@ -232,6 +233,9 @@ class RunDelivery:
             **({"generated": self.generated_entries} if self.generated_entries else {}),
             **({"mechanisms": self.mechanisms} if self.mechanisms else {}),
         }
+
+    def invalidate_action_surface(self) -> None:
+        self.force_reemit_action_surface = True
 
     def project(
         self, observation: VisibleObservation, source: native.Observation
@@ -548,11 +552,13 @@ class RunDelivery:
                 row = _json(action)
                 if action.subject is not MISSING:
                     obj = observation.objects.get(action.subject)
-                    row["subject"] = (
-                        identity(action.subject)
-                        if isinstance(obj, native.CardEntry)
-                        else object_row(action.subject)
-                    )
+                    if isinstance(obj, native.CardEntry):
+                        row["subject"] = identity(action.subject)
+                    else:
+                        subject_row = object_row(action.subject)
+                        if isinstance(obj, native.OptionEntry):
+                            subject_row.pop("ref", None)
+                        row["subject"] = subject_row
                 if action.targets is not MISSING:
                     row["targets"] = [identity(ref) for ref in action.targets]
                 actions.append(row)
@@ -720,6 +726,11 @@ class RunDelivery:
             and sections["active_relics"]
         ):
             changed["active_relics"] = sections["active_relics"]
+        if self.force_reemit_action_surface:
+            for key in ("choice", "hand"):
+                if key in sections and key not in changed:
+                    changed[key] = sections[key]
+            self.force_reemit_action_surface = False
         additions: list[JsonValue] = [
             value
             for key, value in self.definitions.items()

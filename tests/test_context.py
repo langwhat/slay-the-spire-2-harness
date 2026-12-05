@@ -657,3 +657,110 @@ def test_combat_context_emits_and_clears_draw_summary() -> None:
     ctx.append_task(CombatActInput(), empty_obs)
     fourth_obs = json.loads(ctx.model_input()[-1].text)["observation"]
     assert fourth_obs["draw_summary"] is None
+
+
+def test_reference_expired_reemits_choice_and_omits_option_subject_ref() -> None:
+    from sts2_harness.client import models as native
+    from sts2_harness.llm.messages import ToolCall
+    from sts2_harness.results import (
+        ActionStopped,
+        ActionToolResult,
+        Reason,
+        ReasonCode,
+        Suggestion,
+    )
+
+    base = native.Observation.model_validate_json(RUN)
+    assert isinstance(base.state, native.RunState)
+    rest_obs = base.model_copy(
+        update={
+            "objects": {
+                **base.objects,
+                "option:47:53": native.OptionEntry(
+                    kind=native.ObjectKind.OPTION,
+                    name="Rest",
+                ),
+            },
+            "descriptions": {**base.descriptions, "option:47:53": "Heal 30% max HP."},
+            "state": base.state.model_copy(
+                update={
+                    "screen": native.RunScreen.REST,
+                    "actions": (
+                        native.Action(
+                            ref="interaction:47:54",
+                            label="Rest",
+                            enabled=True,
+                            subject="option:47:53",
+                        ),
+                    ),
+                }
+            ),
+        }
+    )
+    ctx = Context(DecisionOwner.RUN)
+    ctx.append_task(RunActInput(), rest_obs)
+    first_choice = json.loads(ctx.model_input()[-1].text)["observation"]["choice"]
+    assert first_choice["actions"][0]["ref"] == "interaction:47:54"
+    assert "ref" not in first_choice["actions"][0]["subject"]
+
+    ctx.append_tool_result(
+        ToolCall("c1", "run_act", '{"steps":[{"kind":"interact","action":"interaction:47:53"}]}'),
+        ActionToolResult(
+            outcome=ActionStopped(
+                completed_steps=0,
+                next_step=1,
+                reason=Reason(
+                    code=ReasonCode.REFERENCE_EXPIRED,
+                    message="The references are not current members of this native input.",
+                ),
+                suggested_actions=(Suggestion(message="Use the current state to choose again."),),
+            ),
+            observation=rest_obs,
+        ),
+        defer_observation=True,
+    )
+    ctx.append_task(RunActInput(), rest_obs)
+    retry_obs = json.loads(ctx.model_input()[-1].text)["observation"]
+    assert retry_obs["choice"]["actions"][0]["ref"] == "interaction:47:54"
+    assert "ref" not in retry_obs["choice"]["actions"][0]["subject"]
+
+    # Combat REFERENCE_EXPIRED re-emits hand without mutating cached sections baseline.
+    combat_obs = native.Observation.model_validate_json(COMBAT)
+    c_ctx = Context(DecisionOwner.COMBAT)
+    c_ctx.append_task(CombatActInput(), combat_obs)
+    c_ctx.append_tool_result(
+        ToolCall("c2", "combat_act", '{"steps":[{"kind":"play_card","card":"stale"}]}'),
+        ActionToolResult(
+            outcome=ActionStopped(
+                completed_steps=0,
+                next_step=1,
+                reason=Reason(
+                    code=ReasonCode.REFERENCE_EXPIRED,
+                    message="The references are not current members of this native input.",
+                ),
+                suggested_actions=(Suggestion(message="Use the current state to choose again."),),
+            ),
+            observation=combat_obs,
+        ),
+        defer_observation=True,
+    )
+    c_ctx.append_task(CombatActInput(), combat_obs)
+    combat_retry = json.loads(c_ctx.model_input()[-1].text)["observation"]
+    assert "hand" in combat_retry and len(combat_retry["hand"]) == 2
+
+    # Offline decision_extract route lookup falls back to prior seq at same location,
+    # while respecting an explicit None recorded at the exact stamp.
+    from sts2_harness.route_plan import RoutePlan
+    from sts2_harness_eval.decision_extract import lookup_route_plan
+
+    loc = rest_obs.location
+    s1 = rest_obs.stamp.model_copy(update={"observation_sequence": 1})
+    s2 = rest_obs.stamp.model_copy(update={"observation_sequence": 2})
+    s3 = rest_obs.stamp.model_copy(update={"observation_sequence": 3})
+    plan = RoutePlan(position=None, reason="test", edges=())
+    plans: dict[tuple[native.Location, native.Stamp], RoutePlan | None] = {
+        (loc, s1): plan,
+        (loc, s3): None,
+    }
+    assert lookup_route_plan(plans, loc, s2) == plan
+    assert lookup_route_plan(plans, loc, s3) is None

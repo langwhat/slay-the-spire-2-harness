@@ -1093,3 +1093,30 @@ def test_ascension_material_rebind_failure_preserves_confirmed_action_outcome() 
                 assert mod.observation.run_rules.ascension in rebind_attempts
 
     asyncio.run(run())
+
+
+def test_run_notes_read_does_not_expose_new_run_for_stale_action() -> None:
+    async def run() -> None:
+        mod = FakeMod()
+        async with ExternalBackend(mod.client(), auto_pause=False) as backend:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=create_app(backend)), base_url="http://tools"
+            ) as caller:
+                await caller.post("/tools/run_inspect", json={"area": "state"})
+                # Switch to run B without inspecting run B's state.
+                mod.observation = mod.observation.model_copy(
+                    update={
+                        "location": mod.observation.location.model_copy(update={"run_id": "run-b"})
+                    }
+                )
+                read_notes = await caller.post("/tools/run_notes", json={"mode": "read"})
+                assert json.loads(read_notes.content)["outcome"] == {"status": "completed"}
+                stale_act = await caller.post(
+                    "/tools/run_act", json={"steps": [{"kind": "interact", "action": "travel"}]}
+                )
+                assert json.loads(stale_act.content)["outcome"]["reason"]["code"] == (
+                    "reference_expired"
+                )
+                assert mod.actions == []
+
+    asyncio.run(run())
