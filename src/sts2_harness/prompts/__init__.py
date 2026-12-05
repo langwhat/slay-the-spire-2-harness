@@ -6,6 +6,7 @@ from typing import Protocol
 from sts2_harness.client.models import Progress
 from sts2_harness.material_text import MaterialText, MaterialUnavailable
 
+COMBAT_STATE_FORMAT_SECTION = "\n## Combat fields\n"
 DECK_STATE_FORMAT_SECTION = "\n## Deck reward fields\n"
 _STATE_FORMAT_NOTES_SENTENCE = " `notes` shows the strategy notes."
 _RUN_OBSERVATIONS_REVIEW_SENTENCE = (
@@ -45,15 +46,20 @@ def _replace_once(body: str, target: str, replacement: str) -> str:
 def state_format_prompt(prompts: PromptReader, *, deck_fields: bool, minimal: bool) -> MaterialText:
     block = prompts.read("state-format")
     body = block.body
+    before_combat, combat_sep, after_combat = body.partition(COMBAT_STATE_FORMAT_SECTION)
+    if not combat_sep:
+        raise ValueError(
+            f"Expected section {COMBAT_STATE_FORMAT_SECTION!r} in state-format prompt."
+        )
+    combat_body, deck_sep, deck_body = after_combat.partition(DECK_STATE_FORMAT_SECTION)
+    if not deck_sep:
+        raise ValueError(f"Expected section {DECK_STATE_FORMAT_SECTION!r} in state-format prompt.")
     if not deck_fields:
-        before, separator, _ = body.partition(DECK_STATE_FORMAT_SECTION)
-        if not separator:
-            raise ValueError(
-                f"Expected section {DECK_STATE_FORMAT_SECTION!r} in state-format prompt."
-            )
-        body = before
-    elif minimal:
-        body = _replace_once(body, _STATE_FORMAT_NOTES_SENTENCE, "")
+        body = before_combat + combat_sep + combat_body
+    else:
+        body = before_combat + deck_sep + deck_body
+        if minimal:
+            body = _replace_once(body, _STATE_FORMAT_NOTES_SENTENCE, "")
     return _rewrite(block, body)
 
 
