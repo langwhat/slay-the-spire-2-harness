@@ -102,9 +102,7 @@ def test_zero_cost_playable_excludes_positive_or_x_star_costs() -> None:
     }.items():
         card = objects[ref]
         assert isinstance(card, native.CardEntry)
-        objects[ref] = card.model_copy(
-            update={"cost": native.ResourceCosts(energy=0, stars=stars)}
-        )
+        objects[ref] = card.model_copy(update={"cost": native.ResourceCosts(energy=0, stars=stars)})
 
     stats, _ = DeckStatistics().view(current.model_copy(update={"objects": objects}))
     assert stats["zero_cost_playable"] == 2

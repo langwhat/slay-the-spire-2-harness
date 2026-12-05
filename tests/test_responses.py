@@ -43,7 +43,31 @@ class InspectArguments(BaseModel):
 def test_cache_routing_only_changes_responses_and_follows_purpose(
     tmp_path: Path, protocol: Protocol
 ) -> None:
-    from test_compaction_full_replay import response
+    from test_chat_completions import chat_stream
+    from test_combat import reply
+    from test_messages import events, sse
+
+    def text_response(text: str) -> bytes:
+        if protocol is Protocol.RESPONSES:
+            return reply(text=text)
+        if protocol is Protocol.CHAT_COMPLETIONS:
+            return chat_stream()
+        stream: list[dict[str, object]] = [
+            *events()[:1],
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": text},
+            },
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn"},
+                "usage": {"input_tokens": 100, "output_tokens": 5},
+            },
+            {"type": "message_stop"},
+        ]
+        return sse(stream)
 
     requests: list[dict[str, JsonValue]] = []
 
@@ -51,7 +75,7 @@ def test_cache_routing_only_changes_responses_and_follows_purpose(
         requests.append(json.loads(request.content))
         return httpx.Response(
             200,
-            content=response(protocol, text="Done."),
+            content=text_response("Done."),
             headers={"Content-Type": "text/event-stream"},
         )
 

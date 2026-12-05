@@ -3,16 +3,30 @@
 import asyncio
 import json
 
+import httpx2 as httpx
 import pytest
 from pydantic import MISSING
 from test_mod_client import COMBAT
-from test_orb_observation import read_observation
 
-from sts2_harness.client import ClientFailureKind, ClientUnavailable
-from sts2_harness.client.models import CombatState, DecisionOwner, EndTurnCertainty
+from sts2_harness.client import ClientFailureKind, ClientUnavailable, ModClient
+from sts2_harness.client.models import CombatState, DecisionOwner, EndTurnCertainty, StateCompleted
 from sts2_harness.context import CombatActInput, Context, RunActInput
 from sts2_harness.context.models import ForeignCombatState
 from sts2_harness.context.view import visible_observation
+
+
+async def read_observation(payload: str) -> StateCompleted:
+    async with ModClient(
+        "http://mod.test",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200, content='{"status":"completed","observation":' + payload + "}"
+            )
+        ),
+    ) as client:
+        result = await client.state()
+    assert isinstance(result, StateCompleted)
+    return result
 
 
 def _sample_preview(
