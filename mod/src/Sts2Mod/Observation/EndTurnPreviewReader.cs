@@ -124,7 +124,6 @@ internal static class EndTurnHookRegistry
         typeof(ObsidianVice),
         typeof(ScreamingFlagon),
         typeof(SandpitPower),
-        typeof(Storyteller),
         typeof(ConsumingShadowPower),
         typeof(ParryingShield),
         typeof(DemisePower),
@@ -160,6 +159,7 @@ internal static class EndTurnHookRegistry
     [
         // Relics & enchantments affecting next-turn setup or card costs only
         typeof(PaelsTears),
+        typeof(Storyteller),
         typeof(ArtOfWar),
         typeof(Kusarigama),
         typeof(LunarPastry),
@@ -337,6 +337,14 @@ internal static class EndTurnPreviewReader
         "ShouldDie",
         "ShouldDieLate",
         "ShouldStopCombatFromEnding",
+    ];
+
+    private static readonly ImmutableHashSet<string> EnemyPoisonDamageReactionHooks =
+    [
+        "BeforeDamageReceived",
+        "AfterDamageReceived",
+        "AfterDamageReceivedLate",
+        "AfterCurrentHpChanged",
     ];
 
     private static readonly ImmutableHashSet<Type> BaseHookModelTypes =
@@ -940,6 +948,20 @@ internal static class EndTurnPreviewReader
             || rippleBasinBlock > 0
             || frostOrbTotalBlock > 0
             || (!combatEndsInOrbStage && (etherealExhaustBlock > 0 || (feelNoPainBlockPerCard > 0 && totalExhaustingCardCount > 0)));
+        var maxBlockBeforeAfterSideTurnEnd = Math.Max(0, actor.Block)
+            + (actor.Block == 0 ? orichalcumBlock + fakeOrichalcumBlock : 0)
+            + platingBlock
+            + cloakClaspTotalBlock
+            + rippleBasinBlock
+            + frostOrbTotalBlock
+            + (!combatEndsInOrbStage ? feelNoPainBlockPerCard * totalExhaustingCardCount : 0);
+        var provableSoloTargetSurvivesParryDamage = singleLightningTarget is not null
+            && !lightningTargetUncertain
+            && !singleLightningTarget.Powers.Any(power => power is PoisonPower { Amount: > 0 } or DoomPower { Amount: > 0 })
+            && !HasGlobalDamageGivenListener(combat.IterateHookListeners());
+        var provableSoloTargetEffectivePool = provableSoloTargetSurvivesParryDamage
+            ? singleTargetHp + singleTargetBlock
+            : 0;
         ScanActiveModels(
             combat,
             actor,
@@ -952,6 +974,9 @@ internal static class EndTurnPreviewReader
             hasEndTurnBlockGain,
             ostyActive,
             paelsEyeArmed,
+            maxBlockBeforeAfterSideTurnEnd,
+            provableSoloTargetSurvivesParryDamage,
+            provableSoloTargetEffectivePool,
             uncertain);
 
         var input = new EndTurnPreviewInput(actor.CurrentHp, actor.MaxHp, actor.Block)
@@ -1041,6 +1066,9 @@ internal static class EndTurnPreviewReader
         bool hasEndTurnBlockGain,
         bool ostyActive,
         bool paelsEyeArmed,
+        int maxBlockBeforeAfterSideTurnEnd,
+        bool provableSoloTargetSurvivesParryDamage,
+        int provableSoloTargetEffectivePool,
         List<string> uncertain)
     {
         foreach (var model in combat.IterateHookListeners())
@@ -1066,6 +1094,9 @@ internal static class EndTurnPreviewReader
                     hasEndTurnBlockGain,
                     ostyActive,
                     paelsEyeArmed,
+                    maxBlockBeforeAfterSideTurnEnd,
+                    provableSoloTargetSurvivesParryDamage,
+                    provableSoloTargetEffectivePool,
                     uncertain);
                 continue;
             }
@@ -1087,6 +1118,9 @@ internal static class EndTurnPreviewReader
         bool hasEndTurnBlockGain,
         bool ostyActive,
         bool paelsEyeArmed,
+        int maxBlockBeforeAfterSideTurnEnd,
+        bool provableSoloTargetSurvivesParryDamage,
+        int provableSoloTargetEffectivePool,
         List<string> uncertain)
     {
         switch (model)
@@ -1126,9 +1160,14 @@ internal static class EndTurnPreviewReader
                 if (hasLivingEnemies)
                     uncertain.Add($"{FormatModel(model)} end-of-turn damage may kill an attacker");
                 break;
-            case ParryingShield:
-                if (hasLivingEnemies)
-                    uncertain.Add($"{FormatModel(model)} random-target end-of-turn damage");
+            case ParryingShield parryingShield:
+                if (hasLivingEnemies
+                    && maxBlockBeforeAfterSideTurnEnd >= ReadDynamicVarInt(parryingShield, "Block", 10))
+                {
+                    var parryDamage = ReadDynamicVarInt(parryingShield, "Damage", 6);
+                    if (!provableSoloTargetSurvivesParryDamage || provableSoloTargetEffectivePool <= parryDamage)
+                        uncertain.Add($"{FormatModel(parryingShield)} random-target end-of-turn damage");
+                }
                 break;
             case ConsumingShadowPower:
                 uncertain.Add($"{FormatModel(model)} evokes last orb at end of turn");
@@ -1189,7 +1228,11 @@ internal static class EndTurnPreviewReader
                 if (!ReferenceEquals(tender.Owner, playerCreature) && enemiesAttacking)
                     uncertain.Add($"{FormatModel(tender)} restores enemy {FormatModelType(typeof(StrengthPower))} before enemy turn");
                 break;
-            case SandpitPower or Storyteller or DemisePower or MagicBombPower or InsatiableDominionPower or LagavulinMatriarchDominionPower:
+            case SandpitPower sandpit:
+                if (sandpit.Amount <= 1)
+                    uncertain.Add($"{FormatModel(sandpit)} countdown triggers lethal swallow on enemy turn");
+                break;
+            case DemisePower or MagicBombPower or InsatiableDominionPower or LagavulinMatriarchDominionPower:
                 uncertain.Add($"{FormatModel(model)} end-of-turn effect");
                 break;
             case LightningOrb or GlassOrb:
@@ -1273,14 +1316,17 @@ internal static class EndTurnPreviewReader
         if (poison is null)
             return PoisonTurnStartOutcome.NoPoison;
 
-        if (enemy.Monster is { } monster && OverridesAnyHook(monster.GetType(), EnemyLightningReactionHooks))
+        // Poison deals Unblockable | Unpowered damage (ignores attack modifiers and Block).
+        // Only damage-reaction hooks can alter combat on a non-lethal tick; death hooks are checked
+        // below only when Poison damage is sufficient to kill the enemy.
+        if (enemy.Monster is { } monster && HasEnemyPoisonDamageReaction(monster.GetType()))
             return PoisonTurnStartOutcome.Uncertain;
 
         foreach (var power in enemy.Powers)
         {
             if (ReferenceEquals(power, poison))
                 continue;
-            if (OverridesAnyHook(power.GetType(), EnemyLightningReactionHooks))
+            if (HasEnemyPoisonDamageReaction(power.GetType()))
                 return PoisonTurnStartOutcome.Uncertain;
         }
 
@@ -1317,7 +1363,30 @@ internal static class EndTurnPreviewReader
         }
 
         if (poisonDamage < effectiveEnemyHp)
+        {
+            var listeners = combat.IterateHookListeners().ToList();
+            if (HasGlobalDamageGivenListener(listeners))
+                return PoisonTurnStartOutcome.Uncertain;
+            if (listeners.Any(model => model is UndyingSigil)
+                && enemy.Powers.OfType<DoomPower>().FirstOrDefault(p => p.Amount > 0) is { } doom
+                && effectiveEnemyHp > doom.Amount
+                && effectiveEnemyHp - poisonDamage <= doom.Amount)
+            {
+                return PoisonTurnStartOutcome.Uncertain;
+            }
             return PoisonTurnStartOutcome.GuaranteedSurvives;
+        }
+
+        if (enemy.Monster is { } lethalMonster && OverridesAnyHook(lethalMonster.GetType(), GlobalDeathReactionHooks))
+            return PoisonTurnStartOutcome.Uncertain;
+
+        foreach (var power in enemy.Powers)
+        {
+            if (ReferenceEquals(power, poison))
+                continue;
+            if (OverridesAnyHook(power.GetType(), GlobalDeathReactionHooks))
+                return PoisonTurnStartOutcome.Uncertain;
+        }
 
         // Before cancelling a Poison-killed enemy's turn, ensure no listener (e.g., Queen Enrage,
         // revive/split powers, or death-triggered relics) alters combat resolution on its death.
@@ -1325,6 +1394,21 @@ internal static class EndTurnPreviewReader
             return PoisonTurnStartOutcome.Uncertain;
 
         return PoisonTurnStartOutcome.GuaranteedKill;
+    }
+
+    internal static bool HasEnemyPoisonDamageReaction(Type modelType)
+        => OverridesAnyHook(modelType, EnemyPoisonDamageReactionHooks);
+
+    internal static bool HasGlobalDamageGivenListener(IEnumerable<AbstractModel> listeners)
+    {
+        foreach (var listener in listeners)
+        {
+            var listenerType = listener.GetType();
+            if (OverridesSingleHook(listenerType, "AfterDamageGiven")
+                && listenerType != typeof(SkillIronclad2Achievement))
+                return true;
+        }
+        return false;
     }
 
     internal static bool HasPoisonKillReactionListener(IEnumerable<AbstractModel> listeners)

@@ -4,8 +4,11 @@ using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Enchantments;
 using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Rewards;
 using Sts2Mod.Core.Observation;
 using Sts2Mod.Observation;
@@ -377,6 +380,28 @@ public sealed class HighFrequencyExtractorTests
 
         var (_, bridgeGaps) = EventMechanismReader.DescribeEventTypeForProbe(typeof(SlipperyBridge));
         Assert.Contains("HoldOn/unresolved-helper:GetNewRandomCard", bridgeGaps);
+    }
+
+    [Fact]
+    public void HighImpactCombatAndRunExtractors_ResolveCleanly()
+    {
+        var seekerRule = ItemMechanismReader.ReadCard(ModelDb.Card<SeekerStrike>(), "eng");
+        Assert.NotNull(seekerRule);
+        Assert.Contains("randomly offered", seekerRule!, StringComparison.Ordinal);
+
+        Assert.Contains("20 per turn", ItemMechanismReader.DescribeRelic(ModelDb.Relic<BeatingRemnant>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("2-turn cooldown", ItemMechanismReader.DescribeRelic(ModelDb.Relic<PaelsLegion>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("unspent Energy", ItemMechanismReader.DescribeRelic(ModelDb.Relic<PaelsTears>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("Ethereal", ItemMechanismReader.DescribeRelic(ModelDb.Relic<GhostSeed>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("open potion slots", ItemMechanismReader.DescribeRelic(ModelDb.Relic<DelicateFrond>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("unblockable self-damage does not break it", ItemMechanismReader.DescribeRelic(ModelDb.Relic<LavaLamp>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("5 HP", ItemMechanismReader.DescribeRelic(ModelDb.Relic<Planisphere>()) ?? "", StringComparison.Ordinal);
+        Assert.Contains("2 random upgradable", ItemMechanismReader.DescribeRelic(ModelDb.Relic<StoneCracker>()) ?? "", StringComparison.Ordinal);
+
+        var (confusedText, confusedGaps) = PowerMechanismReader.Describe(typeof(ConfusedPower));
+        Assert.Empty(confusedGaps);
+        Assert.NotNull(confusedText);
+        Assert.Contains("0–3", confusedText!, StringComparison.Ordinal);
     }
 
     private sealed class SyntheticUnexpectedAfterGeneratedEvent : EventModel

@@ -459,7 +459,7 @@ class RunDelivery:
         if self.role is native.DecisionOwner.COMBAT:
             player = sections["player"]
             assert isinstance(player, dict)
-            for name in ("gold", "potion_slot_count", "base_orb_slots"):
+            for name in ("gold", "potion_slot_count", "base_orb_slots", "base_draw"):
                 player.pop(name, None)
         if self.role is native.DecisionOwner.COMBAT and isinstance(state, native.CombatState):
             if bosses := upcoming_act_bosses(source.map, state.progress):
@@ -486,10 +486,18 @@ class RunDelivery:
                         else "unknown"
                     )
                     type_counts[card_type] = type_counts.get(card_type, 0) + 1
-                sections["draw_summary"] = {
+                draw_summary: dict[str, JsonValue] = {
                     "count": len(state.piles.draw),
                     "types": {k: type_counts[k] for k in sorted(type_counts)},
                 }
+                if (
+                    isinstance(state.player.base_draw, int)
+                    and state.player.base_draw > 0
+                    and len(state.piles.draw) < state.player.base_draw
+                    and len(state.piles.discard) > 0
+                ):
+                    draw_summary["below_base_draw"] = True
+                sections["draw_summary"] = draw_summary
             if state.allies is not MISSING:
                 sections["allies"] = [_json(ally) for ally in state.allies]
             if state.orbs is not MISSING:
@@ -558,6 +566,20 @@ class RunDelivery:
                         subject_row = object_row(action.subject)
                         if isinstance(obj, native.OptionEntry):
                             subject_row.pop("ref", None)
+                            if (
+                                isinstance(state, native.RunState)
+                                and state.screen is native.RunScreen.REST
+                                and isinstance(obj.heal_amount, int)
+                            ):
+                                post_heal_hp = min(
+                                    state.player.max_hp, state.player.hp + obj.heal_amount
+                                )
+                                heal_wasted = max(
+                                    0, obj.heal_amount - max(0, post_heal_hp - state.player.hp)
+                                )
+                                subject_row["post_heal_hp"] = post_heal_hp
+                                if heal_wasted > 0:
+                                    subject_row["heal_wasted"] = heal_wasted
                         row["subject"] = subject_row
                 if action.targets is not MISSING:
                     row["targets"] = [identity(ref) for ref in action.targets]
@@ -599,6 +621,21 @@ class RunDelivery:
                         row["name"] = offer_entry.name
                     offers.append(row)
                 choice["offers"] = offers
+                if state.screen is native.RunScreen.SHOP and not self.focused_deck:
+                    service_prices = [
+                        offer.price
+                        for offer in state.offers
+                        if offer.kind is native.OfferKind.SERVICE
+                        and offer.stocked is True
+                        and isinstance(offer.price, int)
+                    ]
+                    if service_prices:
+                        remove_price = min(service_prices)
+                        choice["shop_budget"] = {
+                            "gold": state.player.gold,
+                            "remove_price": remove_price,
+                            "gold_after_remove": state.player.gold - remove_price,
+                        }
                 choice["event"] = (
                     {**_json(state.event), **object_row(state.event.ref)}
                     if state.event is not None

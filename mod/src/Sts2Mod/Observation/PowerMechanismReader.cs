@@ -120,7 +120,15 @@ internal static class PowerMechanismReader
         var rawLines = new List<string>();
         reader.ReadHooks(powerType, rawLines);
         if (reader.Gaps.Count > 0)
+        {
+            if (reader.Gaps.Count == 1
+                && reader.Gaps.Contains("AfterCardDrawn/CardEnergyCost.SetThisCombat")
+                && DescribeDrawnCostRandomizer(powerType) is { } randomizerRule)
+            {
+                return (randomizerRule, new HashSet<string>());
+            }
             return (null, reader.Gaps);
+        }
 
         var prefix = NativeRuleText.ModelLabel(powerType) + " · ";
         var cleaned = new List<string>(rawLines.Count);
@@ -160,5 +168,57 @@ internal static class PowerMechanismReader
         }
 
         return (cleaned.Count > 0 ? string.Join("\n", cleaned) : null, reader.Gaps);
+    }
+
+    private static string? DescribeDrawnCostRandomizer(Type powerType)
+    {
+        const System.Reflection.BindingFlags declared =
+            System.Reflection.BindingFlags.Instance
+            | System.Reflection.BindingFlags.Public
+            | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.DeclaredOnly;
+        var afterDraw = powerType.GetMethod("AfterCardDrawn", declared);
+        if (afterDraw is null)
+            return null;
+        var body = NativeRuleBody.Read(afterDraw);
+        if (body.Incomplete)
+            return null;
+        var setCost = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.Name == "SetThisCombat"
+            && s.Call.Method.DeclaringType?.Name == "CardEnergyCost");
+        if (setCost is null)
+            return null;
+        var nextHelper = powerType.GetMethod("NextEnergyCost", declared);
+        if (nextHelper is null)
+            return null;
+        if (setCost.Call.Arguments.FirstOrDefault() is not NativeRuleBody.Call { Method: System.Reflection.MethodInfo costGetter }
+            || costGetter != nextHelper)
+        {
+            return null;
+        }
+        var helperBody = NativeRuleBody.Read(nextHelper);
+        if (helperBody.Incomplete)
+            return null;
+        var rngUpper = helperBody.Returns
+            .Select(r => r.Value)
+            .OfType<NativeRuleBody.Call>()
+            .FirstOrDefault(c => c.Method.Name == "NextInt" && c.Arguments is [NativeRuleBody.Constant { Data: int }]);
+        if (rngUpper?.Arguments[0] is not NativeRuleBody.Constant { Data: int upper } || upper <= 1)
+            return null;
+        var prefix = "";
+        try
+        {
+            var canonical = ModelDb.GetByIdOrNull<PowerModel>(ModelDb.GetId(powerType));
+            if (canonical is { AllowNegative: false }
+                && canonical.Type is MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff or MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff)
+            {
+                prefix = $"Type: {canonical.Type}\n";
+            }
+        }
+        catch
+        {
+            // Ignore canonical lookup failure.
+        }
+        return $"{prefix}After owner draws a card with nonnegative canonical Energy cost, randomizes its Energy cost to 0–{upper - 1} for the rest of combat.";
     }
 }

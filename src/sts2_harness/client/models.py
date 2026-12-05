@@ -353,6 +353,7 @@ class Player(WireModel):
 
 
 class CombatPlayer(WireModel):
+    base_draw: Annotated[int, Field(ge=0)] | MISSING = MISSING
     name: Nonempty
     definition_id: Nonempty
     hp: Annotated[int, Field(ge=0)]
@@ -678,6 +679,7 @@ class OptionEntry(WireModel):
     kind: Literal[ObjectKind.OPTION]
     name: Nonempty
     definition_id: Nonempty | MISSING = MISSING
+    heal_amount: Annotated[int, Field(ge=0)] | MISSING = MISSING
 
 
 class EventEntry(WireModel):

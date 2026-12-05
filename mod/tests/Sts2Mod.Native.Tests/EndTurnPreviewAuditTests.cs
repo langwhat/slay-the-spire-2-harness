@@ -228,6 +228,27 @@ public sealed class EndTurnPreviewAuditTests
         Assert.Equal([typeof(FairyInABottle), typeof(LizardTail)], overrides.OrderBy(t => t.Name, StringComparer.Ordinal).ToArray());
     }
 
+    [Fact]
+    public void NonLethalPoisonDamageCheck_IgnoresAttackModifierPowersAndDeathOnlyHooks()
+    {
+        // Strength / Weak / Vulnerable / Queen (AfterDeath only) must NOT invalidate non-lethal Poison ticks.
+        Assert.False(EndTurnPreviewReader.HasEnemyPoisonDamageReaction(typeof(StrengthPower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyPoisonDamageReaction(typeof(WeakPower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyPoisonDamageReaction(typeof(VulnerablePower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyPoisonDamageReaction(typeof(MegaCrit.Sts2.Core.Models.Monsters.Queen)));
+
+        // Powers that genuinely react to taking damage must still trigger uncertainty.
+        Assert.True(EndTurnPreviewReader.HasEnemyPoisonDamageReaction(typeof(CurlUpPower)));
+        Assert.True(EndTurnPreviewReader.HasEnemyPoisonDamageReaction(typeof(AsleepPower)));
+    }
+
+    [Fact]
+    public void Storyteller_IsBenignForEndTurnPreview()
+    {
+        Assert.Contains(typeof(Storyteller), EndTurnHookRegistry.BenignModels);
+        Assert.DoesNotContain(typeof(Storyteller), EndTurnHookRegistry.UncertainModels);
+    }
+
     private class EmptyCombatProxy : DispatchProxy
     {
         public static ICombatState Create() => Create<ICombatState, EmptyCombatProxy>();

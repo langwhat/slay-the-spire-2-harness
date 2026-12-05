@@ -243,6 +243,9 @@ public sealed record CombatPlayer(
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public PlayerFacing? Facing { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? BaseDraw { get; init; }
 }
 
 public sealed record RunPlayer(
@@ -477,6 +480,7 @@ public sealed record EventEntry(string Name, bool Ancient, string DefinitionId) 
 public sealed record OptionEntry(string Name) : ObservedObject
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? DefinitionId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? HealAmount { get; init; }
 }
 
 public sealed record BundleEntry(string Name, ImmutableArray<string> Members) : ObservedObject;

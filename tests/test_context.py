@@ -646,6 +646,26 @@ def test_combat_context_emits_and_clears_draw_summary() -> None:
     first_obs = json.loads(ctx.model_input()[-1].text)["observation"]
     assert first_obs["draw_summary"] == {"count": 3, "types": {"attack": 2, "skill": 1}}
 
+    # When base_draw > draw count and discard is nonempty, below_base_draw is flagged.
+    assert isinstance(small_obs.state, CombatState)
+    shuffle_obs = small_obs.model_copy(
+        update={
+            "state": small_obs.state.model_copy(
+                update={
+                    "player": small_obs.state.player.model_copy(update={"base_draw": 5}),
+                    "piles": small_obs.state.piles.model_copy(update={"discard": ("d1",)}),
+                }
+            )
+        }
+    )
+    ctx.append_task(CombatActInput(), shuffle_obs)
+    shuffle_summary = json.loads(ctx.model_input()[-1].text)["observation"]["draw_summary"]
+    assert shuffle_summary == {
+        "count": 3,
+        "types": {"attack": 2, "skill": 1},
+        "below_base_draw": True,
+    }
+
     ctx.append_task(CombatActInput(), large_obs)
     second_obs = json.loads(ctx.model_input()[-1].text)["observation"]
     assert second_obs["draw_summary"] is None
@@ -679,11 +699,13 @@ def test_reference_expired_reemits_choice_and_omits_option_subject_ref() -> None
                 "option:47:53": native.OptionEntry(
                     kind=native.ObjectKind.OPTION,
                     name="Rest",
+                    heal_amount=24,
                 ),
             },
             "descriptions": {**base.descriptions, "option:47:53": "Heal 30% max HP."},
             "state": base.state.model_copy(
                 update={
+                    "player": base.state.player.model_copy(update={"hp": 65, "max_hp": 80}),
                     "screen": native.RunScreen.REST,
                     "actions": (
                         native.Action(
@@ -702,6 +724,38 @@ def test_reference_expired_reemits_choice_and_omits_option_subject_ref() -> None
     first_choice = json.loads(ctx.model_input()[-1].text)["observation"]["choice"]
     assert first_choice["actions"][0]["ref"] == "interaction:47:54"
     assert "ref" not in first_choice["actions"][0]["subject"]
+    assert first_choice["actions"][0]["subject"]["heal_amount"] == 24
+    assert first_choice["actions"][0]["subject"]["post_heal_hp"] == 80
+    assert first_choice["actions"][0]["subject"]["heal_wasted"] == 9
+
+    shop_obs = base.model_copy(
+        update={
+            "state": base.state.model_copy(
+                update={
+                    "player": base.state.player.model_copy(update={"gold": 210}),
+                    "screen": native.RunScreen.SHOP,
+                    "offers": (
+                        native.Offer(
+                            ref="offer:rem",
+                            kind=native.OfferKind.SERVICE,
+                            price=75,
+                            stocked=True,
+                            contents=(),
+                            actions=(),
+                        ),
+                    ),
+                }
+            )
+        }
+    )
+    shop_ctx = Context(DecisionOwner.RUN)
+    shop_ctx.append_task(RunActInput(), shop_obs)
+    shop_choice = json.loads(shop_ctx.model_input()[-1].text)["observation"]["choice"]
+    assert shop_choice["shop_budget"] == {
+        "gold": 210,
+        "remove_price": 75,
+        "gold_after_remove": 135,
+    }
 
     ctx.append_tool_result(
         ToolCall("c1", "run_act", '{"steps":[{"kind":"interact","action":"interaction:47:53"}]}'),

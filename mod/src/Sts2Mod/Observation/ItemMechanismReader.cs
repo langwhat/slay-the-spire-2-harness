@@ -525,7 +525,7 @@ internal static class ItemMechanismReader
             if (srcPile is not null && dstPile is not null)
             {
                 var conditionClause = DescribeCombatPileSelectionCondition(body, selGroup, out var condValid);
-                var filterClause = DescribeCombatPileSelectionFilter(selCall, out var filterValid);
+                var filterClause = DescribeCombatPileSelectionFilter(body, selCall, out var filterValid);
                 if (!condValid || !filterValid)
                 {
                     if (LoggedGaps.TryAdd($"card-select:{cardType.Name}", 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
@@ -624,7 +624,7 @@ internal static class ItemMechanismReader
         return clauses.Count > 0 ? $"if {string.Join(" and ", clauses)}" : null;
     }
 
-    private static string? DescribeCombatPileSelectionFilter(Call selCall, out bool valid)
+    private static string? DescribeCombatPileSelectionFilter(NativeRuleBody enclosingBody, Call selCall, out bool valid)
     {
         valid = true;
         var filterParam = selCall.Method.GetParameters().FirstOrDefault(p => p.ParameterType == typeof(Func<CardModel, bool>));
@@ -649,6 +649,18 @@ internal static class ItemMechanismReader
         {
             valid = false;
             return null;
+        }
+        // Randomly sampled subset from the source pile (e.g., SeekerStrike: StableShuffle().Take(N) + Contains(c)).
+        if (positiveReturns.Length == 1
+            && positiveReturns[0].Conditions.Length == 0
+            && positiveReturns[0].Value is Call { Method.Name: nameof(Enumerable.Contains), Arguments: [Field { Member: var subsetField }, Input] } subsetContains
+            && subsetContains.Method.DeclaringType == typeof(Enumerable)
+            && enclosingBody.FieldSteps.Any(fs =>
+                fs.Assignment.Target.Member == subsetField
+                && fs.Assignment.Assigned is Call { Method.Name: nameof(Enumerable.Take), Arguments: [Call { Method.Name: "StableShuffle" }, ..] } takeCall
+                && takeCall.Method.DeclaringType == typeof(Enumerable)))
+        {
+            return "randomly offered";
         }
         var tags = new List<string>();
         foreach (var ret in positiveReturns)
@@ -902,6 +914,106 @@ internal static class ItemMechanismReader
             && ehBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CardPileCmd) && s.Call.Method.Name == nameof(CardPileCmd.Draw)))
         {
             notes.Add("Draws 1 card when hand becomes empty during owner's active turn phases (does not trigger during end-of-turn discard).");
+        }
+
+        // Per-turn cumulative HP-loss cap after Osty redirection (e.g., BeatingRemnant).
+        if (type.GetMethod("ModifyHpLostAfterOsty", DeclaredInstance) is { } capHook
+            && type.GetMethod("AfterDamageReceived", DeclaredInstance) is { } capTrack
+            && type.GetMethod("BeforeSideTurnStart", DeclaredInstance) is { } capReset
+            && NativeRuleBody.Read(capHook) is { Incomplete: false } capBody
+            && NativeRuleBody.Read(capTrack) is { Incomplete: false }
+            && NativeRuleBody.Read(capReset) is { Incomplete: false }
+            && capBody.Returns.Any(r => r.Value is Call { Method.Name: nameof(Math.Min), Arguments: [_, Call { Method.Name: "op_Subtraction" }] })
+            && relic.DynamicVars.TryGetValue("MaxHpLoss", out var maxLossVar))
+        {
+            notes.Add($"Caps total unblocked HP loss on owner (after {NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Monsters.Osty))} redirection) at {maxLossVar.BaseValue.ToString("0.########", CultureInfo.InvariantCulture)} per turn (resets at the start of owner's turn; counts all unblocked HP loss including self-damage and multi-hit attacks).");
+        }
+
+        // Periodic card-Block doubling pet with turn cooldown (e.g., PaelsLegion).
+        if (type.GetMethod("ModifyBlockMultiplicative", DeclaredInstance) is { } legionMult
+            && type.GetMethod("AfterCardPlayed", DeclaredInstance) is not null
+            && type.GetMethod("AfterSideTurnStart", DeclaredInstance) is not null
+            && type.GetProperty("Cooldown", DeclaredInstance) is not null
+            && NativeRuleBody.Read(legionMult) is { Incomplete: false } legionMultBody
+            && legionMultBody.Returns.Any(r => r.Value is Constant { Data: 2m }
+                || r.Value is Call { Method.Name: "op_Implicit" or ".ctor", Arguments: [Constant { Data: 2 }] })
+            && relic.DynamicVars.TryGetValue("Turns", out var cooldownTurns))
+        {
+            notes.Add($"While ready (not on cooldown; status active), doubles powered card Block gained by the first Block-granting card play, then enters a {cooldownTurns.BaseValue.ToString("0.########", CultureInfo.InvariantCulture)}-turn cooldown (ticks down at each owner turn start).");
+        }
+
+        // Leftover-energy next-turn bonus (e.g., PaelsTears).
+        if (type.GetMethod("BeforeSideTurnEnd", DeclaredInstance) is { } tearsEnd
+            && type.GetMethod("AfterSideTurnStart", DeclaredInstance) is { } tearsStart
+            && NativeRuleBody.Read(tearsEnd) is { Incomplete: false } tearsEndBody
+            && NativeRuleBody.Read(tearsStart) is { Incomplete: false } tearsStartBody
+            && tearsEndBody.Calls.Any(s => s.Call.Method.Name == "set_HadLeftoverEnergy")
+            && tearsStartBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(PlayerCmd) && s.Call.Method.Name == nameof(PlayerCmd.GainEnergy))
+            && relic.DynamicVars.TryGetValue("Energy", out var tearsEnergy))
+        {
+            notes.Add($"If owner ends their turn with unspent Energy (> 0), grants {tearsEnergy.BaseValue.ToString("0.########", CultureInfo.InvariantCulture)} Energy at the start of owner's next turn.");
+        }
+
+        // Combat-entry Ethereal on Basic Strikes/Defends (e.g., GhostSeed).
+        if (type.GetMethod("AfterCardEnteredCombat", DeclaredInstance) is { } ghostCard
+            && type.GetMethod("AfterRoomEntered", DeclaredInstance) is { } ghostRoom
+            && type.GetMethod("CanAffect", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) is { } ghostFilter
+            && NativeRuleBody.Read(ghostCard) is { Incomplete: false } ghostCardBody
+            && ghostCardBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CardCmd)
+                && s.Call.Method.Name == nameof(CardCmd.ApplyKeyword))
+            && NativeRuleBody.Read(ghostFilter) is { Incomplete: false } ghostFilterBody
+            && ghostFilterBody.Calls.Any(s => s.Call.Method.Name == nameof(Enumerable.Contains)
+                && s.Call.Arguments.OfType<Constant>().Any(c => c.Data is (int)CardKeyword.Ethereal))
+            && NativeRuleBody.ReadOriginalInstructions(ghostRoom).Any(inst =>
+                inst.operand is MethodBase called
+                && called.DeclaringType == typeof(CardCmd)
+                && called.Name == nameof(CardCmd.ApplyKeyword)))
+        {
+            notes.Add("At combat start and when cards enter combat, applies Ethereal to owner's Basic Strike and Defend cards (unless already locally Ethereal).");
+        }
+
+        // Pre-combat random potion fill (e.g., DelicateFrond).
+        if (type.GetMethod("BeforeCombatStart", DeclaredInstance) is { } frondStart
+            && CallsOnlyRandomPotionFill(frondStart))
+        {
+            notes.Add("Before each combat starts, repeatedly procures random potions until open potion slots are full or procurement is blocked.");
+        }
+
+        // No-blockable-damage combat reward upgrade (e.g., LavaLamp).
+        if (type.GetMethod("AfterDamageReceived", DeclaredInstance) is { } lampDmg
+            && type.GetMethod("TryModifyCardRewardOptionsLate", DeclaredInstance) is { } lampReward
+            && NativeRuleBody.Read(lampDmg) is { Incomplete: false } lampDmgBody
+            && lampDmgBody.Calls.Any(s => s.Call.Method.Name == "set_TookDamageThisCombat")
+            && NativeRuleBody.ReadOriginalInstructions(lampReward).Any(inst =>
+                inst.operand is MethodBase called
+                && called.DeclaringType == typeof(CardCmd)
+                && called.Name == nameof(CardCmd.Upgrade)))
+        {
+            notes.Add("If owner takes 0 blockable unblocked damage during a combat (unblockable self-damage does not break it), upgrades all upgradable cards in that combat's card rewards.");
+        }
+
+        // Unknown (?) map node heal (e.g., Planisphere).
+        if (type.GetMethod("AfterRoomEntered", DeclaredInstance) is { } planiRoom
+            && NativeRuleBody.Read(planiRoom) is { Incomplete: false } planiBody
+            && planiBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CreatureCmd)
+                && s.Call.Method.Name == nameof(CreatureCmd.Heal)
+                && s.Conditions.Any(c => ContainsMethodName(c.Value, "get_PointType"))
+                && s.Conditions.Any(c => ContainsMethodName(c.Value, "get_CurrentRoomCount")))
+            && relic.DynamicVars.TryGetValue("Heal", out var planiHeal))
+        {
+            notes.Add($"When entering an Unknown (?) map node (first room of that node only), heals owner for {planiHeal.BaseValue.ToString("0.########", CultureInfo.InvariantCulture)} HP.");
+        }
+
+        // Combat-entry random draw-pile upgrades (e.g., StoneCracker).
+        if (type.GetMethod("AfterRoomEntered", DeclaredInstance) is { } crackerRoom
+            && NativeRuleBody.Read(crackerRoom) is { Incomplete: false } crackerBody
+            && crackerBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CardCmd)
+                && s.Call.Method.Name == nameof(CardCmd.Upgrade)
+                && s.Conditions.Any(c => c.Value is Call or Operation))
+            && crackerBody.Calls.Any(s => s.Call.Method.Name == "StableShuffle")
+            && relic.DynamicVars.TryGetValue("Cards", out var crackerCards))
+        {
+            notes.Add($"When entering a combat room, upgrades {crackerCards.BaseValue.ToString("0.########", CultureInfo.InvariantCulture)} random upgradable card(s) in owner's draw pile for the rest of combat.");
         }
 
         return notes.Count > 0 ? string.Join(" ", notes) : null;

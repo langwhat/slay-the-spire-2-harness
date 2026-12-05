@@ -563,6 +563,7 @@ internal sealed class GameObserver(
                 ObservePowers(actor))
             {
                 Facing = ObservePlayerFacing(actor),
+                BaseDraw = CombatManager.baseHandDrawCount,
             },
             player.Relics.Select(registry.GetRef).ToImmutableArray(),
             player.Potions.Select(registry.GetRef).ToImmutableArray(),
@@ -1843,11 +1844,15 @@ internal sealed class GameObserver(
             .OfType<NRestSiteButton>()
             .Where(button => GodotObject.IsInstanceValid(button) && !button.IsQueuedForDeletion())
             .ToArray();
+        var player = run.Players.Single();
         foreach (var option in rest.Options)
         {
             var reference = registry.GetRef(option);
             var title = option.Title.GetFormattedText();
-            _objects[reference] = new OptionEntry(title);
+            int? healAmount = option is MegaCrit.Sts2.Core.Entities.RestSite.HealRestSiteOption
+                ? Math.Max(0, (int)decimal.Truncate(MegaCrit.Sts2.Core.Entities.RestSite.HealRestSiteOption.GetHealAmount(player)))
+                : null;
+            _objects[reference] = new OptionEntry(title) { HealAmount = healAmount };
             _descriptions[reference] = option.Description.GetFormattedText();
             if (liveButtons.FirstOrDefault(candidate => ReferenceEquals(candidate.Option, option)) is { } button)
                 AddInteraction(button, title, !restSettling && option.IsEnabled && button.IsEnabled, reference);
