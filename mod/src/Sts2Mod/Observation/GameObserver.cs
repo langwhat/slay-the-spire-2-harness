@@ -708,7 +708,7 @@ internal sealed class GameObserver(
         }
         else if (overlay is NCrystalSphereScreen sphere)
         {
-            ObserveCrystalSphere(sphere);
+            currentEvent = ObserveCrystalSphere(sphere);
             screen = RunScreen.Event;
         }
         else if (overlay is NCardRewardSelectionScreen cardReward)
@@ -2251,21 +2251,38 @@ internal sealed class GameObserver(
         return view;
     }
 
-    private void ObserveCrystalSphere(NCrystalSphereScreen screen)
+    private EventView ObserveCrystalSphere(NCrystalSphereScreen screen)
     {
         var entity = typeof(NCrystalSphereScreen)
             .GetField("_entity", BindingFlags.Instance | BindingFlags.NonPublic)
             ?.GetValue(screen) as CrystalSphereMinigame
             ?? throw new InvalidOperationException("Native crystal sphere state is unavailable.");
 
-        foreach (var cell in screen.GetNode<Control>("%Cells").GetChildren().OfType<NCrystalSphereCell>())
+        var view = ObserveEvent(publishControls: false);
+        if (view is null)
         {
-            if (!cell.IsVisibleInTree())
-                continue;
-            AddInteraction(
-                cell,
-                $"({cell.Entity.X}, {cell.Entity.Y})",
-                cell.IsEnabled && cell.Entity.IsHidden && entity.DivinationCount > 0);
+            const string fallbackRef = "event:crystal_sphere";
+            var fallbackTitle = new LocString("events", "CRYSTAL_SPHERE.title").GetFormattedText();
+            _objects[fallbackRef] = new EventEntry(fallbackTitle, false, "EVENT.CRYSTAL_SPHERE");
+            view = new EventView(fallbackRef, fallbackTitle, false)
+            {
+                DefinitionId = "EVENT.CRYSTAL_SPHERE",
+            };
+        }
+
+        _descriptions[view.Ref] = BuildCrystalSphereBoardSummary(entity);
+
+        if (entity.DivinationCount > 0)
+        {
+            foreach (var cell in screen.GetNode<Control>("%Cells").GetChildren().OfType<NCrystalSphereCell>())
+            {
+                if (!cell.IsVisibleInTree() || !cell.IsEnabled || !cell.Entity.IsHidden)
+                    continue;
+                AddInteraction(
+                    cell,
+                    $"({cell.Entity.X}, {cell.Entity.Y})",
+                    enabled: true);
+            }
         }
 
         var bigButton = screen.GetNode<NClickableControl>("%BigDivinationButton");
@@ -2295,6 +2312,75 @@ internal sealed class GameObserver(
         }
 
         ObserveButton(screen.GetNode<NClickableControl>("%ProceedButton"), operation: InteractionOperation.Proceed);
+        return view;
+    }
+
+    private static string BuildCrystalSphereBoardSummary(CrystalSphereMinigame entity)
+    {
+        var width = entity.GridSize.X;
+        var height = entity.GridSize.Y;
+        var snapshots = new List<CrystalSphereCellSnapshot>(Math.Max(0, width * height));
+        var visibleItems = new Dictionary<CrystalSphereItem, CrystalSphereVisibleItemInfo>(ReferenceEqualityComparer.Instance);
+        var nextItemId = 1;
+
+        for (var y = 0; y < height; y++)
+        {
+            for (var x = 0; x < width; x++)
+            {
+                var cell = entity.cells[x, y];
+                if (cell.IsHidden)
+                {
+                    snapshots.Add(new CrystalSphereCellSnapshot(x, y, IsHidden: true, VisibleItem: null));
+                    continue;
+                }
+
+                CrystalSphereVisibleItemInfo? visibleItem = null;
+                if (cell.Item is { } item)
+                {
+                    if (!visibleItems.TryGetValue(item, out visibleItem))
+                    {
+                        visibleItem = new CrystalSphereVisibleItemInfo(
+                            nextItemId++,
+                            ClassifyCrystalSphereItem(item),
+                            item.Size.X,
+                            item.Size.Y);
+                        visibleItems[item] = visibleItem;
+                    }
+                }
+                snapshots.Add(new CrystalSphereCellSnapshot(x, y, IsHidden: false, VisibleItem: visibleItem));
+            }
+        }
+
+        var tool = entity.CrystalSphereTool switch
+        {
+            CrystalSphereMinigame.CrystalSphereToolType.Big => CrystalSphereToolKind.Big,
+            CrystalSphereMinigame.CrystalSphereToolType.Small => CrystalSphereToolKind.Small,
+            _ => CrystalSphereToolKind.None,
+        };
+        return CrystalSphereBoardFormatter.Format(width, height, entity.DivinationCount, tool, snapshots);
+    }
+
+    private static CrystalSphereVisibleItemKind ClassifyCrystalSphereItem(CrystalSphereItem item)
+    {
+        var serialized = item.ToSerializable();
+        return serialized.type switch
+        {
+            CrystalSphereItemType.Relic => CrystalSphereVisibleItemKind.Relic,
+            CrystalSphereItemType.Curse => CrystalSphereVisibleItemKind.CurseDoubt,
+            CrystalSphereItemType.CardReward => serialized.cardRarity switch
+            {
+                CardRarity.Rare => CrystalSphereVisibleItemKind.RareCard,
+                CardRarity.Uncommon => CrystalSphereVisibleItemKind.UncommonCard,
+                _ => CrystalSphereVisibleItemKind.CommonCard,
+            },
+            CrystalSphereItemType.Potion => serialized.potionRarity == PotionRarity.Rare
+                ? CrystalSphereVisibleItemKind.RarePotion
+                : CrystalSphereVisibleItemKind.CommonPotion,
+            CrystalSphereItemType.Gold => serialized.isBigGold
+                ? CrystalSphereVisibleItemKind.BigGold
+                : CrystalSphereVisibleItemKind.SmallGold,
+            _ => CrystalSphereVisibleItemKind.Other,
+        };
     }
 
     private void ObserveMapInteractions(NMapScreen map)

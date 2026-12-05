@@ -319,6 +319,10 @@ class RunDelivery:
                 if isinstance(obj, native.BundleEntry):
                     row["members"] = [object_row(member, text=text) for member in obj.members]
                 current_text = observation.descriptions.get(ref)
+                if isinstance(obj, native.EventEntry):
+                    if current_text is not None:
+                        row["text"] = current_text
+                    return row
                 known_text = self.definitions.get(key or "", {}).get("text")
                 if current_text != known_text:
                     row["text"] = current_text
