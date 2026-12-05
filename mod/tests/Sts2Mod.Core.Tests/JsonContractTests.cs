@@ -156,4 +156,30 @@ public sealed class JsonContractTests
         using var previewDoc = JsonDocument.Parse(JsonContract.Serialize(preview));
         Assert.True(previewDoc.RootElement.GetProperty("is_sly_this_turn").GetBoolean());
     }
+
+    [Fact]
+    public void CardEntry_SerializesBlockedByNoRetrievedArrowAndOmitsWhenNull()
+    {
+        var cost = new ResourceCosts(new ResourceCost(ResourceCostKind.Number, 1), new ResourceCost(ResourceCostKind.None));
+        var baseCard = new CardEntry(
+            "CARD.FOOLISH_SHOT", "Foolish Shot", 0, "attack", "POOL.FOOL", "basic",
+            true, true, [], false, false, false, null, null, cost);
+
+        using var omitted = JsonDocument.Parse(JsonContract.Serialize(baseCard));
+        Assert.False(omitted.RootElement.TryGetProperty("blocked_by_no_retrieved_arrow", out _));
+
+        var explicitFalse = baseCard with { BlockedByNoRetrievedArrow = false };
+        Assert.Null(explicitFalse.BlockedByNoRetrievedArrow);
+        using var falseDoc = JsonDocument.Parse(JsonContract.Serialize(explicitFalse));
+        Assert.False(falseDoc.RootElement.TryGetProperty("blocked_by_no_retrieved_arrow", out _));
+
+        var blocked = baseCard with { BlockedByNoRetrievedArrow = true };
+        var json = JsonContract.Serialize(blocked);
+        using var present = JsonDocument.Parse(json);
+        Assert.True(present.RootElement.GetProperty("blocked_by_no_retrieved_arrow").GetBoolean());
+
+        var roundTripped = JsonContract.DeserializeUnique<CardEntry>(json);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(true, roundTripped!.BlockedByNoRetrievedArrow);
+    }
 }

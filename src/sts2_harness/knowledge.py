@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Annotated, Protocol
+from typing import Annotated, Protocol, runtime_checkable
 
 from pydantic import MISSING, Field, JsonValue, TypeAdapter, model_serializer
 
@@ -84,6 +84,13 @@ class SupplementUnavailable(MaterialUnavailable):
 
 class SupplementProvider(Protocol):
     async def lookup(self, subjects: tuple[SubjectId, ...]) -> tuple[Document, ...]: ...
+
+
+@runtime_checkable
+class RoleScopedLookup(Protocol):
+    async def lookup_for_role(
+        self, subjects: tuple[SubjectId, ...], role: MaterialRole
+    ) -> tuple[Document, ...]: ...
 
 
 class KnowledgeEntry(native.WireModel):

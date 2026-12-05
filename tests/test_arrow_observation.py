@@ -59,3 +59,29 @@ def test_mod_rejects_unknown_arrow_status() -> None:
         asyncio.run(read(bad_status))
         with pytest.raises(ValidationError):
             RunObservation.model_validate_json(f'{{"arrow_slots":[{{"status":"{bad_status}"}}]}}')
+
+
+def test_combat_projects_blocked_by_no_retrieved_arrow_only_when_true_on_actionable_cards() -> None:
+    async def run() -> None:
+        context = Context(DecisionOwner.COMBAT)
+        payload = json.loads(COMBAT)
+        hand_ref = payload["state"]["piles"]["hand"][0]
+        payload["objects"][hand_ref]["blocked_by_no_retrieved_arrow"] = True
+
+        observed = (await read_observation(json.dumps(payload))).observation
+        assert isinstance(observed.state, CombatState)
+        card = observed.objects[hand_ref]
+        assert getattr(card, "blocked_by_no_retrieved_arrow", MISSING) is True
+
+        context.append_task(CombatActInput(), observed)
+        first = json.loads(context.model_input()[-1].text)["observation"]
+        assert first["hand"][0]["blocked_by_no_retrieved_arrow"] is True
+
+        del payload["objects"][hand_ref]["blocked_by_no_retrieved_arrow"]
+        payload["stamp"]["observation_sequence"] += 1
+        observed2 = (await read_observation(json.dumps(payload))).observation
+        context.append_task(CombatActInput(), observed2)
+        second = json.loads(context.model_input()[-1].text)["observation"]
+        assert "blocked_by_no_retrieved_arrow" not in second["hand"][0]
+
+    asyncio.run(run())

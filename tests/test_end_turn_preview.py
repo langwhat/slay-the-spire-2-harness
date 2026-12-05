@@ -28,8 +28,9 @@ def _sample_preview(
     retained_block: int = 0,
     lethal: bool | None = False,
     uncertain_factors: list[str] | None = None,
+    next_turn_start_self_damage: int | None = None,
 ) -> dict[str, object]:
-    return {
+    row: dict[str, object] = {
         "certainty": certainty,
         "incoming_attack_damage": incoming_attack_damage,
         "block_before_enemies": block_before_enemies,
@@ -42,6 +43,9 @@ def _sample_preview(
         "lethal": lethal,
         "uncertain_factors": uncertain_factors or [],
     }
+    if next_turn_start_self_damage is not None:
+        row["next_turn_start_self_damage"] = next_turn_start_self_damage
+    return row
 
 
 def test_combat_decodes_slims_diffs_and_clears_end_turn_preview() -> None:
@@ -175,3 +179,29 @@ def test_mod_rejects_invalid_end_turn_preview_certainty_or_negative_counts() -> 
     asyncio.run(read_bad(_sample_preview(certainty="guessed")))
     asyncio.run(read_bad(_sample_preview(player_hp_after=-1)))
     asyncio.run(read_bad(_sample_preview(uncertain_factors=[""])))
+    asyncio.run(read_bad(_sample_preview(next_turn_start_self_damage=-1)))
+
+
+def test_end_turn_preview_projects_nonzero_next_turn_start_self_damage_and_strips_zero() -> None:
+    async def run() -> None:
+        context = Context(DecisionOwner.COMBAT)
+        payload = json.loads(COMBAT)
+        payload["state"]["end_turn_preview"] = _sample_preview(next_turn_start_self_damage=2)
+
+        observed = (await read_observation(json.dumps(payload))).observation
+        assert isinstance(observed.state, CombatState)
+        assert observed.state.end_turn_preview is not MISSING
+        assert observed.state.end_turn_preview.next_turn_start_self_damage == 2
+
+        context.append_task(CombatActInput(), observed)
+        first = json.loads(context.model_input()[-1].text)["observation"]
+        assert first["end_turn_preview"]["next_turn_start_self_damage"] == 2
+
+        payload["stamp"]["observation_sequence"] += 1
+        payload["state"]["end_turn_preview"] = _sample_preview(next_turn_start_self_damage=0)
+        observed2 = (await read_observation(json.dumps(payload))).observation
+        context.append_task(CombatActInput(), observed2)
+        second = json.loads(context.model_input()[-1].text)["observation"]
+        assert "next_turn_start_self_damage" not in second["end_turn_preview"]
+
+    asyncio.run(run())

@@ -33,6 +33,8 @@ class BranchSummary(SemanticValue):
     rests: tuple[int, int]
     shops: tuple[int, int]
     rest_before_first_elite: bool | None
+    next_rest: int | None
+    pre_boss_rest_only: bool | None
 
 
 class MapView(SemanticValue):
@@ -319,6 +321,8 @@ class _BranchDp:
     rests: tuple[int, int]
     shops: tuple[int, int]
     rest_before_first_elite: bool
+    next_rest: int | None
+    has_non_pre_boss_rest: bool
 
 
 def _branch_summaries(
@@ -361,6 +365,8 @@ def _branch_summaries(
                 rests=(rest, rest),
                 shops=(shop, shop),
                 rest_before_first_elite=False,
+                next_rest=1 if room is MapRoom.REST else None,
+                has_non_pre_boss_rest=room is MapRoom.REST,
             )
             continue
         child_stats = [stats[child] for child in children]
@@ -382,11 +388,24 @@ def _branch_summaries(
             rest_before = any(item.elites[1] > 0 for item in child_stats)
         else:
             rest_before = any(item.rest_before_first_elite for item in child_stats)
+        if room is MapRoom.REST:
+            next_rest: int | None = 1
+        else:
+            child_rests = [item.next_rest for item in child_stats if item.next_rest is not None]
+            next_rest = (min(child_rests) + 1) if child_rests else None
+        is_pre_boss_rest = room is MapRoom.REST and all(
+            MapRoom(nodes[child].room_type) is MapRoom.BOSS for child in children
+        )
+        has_non_pre_boss_rest = (room is MapRoom.REST and not is_pre_boss_rest) or any(
+            item.has_non_pre_boss_rest for item in child_stats
+        )
         stats[pos] = _BranchDp(
             elites=elites,
             rests=rests,
             shops=shops,
             rest_before_first_elite=rest_before,
+            next_rest=next_rest,
+            has_non_pre_boss_rest=has_non_pre_boss_rest,
         )
     merged: dict[str, _BranchDp] = {}
     for destination in public_map.legal_destinations:
@@ -396,6 +415,9 @@ def _branch_summaries(
         if existing is None:
             merged[entry] = node_stat
         else:
+            merged_next_rests = [
+                value for value in (existing.next_rest, node_stat.next_rest) if value is not None
+            ]
             merged[entry] = _BranchDp(
                 elites=(
                     min(existing.elites[0], node_stat.elites[0]),
@@ -412,6 +434,10 @@ def _branch_summaries(
                 rest_before_first_elite=(
                     existing.rest_before_first_elite or node_stat.rest_before_first_elite
                 ),
+                next_rest=min(merged_next_rests) if merged_next_rests else None,
+                has_non_pre_boss_rest=(
+                    existing.has_non_pre_boss_rest or node_stat.has_non_pre_boss_rest
+                ),
             )
     return {
         entry: BranchSummary(
@@ -419,6 +445,8 @@ def _branch_summaries(
             rests=item.rests,
             shops=item.shops,
             rest_before_first_elite=None if item.elites[1] == 0 else item.rest_before_first_elite,
+            next_rest=item.next_rest,
+            pre_boss_rest_only=None if item.rests[1] == 0 else (not item.has_non_pre_boss_rest),
         )
         for entry, item in merged.items()
     }

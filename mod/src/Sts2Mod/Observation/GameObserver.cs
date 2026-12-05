@@ -101,7 +101,8 @@ internal static class CombatInputProbe
     public static bool IsRunInputActionIdle() =>
         RunManager.Instance.ActionQueueSet.IsEmpty
         && RunManager.Instance.ActionExecutor.CurrentlyRunningAction is null
-        && !ShopInputProbe.IsShopSettling(RunManager.Instance.DebugOnlyGetState());
+        && !ShopInputProbe.IsShopSettling(RunManager.Instance.DebugOnlyGetState())
+        && !RestSiteInputProbe.IsRestSiteSettling(RunManager.Instance.DebugOnlyGetState());
 
     public static bool IsPotionUsable(
         PotionModel potion,
@@ -968,6 +969,7 @@ internal sealed class GameObserver(
         var pile = card.Pile?.Type ?? PileType.None;
         bool? playable = null;
         bool? needsTarget = null;
+        bool? blockedByNoRetrievedArrow = null;
         ImmutableArray<TargetTextPreview>? previews = null;
 
         if (combat is not null)
@@ -982,6 +984,9 @@ internal sealed class GameObserver(
                            && (!requiresTarget || legalTargets.Any(card.CanPlayTargeting));
                 if (requiresTarget)
                     needsTarget = true;
+                var pcs = run.Players.Single().PlayerCombatState;
+                if (pcs is not null && pcs.AvailableArrowCount == 0 && ItemMechanismReader.UsesArrowShooting(card))
+                    blockedByNoRetrievedArrow = true;
             }
 
             if (requiresTarget)
@@ -994,7 +999,7 @@ internal sealed class GameObserver(
             }
         }
 
-        var rendered = CardPreviewReader.ReadLiveCard(card, pile, playable, previews, needsTarget);
+        var rendered = CardPreviewReader.ReadLiveCard(card, pile, playable, previews, needsTarget, blockedByNoRetrievedArrow);
         _objects.Add(reference, rendered.Entry);
         _descriptions.Add(reference, rendered.Text);
         _modifiers.Add(reference, rendered.ModifierDescriptions);
@@ -1833,6 +1838,7 @@ internal sealed class GameObserver(
 
     private void ObserveRestSite(NRestSiteRoom rest)
     {
+        var restSettling = RestSiteInputProbe.IsRestSiteSettling(run);
         var liveButtons = NodeHierarchy.Descendants(rest)
             .OfType<NRestSiteButton>()
             .Where(button => GodotObject.IsInstanceValid(button) && !button.IsQueuedForDeletion())
@@ -1844,9 +1850,9 @@ internal sealed class GameObserver(
             _objects[reference] = new OptionEntry(title);
             _descriptions[reference] = option.Description.GetFormattedText();
             if (liveButtons.FirstOrDefault(candidate => ReferenceEquals(candidate.Option, option)) is { } button)
-                AddInteraction(button, title, option.IsEnabled && button.IsEnabled, reference);
+                AddInteraction(button, title, !restSettling && option.IsEnabled && button.IsEnabled, reference);
         }
-        ObserveButton(rest.ProceedButton, operation: InteractionOperation.Proceed);
+        ObserveButton(rest.ProceedButton, operation: InteractionOperation.Proceed, allowEnabled: !restSettling);
     }
 
     private bool ObserveTreasureRoom()
@@ -2288,6 +2294,8 @@ internal sealed class GameObserver(
 
     private void ObserveMapInteractions(NMapScreen map)
     {
+        var mapTravelBlocked = RestSiteInputProbe.IsMapTravelBlocked(run);
+        var travelEnabled = map.IsTravelEnabled && !mapTravelBlocked;
         foreach (var point in NodeHierarchy.Descendants(map).OfType<NMapPoint>())
         {
             if (!point.IsVisibleInTree())
@@ -2296,8 +2304,21 @@ internal sealed class GameObserver(
             AddInteraction(
                 point,
                 DisplayedButtonLabel(point) ?? NativeInteractionLabels.Travel(gameLanguage, destination),
-                map.IsTravelEnabled && point.State == MapPointState.Travelable,
+                travelEnabled && point.State == MapPointState.Travelable,
                 destination: destination);
+        }
+
+        if (mapTravelBlocked
+            && RestSiteInputProbe.HasNonMapOverlayOrSelection()
+            && map.GetNodeOrNull<NBackButton>("Back") is { } backButton
+            && GodotObject.IsInstanceValid(backButton)
+            && !backButton.IsQueuedForDeletion()
+            && backButton.IsVisibleInTree())
+        {
+            AddInteraction(
+                backButton,
+                DisplayedButtonLabel(backButton) ?? NativeInteractionLabels.CloseMap(gameLanguage),
+                backButton.IsEnabled);
         }
     }
 
@@ -2326,7 +2347,8 @@ internal sealed class GameObserver(
         NClickableControl button,
         string? subject = null,
         string? fallbackLabel = null,
-        InteractionOperation? operation = null)
+        InteractionOperation? operation = null,
+        bool allowEnabled = true)
     {
         if (button.IsQueuedForDeletion() || !button.IsVisibleInTree())
             return;
@@ -2336,7 +2358,7 @@ internal sealed class GameObserver(
         if (label is null)
             return;
 
-        AddInteraction(button, label, button.IsEnabled, subject, operation: operation);
+        AddInteraction(button, label, allowEnabled && button.IsEnabled, subject, operation: operation);
     }
 
     private static string? DisplayedButtonLabel(NClickableControl button)

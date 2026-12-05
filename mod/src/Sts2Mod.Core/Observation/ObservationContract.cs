@@ -410,7 +410,10 @@ public sealed record EndTurnPreview(
     int PlayerHpAfter,
     int RetainedBlock,
     bool? Lethal,
-    ImmutableArray<string> UncertainFactors);
+    ImmutableArray<string> UncertainFactors)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? NextTurnStartSelfDamage { get; init; }
+}
 
 public sealed record TurnActivity(
     int CardsPlayed,
@@ -537,8 +540,16 @@ public sealed record CardEntry : CardFacts
     {
     }
 
+    private readonly bool? _blockedByNoRetrievedArrow;
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Playable { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? NeedsTarget { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? BlockedByNoRetrievedArrow
+    {
+        get => _blockedByNoRetrievedArrow;
+        init => _blockedByNoRetrievedArrow = value == true ? true : null;
+    }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<TargetTextPreview>? Previews { get; init; }
 }
 

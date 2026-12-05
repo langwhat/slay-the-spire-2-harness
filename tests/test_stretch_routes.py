@@ -41,6 +41,8 @@ def test_run_input_shows_reachable_stretches_with_stable_ids() -> None:
                 "rests": [1, 1],
                 "shops": [0, 0],
                 "rest_before_first_elite": False,
+                "next_rest": 2,
+                "pre_boss_rest_only": True,
             }
         },
         "stretches": [

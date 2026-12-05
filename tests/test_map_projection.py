@@ -348,18 +348,24 @@ def test_branch_summaries_dag_dp_handles_diamonds_no_elite_and_rest_before_elite
             "rests": [1, 2],
             "shops": [0, 1],
             "rest_before_first_elite": True,
+            "next_rest": 2,
+            "pre_boss_rest_only": False,
         },
         "s3": {
             "elites": [0, 1],
             "rests": [1, 2],
             "shops": [0, 0],
             "rest_before_first_elite": False,
+            "next_rest": 2,
+            "pre_boss_rest_only": False,
         },
         "s4": {
             "elites": [0, 0],
             "rests": [2, 2],
             "shops": [1, 1],
             "rest_before_first_elite": None,
+            "next_rest": 2,
+            "pre_boss_rest_only": False,
         },
     }
 
@@ -419,6 +425,8 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
             "rests": [1, 1],
             "shops": [0, 0],
             "rest_before_first_elite": False,
+            "next_rest": 2,
+            "pre_boss_rest_only": False,
         }
     }
 
@@ -433,6 +441,8 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
             "rests": [1, 1],
             "shops": [0, 0],
             "rest_before_first_elite": True,
+            "next_rest": 1,
+            "pre_boss_rest_only": False,
         }
     }
 
@@ -461,6 +471,8 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
             "rests": [0, 0],
             "shops": [1, 1],
             "rest_before_first_elite": None,
+            "next_rest": None,
+            "pre_boss_rest_only": None,
         }
     }
 

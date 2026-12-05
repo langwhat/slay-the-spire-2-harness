@@ -78,16 +78,17 @@ def test_headless_max_fps_cli_options_and_validation(
 ) -> None:
     from sts2_harness.headless import HeadlessOptions, PresentationMode
 
-    seen: list[tuple[PresentationMode, int]] = []
+    seen: list[tuple[PresentationMode, int, int | None, int]] = []
 
     async def fake_headless(
         options: HeadlessOptions,
         configuration: Configuration,
         materials: object,
         input_port: int | None,
+        tool_port: int = 17878,
     ) -> None:
-        del configuration, materials, input_port
-        seen.append((options.presentation, options.effective_max_fps))
+        del configuration, materials
+        seen.append((options.presentation, options.effective_max_fps, input_port, tool_port))
 
     monkeypatch.setattr(cli, "_headless", fake_headless)
     env_file = str(tmp_path / ".env")
@@ -107,10 +108,10 @@ def test_headless_max_fps_cli_options_and_validation(
     assert cli.main([*base, "--max-fps", "45"]) == 0
     assert cli.main([*base, "--presentation", "normal", "--max-fps", "60"]) == 0
     assert seen == [
-        (PresentationMode.INSTANT, 60),
-        (PresentationMode.NORMAL, 30),
-        (PresentationMode.INSTANT, 45),
-        (PresentationMode.NORMAL, 60),
+        (PresentationMode.INSTANT, 60, None, 17878),
+        (PresentationMode.NORMAL, 30, None, 17878),
+        (PresentationMode.INSTANT, 45, None, 17878),
+        (PresentationMode.NORMAL, 60, None, 17878),
     ]
 
     for bad in ("0", "-1"):
@@ -134,3 +135,99 @@ def test_headless_max_fps_cli_options_and_validation(
 
     assert cli.main(["headless", "--env-file", env_file, "--no-shadow-ahead"]) == 2
     assert "--no-shadow-ahead requires start" in capsys.readouterr().err
+
+
+def test_stop_on_signal_handles_sighup_when_available() -> None:
+    sighup = getattr(signal, "SIGHUP", None)
+    if not isinstance(sighup, signal.Signals):
+        pytest.skip("SIGHUP is unavailable on this platform.")
+
+    async def scenario() -> None:
+        with cli._stop_on_signal() as stop:  # pyright: ignore[reportPrivateUsage]
+            assert not stop.is_set()
+            signal.raise_signal(sighup)
+            await asyncio.wait_for(stop.wait(), timeout=2)
+
+    original = signal.getsignal(sighup)
+    asyncio.run(scenario())
+    assert signal.getsignal(sighup) == original
+
+
+def test_headless_skips_user_input_for_external_driver_and_forwards_tool_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from sts2_harness.config import Driver
+    from sts2_harness.headless import HeadlessOptions
+
+    bound_input_ports: list[int | None] = []
+    forwarded_tool_ports: list[int] = []
+
+    @asynccontextmanager
+    async def fake_user_input(port: int | None):
+        bound_input_ports.append(port)
+        yield None
+
+    async def fake_run_headless(
+        options: HeadlessOptions,
+        configuration: Configuration,
+        *,
+        stop_requested: asyncio.Event,
+        materials: object = None,
+        user_input: object = None,
+        tool_port: int = 17878,
+    ) -> None:
+        del options, configuration, stop_requested, materials, user_input
+        forwarded_tool_ports.append(tool_port)
+
+    monkeypatch.setattr(cli, "_user_input", fake_user_input)
+    monkeypatch.setattr(cli, "run_headless", fake_run_headless)
+
+    env_file = str(tmp_path / ".env")
+    # External driver skips input_port binding and forwards --tool-port 0 cleanly.
+    assert (
+        cli.main(
+            [
+                "headless",
+                "--env-file",
+                env_file,
+                "--set",
+                "STS2_DRIVER=external",
+                "--tool-port",
+                "0",
+                "--game",
+                str(tmp_path / "game"),
+                "--template",
+                str(tmp_path / "template.manifest.json"),
+            ]
+        )
+        == 0
+    )
+    assert bound_input_ports == [None]
+    assert forwarded_tool_ports == [0]
+
+    # Direct _headless call with external driver and explicit input_port still skips binding.
+    asyncio.run(
+        cli._headless(  # pyright: ignore[reportPrivateUsage]
+            HeadlessOptions(tmp_path / "game", tmp_path / "template.manifest.json"),
+            Configuration(Driver.EXTERNAL, None, user_input=True),
+            None,
+            17879,
+            tool_port=17999,
+        )
+    )
+    assert bound_input_ports == [None, None]
+    assert forwarded_tool_ports == [0, 17999]
+
+    # Builtin driver with STS2_USER_INPUT=true binds input_port normally.
+    asyncio.run(
+        cli._headless(  # pyright: ignore[reportPrivateUsage]
+            HeadlessOptions(tmp_path / "game", tmp_path / "template.manifest.json"),
+            Configuration(Driver.BUILTIN, None, user_input=True),
+            None,
+            17879,
+            tool_port=17878,
+        )
+    )
+    assert bound_input_ports == [None, None, 17879]

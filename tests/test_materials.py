@@ -272,3 +272,185 @@ def test_skill_discovery_is_bounded_and_searchable(tmp_path: Path, role: Decisio
         assert beyond.data.next_offset is None
 
     asyncio.run(scenario())
+
+
+def test_file_documents_reverse_index_order_and_stat_validated_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from sts2_harness.knowledge import SkillRead, SubjectId
+    from sts2_harness.material_text import MaterialText, MaterialUnavailable
+
+    first_path = tmp_path / "first.md"
+    second_path = tmp_path / "second.md"
+    third_path = tmp_path / "third.md"
+    first_path.write_text("First guide", encoding="utf-8")
+    second_path.write_text("Second guide", encoding="utf-8")
+    third_path.write_text("Third guide", encoding="utf-8")
+
+    s1 = SubjectId(category="card", definition_id="CARD.A")
+    s2 = SubjectId(category="card", definition_id="CARD.B")
+    s3 = SubjectId(category="relic", definition_id="RELIC.C")
+
+    docs = FileDocuments(
+        (
+            DocumentSource(
+                id="doc-1",
+                name="Doc 1",
+                description="First",
+                path=first_path,
+                subjects=(s1, s2),
+            ),
+            DocumentSource(
+                id="doc-2",
+                name="Doc 2",
+                description="Second",
+                path=second_path,
+                subjects=(s3,),
+            ),
+            DocumentSource(
+                id="doc-3",
+                name="Doc 3",
+                description="Third",
+                path=third_path,
+                subjects=(s2, s1),
+            ),
+        )
+    )
+
+    disk_reads: list[Path] = []
+    original_read = MaterialText.read
+
+    def counting_read(cls: type[MaterialText], identity: str, path: Path) -> MaterialText:
+        disk_reads.append(path)
+        return original_read(identity, path)
+
+    monkeypatch.setattr(MaterialText, "read", classmethod(counting_read))
+
+    async def scenario() -> None:
+        # Lookup with reversed subjects still preserves registration order and deduplicates.
+        found = await docs.lookup((s2, s1))
+        assert [doc.id for doc in found] == ["doc-1", "doc-3"]
+        assert disk_reads == [first_path, third_path]
+
+        # Repeated lookup and direct read hit the (mtime_ns, size) cache with zero extra disk reads.
+        found_again = await docs.lookup((s1, s2))
+        assert [doc.id for doc in found_again] == ["doc-1", "doc-3"]
+        direct = await docs.read(SkillRead(id="doc-1"))
+        assert direct.text.body == "First guide"
+        assert len(disk_reads) == 2
+
+        # Editing the file (different size and/or mtime_ns) invalidates cache automatically.
+        first_path.write_text("First guide updated!", encoding="utf-8")
+        stat = first_path.stat()
+        os.utime(first_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        refreshed = await docs.read(SkillRead(id="doc-1"))
+        assert refreshed.text.body == "First guide updated!"
+        assert len(disk_reads) == 3
+
+        # Atomic replacement with identical size and mtime_ns invalidates via st_ino.
+        prev_stat = first_path.stat()
+        replacement = tmp_path / "first.md.new"
+        replacement.write_text("First guide CHANGED!", encoding="utf-8")
+        assert replacement.stat().st_size == prev_stat.st_size
+        os.utime(replacement, ns=(prev_stat.st_atime_ns, prev_stat.st_mtime_ns))
+        os.replace(replacement, first_path)
+        ino_refreshed = await docs.read(SkillRead(id="doc-1"))
+        assert ino_refreshed.text.body == "First guide CHANGED!"
+        assert len(disk_reads) == 4
+
+        # Invalid UTF-8 evicts cache and raises MaterialUnavailable.
+        first_path.write_bytes(b"\xff\xfe\xfd")
+        with pytest.raises(MaterialUnavailable, match="Document 'doc-1' could not be read"):
+            await docs.read(SkillRead(id="doc-1"))
+
+        # Deleting the file evicts cache and raises MaterialUnavailable.
+        first_path.unlink()
+        with pytest.raises(MaterialUnavailable, match="Document 'doc-1' could not be read"):
+            await docs.read(SkillRead(id="doc-1"))
+
+    asyncio.run(scenario())
+
+
+def test_role_scoped_lookup_filters_auto_roles_before_reading_disk(tmp_path: Path) -> None:
+    from test_mod_client import COMBAT
+
+    from sts2_harness.client import ModClient
+    from sts2_harness.entry_materials import entry_materials
+    from sts2_harness.execution import Execution
+    from sts2_harness.game import LiveGame
+    from sts2_harness.knowledge import MaterialRole, SubjectId
+    from sts2_harness.material_text import MaterialUnavailable
+
+    combat_obs = native.Observation.model_validate_json(COMBAT)
+    combat_card = combat_obs.objects["c1"]
+    assert isinstance(combat_card, native.CardEntry)
+    shared_subject = SubjectId(
+        category=native.NativeCategory.CARD,
+        definition_id=combat_card.definition_id,
+    )
+
+    missing_run_path = tmp_path / "missing-run-only.md"
+    combat_path = tmp_path / "combat-valid.md"
+    combat_path.write_text("Use this card for frontloaded damage.", encoding="utf-8")
+
+    docs = FileDocuments(
+        (
+            DocumentSource(
+                id="guides/run-missing",
+                name="Missing Run Guide",
+                description="Run-only guide with missing file",
+                path=missing_run_path,
+                subjects=(shared_subject,),
+                auto_roles=(MaterialRole.RUN,),
+            ),
+            DocumentSource(
+                id="guides/combat-valid",
+                name="Valid Combat Guide",
+                description="Combat-only guide",
+                path=combat_path,
+                subjects=(shared_subject,),
+                auto_roles=(MaterialRole.COMBAT,),
+            ),
+        )
+    )
+
+    def unexpected_request(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(request)
+
+    async def scenario() -> None:
+        # Combat lookup skips the missing Run-only document before reading disk.
+        combat_matches = await docs.lookup_for_role((shared_subject,), MaterialRole.COMBAT)
+        assert [doc.id for doc in combat_matches] == ["guides/combat-valid"]
+
+        async with ModClient(
+            "http://mod.test", transport=httpx.MockTransport(unexpected_request)
+        ) as client:
+            execution = Execution(
+                LiveGame(
+                    client,
+                    namespace="test",
+                    game_instance_id=combat_obs.location.game_instance_id,
+                    run_id=combat_obs.location.run_id or "run",
+                ),
+                game_instance_id=combat_obs.location.game_instance_id,
+                run_id=combat_obs.location.run_id or "run",
+            )
+            views = await entry_materials(
+                execution,
+                docs,
+                MaterialRole.COMBAT,
+                combat_obs,
+                configured=(),
+            )
+        assert [view.id for view in views] == ["guides/combat-valid"]
+        assert views[0].text.body == "Use this card for frontloaded damage."
+
+        # Run lookup still attempts to read the Run-only document and raises MaterialUnavailable.
+        with pytest.raises(
+            MaterialUnavailable, match="Document 'guides/run-missing' could not be read"
+        ):
+            await docs.lookup_for_role((shared_subject,), MaterialRole.RUN)
+
+    asyncio.run(scenario())

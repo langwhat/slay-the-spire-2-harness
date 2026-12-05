@@ -57,7 +57,11 @@ def _stop_on_signal() -> Generator[asyncio.Event]:
         loop.call_soon_threadsafe(stop.set)
 
     with ExitStack() as signals:
-        for name in (signal.SIGINT, signal.SIGTERM):
+        handled: list[signal.Signals] = [signal.SIGINT, signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if isinstance(sighup, signal.Signals):
+            handled.append(sighup)
+        for name in handled:
             try:
                 loop.add_signal_handler(name, stop.set)
             except (AttributeError, NotImplementedError):
@@ -78,7 +82,16 @@ async def _start(
 ) -> None:
     with _stop_on_signal() as stop:
         if configuration.driver is Driver.EXTERNAL:
-            await run_external(options, configuration, tool_port=tool_port, stop_requested=stop)
+            if materials is not None:
+                await run_external(
+                    options,
+                    configuration,
+                    tool_port=tool_port,
+                    stop_requested=stop,
+                    materials=materials,
+                )
+            else:
+                await run_external(options, configuration, tool_port=tool_port, stop_requested=stop)
         else:
             async with _user_input(input_port) as user_input:
                 await run_interactive(
@@ -95,15 +108,18 @@ async def _headless(
     configuration: Configuration,
     materials: EntryMaterials | None,
     input_port: int | None,
+    tool_port: int = 17878,
 ) -> None:
+    effective_input_port = input_port if configuration.driver is Driver.BUILTIN else None
     with _stop_on_signal() as stop:
-        async with _user_input(input_port) as user_input:
+        async with _user_input(effective_input_port) as user_input:
             await run_headless(
                 options,
                 configuration,
                 stop_requested=stop,
                 materials=materials,
                 user_input=user_input,
+                tool_port=tool_port,
             )
 
 
@@ -308,13 +324,24 @@ def main(argv: Sequence[str] | None = None, *, materials: EntryMaterials | None 
         if arguments.no_shadow_ahead:
             overrides["STS2_SHADOW_AHEAD"] = "false"
         config = load_configuration(Path(env_file), os.environ, overrides)
-        input_port: int | None = arguments.input_port if config.user_input else None
+        input_port: int | None = (
+            arguments.input_port
+            if (config.user_input and config.driver is Driver.BUILTIN)
+            else None
+        )
         if command == "headless":
-            asyncio.run(_headless(_headless_options(arguments), config, materials, input_port))
+            tool_port_headless: int = arguments.tool_port
+            asyncio.run(
+                _headless(
+                    _headless_options(arguments),
+                    config,
+                    materials,
+                    input_port,
+                    tool_port=tool_port_headless,
+                )
+            )
             return 0
         if command == "start":
-            if materials is not None and config.driver is Driver.EXTERNAL:
-                raise ConfigurationError("Entry materials require builtin driving.")
             mod_url: str = arguments.mod_url
             output_directory: Path = arguments.output
             game_override: Path | None = arguments.game

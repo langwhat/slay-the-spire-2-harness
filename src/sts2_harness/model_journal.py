@@ -39,6 +39,8 @@ from sts2_harness.knowledge import (
     Document,
     Documents,
     DocumentView,
+    MaterialRole,
+    RoleScopedLookup,
     SkillRead,
     SkillSummary,
     SubjectId,
@@ -385,6 +387,28 @@ class RecordedDocuments:
         sequence = self._journal.begin_material(DocumentLookup(subjects=subjects))
         try:
             documents = await self._live.lookup(subjects)
+        except MaterialUnavailable as error:
+            self._journal.finish_material(
+                sequence, MaterialFailed(failure=MaterialFailure.UNAVAILABLE, message=str(error))
+            )
+            raise
+        self._journal.finish_material(
+            sequence,
+            DocumentLookupResult(
+                documents=tuple(DocumentSnapshot.of(document) for document in documents)
+            ),
+        )
+        return documents
+
+    async def lookup_for_role(
+        self, subjects: tuple[SubjectId, ...], role: MaterialRole
+    ) -> tuple[Document, ...]:
+        sequence = self._journal.begin_material(DocumentLookup(subjects=subjects))
+        try:
+            if isinstance(self._live, RoleScopedLookup):
+                documents = await self._live.lookup_for_role(subjects, role)
+            else:
+                documents = await self._live.lookup(subjects)
         except MaterialUnavailable as error:
             self._journal.finish_material(
                 sequence, MaterialFailed(failure=MaterialFailure.UNAVAILABLE, message=str(error))

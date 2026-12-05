@@ -110,6 +110,47 @@
       "reason": {
         "type": "string",
         "description": "Optional short explanation of the game choice for this batch. Use object names, not temporary references; no step-by-step reasoning is needed."
+      },
+      "notes": {
+        "type": "object",
+        "description": "Optional strategy notes update written after request validation and any shop review check, before executing action steps; saved notes remain even if a later step is rejected or stops.",
+        "properties": {
+          "plan": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "other": {
+            "type": "string"
+          },
+          "core": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 5,
+            "uniqueItems": true
+          }
+        },
+        "minProperties": 1,
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "core"
+            ]
+          },
+          {
+            "required": [
+              "plan"
+            ]
+          },
+          {
+            "required": [
+              "other"
+            ]
+          }
+        ]
       }
     },
     "required": [

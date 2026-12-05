@@ -50,18 +50,68 @@ class FileDocuments:
         for source in sources:
             if len({resource.key for resource in source.resources}) != len(source.resources):
                 raise ValueError("Resource keys must be unique within a document.")
+        self._source_order: dict[str, int] = {
+            source.id: index for index, source in enumerate(sources)
+        }
+        by_subject: dict[SubjectId, list[DocumentSource]] = {}
+        names: dict[str, MaterialText] = {}
+        resources: dict[str, tuple[Resource, ...]] = {}
+        summaries: list[SkillSummary] = []
+        for source in sources:
+            encoded_id = quote(source.id, safe="")
+            name_text = MaterialText.create(f"document:{encoded_id}:name", source.name)
+            description_text = MaterialText.create(
+                f"document:{encoded_id}:description", source.description
+            )
+            names[source.id] = name_text
+            resources[source.id] = tuple(
+                Resource(
+                    key=item.key,
+                    description=MaterialText.create(
+                        f"document:{encoded_id}:resource:{quote(item.key, safe='')}:description",
+                        item.description,
+                    ),
+                )
+                for item in source.resources
+            )
+            summaries.append(
+                SkillSummary(id=source.id, name=name_text, description=description_text)
+            )
+            for subject in dict.fromkeys(source.subjects):
+                by_subject.setdefault(subject, []).append(source)
+        self._by_subject: dict[SubjectId, tuple[DocumentSource, ...]] = {
+            subject: tuple(items) for subject, items in by_subject.items()
+        }
+        self._names = names
+        self._resources = resources
+        self._summaries = tuple(summaries)
+        self._text_cache: dict[tuple[str, Path], tuple[int, int, int, MaterialText]] = {}
+
+    def _read_text(self, identity: str, path: Path) -> MaterialText:
+        key = (identity, path)
+        try:
+            stat = path.stat()
+        except OSError:
+            self._text_cache.pop(key, None)
+            raise MaterialUnavailable("The configured material could not be read.") from None
+        cached = self._text_cache.get(key)
+        if (
+            cached is not None
+            and cached[0] == stat.st_mtime_ns
+            and cached[1] == stat.st_size
+            and cached[2] == stat.st_ino
+        ):
+            return cached[3]
+        try:
+            text = MaterialText.read(identity, path)
+        except MaterialUnavailable:
+            self._text_cache.pop(key, None)
+            raise
+        self._text_cache[key] = (stat.st_mtime_ns, stat.st_size, stat.st_ino, text)
+        return text
 
     async def list(self, role: DecisionOwner) -> tuple[SkillSummary, ...]:
-        return tuple(
-            SkillSummary(
-                id=source.id,
-                name=MaterialText.create(f"document:{quote(source.id, safe='')}:name", source.name),
-                description=MaterialText.create(
-                    f"document:{quote(source.id, safe='')}:description", source.description
-                ),
-            )
-            for source in self._sources.values()
-        )
+        return self._summaries
 
     async def read(self, request: SkillRead) -> DocumentView:
         source = self._sources.get(request.id)
@@ -85,32 +135,31 @@ class FileDocuments:
         if request.resource is not None:
             label += f" resource {request.resource!r}"
         try:
-            text = MaterialText.read(identity, path)
+            text = self._read_text(identity, path)
         except MaterialUnavailable as error:
             raise MaterialUnavailable(f"{label} could not be read.") from error
         return DocumentView(
             id=source.id,
-            name=MaterialText.create(f"document:{quote(source.id, safe='')}:name", source.name),
+            name=self._names[source.id],
             text=text,
-            resources=tuple(
-                Resource(
-                    key=item.key,
-                    description=MaterialText.create(
-                        f"document:{quote(source.id, safe='')}:resource:"
-                        f"{quote(item.key, safe='')}:description",
-                        item.description,
-                    ),
-                )
-                for item in source.resources
-            ),
+            resources=self._resources[source.id],
             resource=request.resource if request.resource is not None else MISSING,
         )
 
-    async def lookup(self, subjects: tuple[SubjectId, ...]) -> tuple[Document, ...]:
+    async def _lookup(
+        self, subjects: tuple[SubjectId, ...], *, role: MaterialRole | None
+    ) -> tuple[Document, ...]:
+        matched_ids: set[str] = set()
+        for subject in subjects:
+            for source in self._by_subject.get(subject, ()):
+                if role is not None and role not in source.auto_roles:
+                    continue
+                matched_ids.add(source.id)
+        if not matched_ids:
+            return ()
         documents: list[Document] = []
-        for source in self._sources.values():
-            if not any(subject in subjects for subject in source.subjects):
-                continue
+        for source_id in sorted(matched_ids, key=self._source_order.__getitem__):
+            source = self._sources[source_id]
             view = await self.read(SkillRead(id=source.id))
             documents.append(
                 Document(
@@ -123,3 +172,11 @@ class FileDocuments:
                 )
             )
         return tuple(documents)
+
+    async def lookup(self, subjects: tuple[SubjectId, ...]) -> tuple[Document, ...]:
+        return await self._lookup(subjects, role=None)
+
+    async def lookup_for_role(
+        self, subjects: tuple[SubjectId, ...], role: MaterialRole
+    ) -> tuple[Document, ...]:
+        return await self._lookup(subjects, role=role)

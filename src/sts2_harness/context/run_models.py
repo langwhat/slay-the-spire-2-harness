@@ -27,6 +27,7 @@ class RunObservation(SemanticValue):
     turn: int | None | MISSING = MISSING
     hand: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
     draw: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
+    draw_summary: dict[str, JsonValue] | None | MISSING = MISSING
     discard: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
     exhaust: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
     other: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING

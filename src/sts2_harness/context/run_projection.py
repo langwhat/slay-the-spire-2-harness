@@ -32,6 +32,7 @@ _OPTIONAL_ZERO_END_TURN_FIELDS = (
     "other_self_damage",
     "osty_hp_loss",
     "retained_block",
+    "next_turn_start_self_damage",
 )
 
 
@@ -349,6 +350,8 @@ class RunDelivery:
                 row["playable"] = obj.playable
             if obj.needs_target is True and actionable:
                 row["needs_target"] = True
+            if obj.blocked_by_no_retrieved_arrow is True and actionable:
+                row["blocked_by_no_retrieved_arrow"] = True
             for field_name in (
                 "local_keywords",
                 "cost_without_global_effects",
@@ -467,6 +470,22 @@ class RunDelivery:
             )
             for name in ("draw", "discard", "exhaust", "other"):
                 sections[name] = counts(getattr(state.piles, name))
+            if 0 < len(state.piles.draw) <= 12:
+                type_counts: dict[str, int] = {}
+                for ref in state.piles.draw:
+                    entry = observation.objects.get(ref)
+                    card_type = (
+                        entry.card_type
+                        if isinstance(entry, native.CardEntry)
+                        and isinstance(entry.card_type, str)
+                        and entry.card_type
+                        else "unknown"
+                    )
+                    type_counts[card_type] = type_counts.get(card_type, 0) + 1
+                sections["draw_summary"] = {
+                    "count": len(state.piles.draw),
+                    "types": {k: type_counts[k] for k in sorted(type_counts)},
+                }
             if state.allies is not MISSING:
                 sections["allies"] = [_json(ally) for ally in state.allies]
             if state.orbs is not MISSING:

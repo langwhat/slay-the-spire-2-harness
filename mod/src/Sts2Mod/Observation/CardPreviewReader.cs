@@ -31,7 +31,8 @@ internal static class CardPreviewReader
         PileType pile,
         bool? playable = null,
         ImmutableArray<TargetTextPreview>? previews = null,
-        bool? needsTarget = null) =>
+        bool? needsTarget = null,
+        bool? blockedByNoRetrievedArrow = null) =>
         ReadCore(
             card,
             pile,
@@ -41,7 +42,8 @@ internal static class CardPreviewReader
             definition: false,
             playable: playable,
             previews: previews,
-            needsTarget: needsTarget);
+            needsTarget: needsTarget,
+            blockedByNoRetrievedArrow: blockedByNoRetrievedArrow);
 
     public static string ReadTargetText(CardModel card, PileType pile, Creature target) =>
         ReadCore(
@@ -91,7 +93,8 @@ internal static class CardPreviewReader
         bool definition,
         bool? playable = null,
         ImmutableArray<TargetTextPreview>? previews = null,
-        bool? needsTarget = null)
+        bool? needsTarget = null,
+        bool? blockedByNoRetrievedArrow = null)
     {
         var originalVars = card.DynamicVars;
         var enchantment = card.Enchantment;
@@ -191,6 +194,7 @@ internal static class CardPreviewReader
                 IsSlyThisTurn = card.IsSlyThisTurn ? true : null,
                 Playable = playable,
                 NeedsTarget = needsTarget,
+                BlockedByNoRetrievedArrow = blockedByNoRetrievedArrow,
                 Previews = previews,
             };
 

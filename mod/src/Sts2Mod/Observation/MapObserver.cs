@@ -5,6 +5,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using Sts2Mod.Core.Observation;
+using Sts2Mod.Execution;
 
 namespace Sts2Mod.Observation;
 
@@ -106,7 +107,8 @@ internal static class MapObserver
 
     private static ImmutableArray<string>? ObserveLegalDestinations(RunState run, ActMap map)
     {
-        if (NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true })
+        if (NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true }
+            || RestSiteInputProbe.IsMapTravelBlocked(run))
             return null;
 
         IEnumerable<MapPoint> reachable;

@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
@@ -154,6 +155,8 @@ public sealed class EndTurnPreviewAuditTests
         AssertCanonicalVar(typeof(Wither), "Damage", 3m);
         AssertCanonicalVar(typeof(BadLuck), "HpLoss", 13m);
         AssertCanonicalVar(typeof(Beckon), "HpLoss", 6m);
+        AssertCanonicalVar(typeof(CrimsonMantlePower), "SelfDamage", 0m);
+        AssertCanonicalVar(typeof(InfernoPower), "SelfDamage", 0m);
     }
 
     [Fact]
@@ -203,7 +206,9 @@ public sealed class EndTurnPreviewAuditTests
         var modelId = ModelDb.GetId(modelType);
         AbstractModel instance = typeof(RelicModel).IsAssignableFrom(modelType)
             ? ModelDb.GetById<RelicModel>(modelId)
-            : ModelDb.GetById<CardModel>(modelId);
+            : typeof(PowerModel).IsAssignableFrom(modelType)
+                ? ModelDb.GetById<PowerModel>(modelId)
+                : ModelDb.GetById<CardModel>(modelId);
         var canonicalVarsProp = modelType.GetProperty(
             "CanonicalVars",
             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);

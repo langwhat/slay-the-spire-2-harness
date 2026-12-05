@@ -451,5 +451,255 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(25, preview.PlayerHpAfter);
         Assert.Equal(0, preview.RetainedBlock);
         Assert.Equal(false, preview.Lethal);
+        Assert.Null(preview.NextTurnStartSelfDamage);
+    }
+
+    [Fact]
+    public void Stage8_NextTurnStartSelfDamage_ModelsUnblockableHitsModifiersAndOmissionRules()
+    {
+        // CrimsonMantle (2) + Inferno (1) with Block retained: unblockable self-damage ignores Block
+        // and does NOT alter end-turn PlayerHpLoss/PlayerHpAfter/Lethal.
+        var basic = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 20)
+        {
+            EnemyAttacks = [new EnemyAttackHit(10, 1)],
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+            NextTurnStartSelfDamages = [2, 1],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, basic.Certainty);
+        Assert.Equal(0, basic.PlayerHpLoss);
+        Assert.Equal(15, basic.PlayerHpAfter);
+        Assert.Equal(10, basic.RetainedBlock);
+        Assert.Equal(false, basic.Lethal);
+        Assert.Equal(3, basic.NextTurnStartSelfDamage);
+
+        // TungstenRod reduces each hit independently: CrimsonMantle (2->1) + Inferno (1->0) = 1.
+        var withRod = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            TungstenRodReduction = 1,
+            NextTurnStartSelfDamages = [2, 1],
+        });
+        Assert.Equal(1, withRod.NextTurnStartSelfDamage);
+
+        // TungstenRod reducing all hits to 0 omits NextTurnStartSelfDamage (null).
+        var rodCancelsAll = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            TungstenRodReduction = 1,
+            NextTurnStartSelfDamages = [1, 1],
+        });
+        Assert.Null(rodCancelsAll.NextTurnStartSelfDamage);
+
+        // Buffer carries over from Stage 6: 1 Buffer absorbed by enemy attack leaves 0 for next turn;
+        // 2 Buffers leave 1 to block the first next-turn hit.
+        var bufferConsumedByEnemy = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            BufferStacks = 1,
+            EnemyAttacks = [new EnemyAttackHit(8, 1)],
+            NextTurnStartSelfDamages = [2],
+        });
+        Assert.Equal(0, bufferConsumedByEnemy.PlayerHpLoss);
+        Assert.Equal(2, bufferConsumedByEnemy.NextTurnStartSelfDamage);
+
+        var bufferRemainsForNextTurn = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            BufferStacks = 2,
+            EnemyAttacks = [new EnemyAttackHit(8, 1)],
+            NextTurnStartSelfDamages = [2, 3],
+        });
+        Assert.Equal(0, bufferRemainsForNextTurn.PlayerHpLoss);
+        Assert.Equal(3, bufferRemainsForNextTurn.NextTurnStartSelfDamage);
+
+        // Intangible: 1 stack expires at enemy turn end -> does NOT cap next-turn self-damage;
+        // 2 stacks (or 1 stack with TakesExtraTurn) persists -> caps each hit to 1.
+        var intangible1Expires = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            HasIntangible = true,
+            IntangibleStacks = 1,
+            EnemyAttacks = [new EnemyAttackHit(20, 1)],
+            NextTurnStartSelfDamages = [3],
+        });
+        Assert.Equal(1, intangible1Expires.PlayerHpLoss);
+        Assert.Equal(3, intangible1Expires.NextTurnStartSelfDamage);
+
+        var intangible2Persists = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            HasIntangible = true,
+            IntangibleStacks = 2,
+            EnemyAttacks = [new EnemyAttackHit(20, 1)],
+            NextTurnStartSelfDamages = [3, 2],
+        });
+        Assert.Equal(1, intangible2Persists.PlayerHpLoss);
+        Assert.Equal(2, intangible2Persists.NextTurnStartSelfDamage);
+
+        var intangible1ExtraTurn = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            HasIntangible = true,
+            IntangibleStacks = 1,
+            TakesExtraTurn = true,
+            NextTurnStartSelfDamages = [3],
+        });
+        Assert.Equal(1, intangible1ExtraTurn.NextTurnStartSelfDamage);
+
+        // BeatingRemnant resets its per-turn damage cap at BeforeSideTurnStart (fresh cap next turn).
+        var beatingRemnantFreshCap = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(40, 80, PlayerBlock: 0)
+        {
+            HasBeatingRemnant = true,
+            BeatingRemnantCap = 5,
+            BeatingRemnantDamageReceivedThisTurn = 5, // exhausted this turn, fresh 5 budget next turn
+            EnemyAttacks = [new EnemyAttackHit(10, 1)],
+            NextTurnStartSelfDamages = [7],
+        });
+        Assert.Equal(0, beatingRemnantFreshCap.PlayerHpLoss);
+        Assert.Equal(5, beatingRemnantFreshCap.NextTurnStartSelfDamage);
+
+        // Omitted (null) when PlayerHpAfter <= 0, CombatEndsBeforeEnemyTurn, or CombatEndsInOrbStage.
+        var deadThisTurn = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(5, 80, PlayerBlock: 0)
+        {
+            EnemyAttacks = [new EnemyAttackHit(10, 1)],
+            NextTurnStartSelfDamages = [2],
+        });
+        Assert.Equal(0, deadThisTurn.PlayerHpAfter);
+        Assert.Null(deadThisTurn.NextTurnStartSelfDamage);
+
+        var endsBeforeEnemy = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(20, 80, PlayerBlock: 0)
+        {
+            CombatEndsBeforeEnemyTurn = true,
+            NextTurnStartSelfDamages = [2],
+        });
+        Assert.Null(endsBeforeEnemy.NextTurnStartSelfDamage);
+
+        var endsInOrbs = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(20, 80, PlayerBlock: 0)
+        {
+            CombatEndsInOrbStage = true,
+            NextTurnStartSelfDamages = [2],
+        });
+        Assert.Null(endsInOrbs.NextTurnStartSelfDamage);
+    }
+
+    [Fact]
+    public void JsonContract_EndTurnPreview_SerializesNextTurnStartSelfDamageAndOmitsWhenNull()
+    {
+        var omitted = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(30, 80, PlayerBlock: 0));
+        using (var doc = JsonDocument.Parse(JsonContract.Serialize(omitted)))
+        {
+            Assert.False(doc.RootElement.TryGetProperty("next_turn_start_self_damage", out _));
+        }
+
+        var present = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(30, 80, PlayerBlock: 0)
+        {
+            NextTurnStartSelfDamages = [2],
+        });
+        var json = JsonContract.Serialize(present);
+        using (var doc = JsonDocument.Parse(json))
+        {
+            Assert.Equal(2, doc.RootElement.GetProperty("next_turn_start_self_damage").GetInt32());
+        }
+
+        var roundTripped = JsonContract.DeserializeUnique<EndTurnPreview>(json);
+        Assert.NotNull(roundTripped);
+        Assert.Equal(2, roundTripped!.NextTurnStartSelfDamage);
+    }
+
+    [Fact]
+    public void CombatEndsAfterEnemyTurn_SimulatesEnemyAttacksButOmitsNextTurnSelfDamageAndRetainedBlock()
+    {
+        // Enemy attacks for 10, then dies to end-of-enemy-turn Doom.
+        // Enemy attack still resolves against player Block/HP, while player's next turn never begins.
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(30, 80, PlayerBlock: 15)
+        {
+            CombatEndsAfterEnemyTurn = true,
+            EnemyAttacks = [new EnemyAttackHit(10, 1)],
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+            NextTurnStartSelfDamages = [3],
+        });
+
+        Assert.Equal(10, preview.IncomingAttackDamage);
+        Assert.Equal(15, preview.BlockBeforeEnemies);
+        Assert.Equal(0, preview.PlayerHpLoss);
+        Assert.Equal(30, preview.PlayerHpAfter);
+        Assert.Equal(0, preview.RetainedBlock);
+        Assert.Null(preview.NextTurnStartSelfDamage);
+        Assert.False(preview.Lethal);
+    }
+
+    [Fact]
+    public void NextTurnStartSelfDamage_StopsWhenShadowHpReachesZero()
+    {
+        // 1 HP facing 2x1 next-turn self-damage dies on the first hit; second hit never resolves.
+        var twoOnes = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(1, 80, PlayerBlock: 0)
+        {
+            NextTurnStartSelfDamages = [1, 1],
+        });
+        Assert.Equal(1, twoOnes.NextTurnStartSelfDamage);
+        Assert.Equal(1, twoOnes.PlayerHpAfter);
+        Assert.False(twoOnes.Lethal);
+
+        // 2 HP facing [5, 5] caps at remaining HP (2) and stops before the second hit.
+        var overkill = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(2, 80, PlayerBlock: 0)
+        {
+            NextTurnStartSelfDamages = [5, 5],
+        });
+        Assert.Equal(2, overkill.NextTurnStartSelfDamage);
+    }
+
+    [Fact]
+    public void BeatingRemnantAndTungstenRod_RespectNativeRelicOrder()
+    {
+        // BeatingRemnant before TungstenRod: 21 -> capped to 20 -> reduced to 19.
+        var remnantFirst = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(50, 80, PlayerBlock: 0)
+        {
+            HasBeatingRemnant = true,
+            BeatingRemnantCap = 20,
+            TungstenRodReduction = 1,
+            BeatingRemnantBeforeTungstenRod = true,
+            EnemyAttacks = [new EnemyAttackHit(21, 1)],
+            NextTurnStartSelfDamages = [21],
+        });
+        Assert.Equal(19, remnantFirst.PlayerHpLoss);
+        Assert.Equal(31, remnantFirst.PlayerHpAfter);
+        Assert.Equal(19, remnantFirst.NextTurnStartSelfDamage);
+
+        // TungstenRod before BeatingRemnant: 21 -> reduced to 20 -> capped at 20.
+        var rodFirst = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(50, 80, PlayerBlock: 0)
+        {
+            HasBeatingRemnant = true,
+            BeatingRemnantCap = 20,
+            TungstenRodReduction = 1,
+            BeatingRemnantBeforeTungstenRod = false,
+            EnemyAttacks = [new EnemyAttackHit(21, 1)],
+            NextTurnStartSelfDamages = [21],
+        });
+        Assert.Equal(20, rodFirst.PlayerHpLoss);
+        Assert.Equal(30, rodFirst.PlayerHpAfter);
+        Assert.Equal(20, rodFirst.NextTurnStartSelfDamage);
+    }
+
+    [Fact]
+    public void NextTurnStartSelfDamage_WithDemonTongue_OmitsMultiHitInterHitHealButKeepsLethalFirstHit()
+    {
+        // 2 HP facing [1, 1] with DemonTongue: hit 1 drops 2->1 and DemonTongue heals before hit 2.
+        // Multi-hit total is omitted rather than misleadingly reporting 2 against 2 HP.
+        var survivesWithHeal = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(2, 80, PlayerBlock: 0)
+        {
+            HasDemonTongue = true,
+            NextTurnStartSelfDamages = [1, 1],
+        });
+        Assert.Null(survivesWithHeal.NextTurnStartSelfDamage);
+
+        // 1 HP facing [1, 1] with DemonTongue: hit 1 kills before DemonTongue can heal.
+        var diesOnFirstHit = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(1, 80, PlayerBlock: 0)
+        {
+            HasDemonTongue = true,
+            NextTurnStartSelfDamages = [1, 1],
+        });
+        Assert.Equal(1, diesOnFirstHit.NextTurnStartSelfDamage);
+
+        // Buffer absorbs hit 1 so DemonTongue does not trigger between hits; single remaining hit is exact.
+        var bufferedFirstHit = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(2, 80, PlayerBlock: 0)
+        {
+            HasDemonTongue = true,
+            BufferStacks = 1,
+            NextTurnStartSelfDamages = [1, 1],
+        });
+        Assert.Equal(1, bufferedFirstHit.NextTurnStartSelfDamage);
     }
 }

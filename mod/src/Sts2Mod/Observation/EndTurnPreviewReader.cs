@@ -385,12 +385,16 @@ internal static class EndTurnPreviewReader
         var cloakClaspBlockPerCard = 0;
         var rawRippleBasinBlock = 0;
         var tungstenRodReduction = 0;
+        var tungstenRodIndex = -1;
         var hasBeatingRemnant = false;
+        var beatingRemnantIndex = -1;
         var beatingRemnantCap = 20;
         var beatingRemnantDamageThisTurn = 0;
+        var hasDemonTongue = false;
 
-        foreach (var relic in player.Relics)
+        for (var relicIndex = 0; relicIndex < player.Relics.Count; relicIndex++)
         {
+            var relic = player.Relics[relicIndex];
             if (relic.IsMelted)
                 continue;
             switch (relic)
@@ -409,17 +413,27 @@ internal static class EndTurnPreviewReader
                         rawRippleBasinBlock += ReadDynamicVarInt(rippleBasin, "Block", 4);
                     break;
                 case TungstenRod tungstenRod:
+                    if (tungstenRodIndex < 0)
+                        tungstenRodIndex = relicIndex;
                     tungstenRodReduction += ReadDynamicVarInt(tungstenRod, "HpLossReduction", 1);
                     break;
                 case BeatingRemnant beatingRemnant:
+                    if (beatingRemnantIndex < 0)
+                        beatingRemnantIndex = relicIndex;
                     hasBeatingRemnant = true;
                     beatingRemnantCap = ReadDynamicVarInt(beatingRemnant, "MaxHpLoss", 20);
                     beatingRemnantDamageThisTurn = BeatingRemnantDamageProp?.GetValue(beatingRemnant) is decimal received
                         ? Math.Max(0, (int)decimal.Truncate(received))
                         : 0;
                     break;
+                case DemonTongue:
+                    hasDemonTongue = true;
+                    break;
             }
         }
+        var beatingRemnantBeforeTungstenRod = beatingRemnantIndex >= 0
+            && tungstenRodIndex >= 0
+            && beatingRemnantIndex < tungstenRodIndex;
 
         var rawPlatingBlock = 0;
         var feelNoPainPerCard = 0;
@@ -427,9 +441,11 @@ internal static class EndTurnPreviewReader
         var constrictDamage = 0;
         var disintegrationDamage = 0;
         var playerDoomAmount = 0;
-        var hasIntangible = false;
+        var intangibleStacks = 0;
         var slipperyStacks = 0;
         var bufferStacks = 0;
+        var nextTurnStartSelfDamages = ImmutableArray.CreateBuilder<int>();
+        var playerPoisonAmount = 0;
 
         foreach (var power in actor.Powers)
         {
@@ -455,7 +471,7 @@ internal static class EndTurnPreviewReader
                     playerDoomAmount += amount;
                     break;
                 case IntangiblePower when amount > 0:
-                    hasIntangible = true;
+                    intangibleStacks += amount;
                     break;
                 case SlipperyPower when amount > 0:
                     slipperyStacks += amount;
@@ -463,6 +479,32 @@ internal static class EndTurnPreviewReader
                 case BufferPower when amount > 0:
                     bufferStacks += amount;
                     break;
+                case CrimsonMantlePower crimsonMantle:
+                    var mantleSelfDamage = ReadDynamicVarInt(crimsonMantle, "SelfDamage", 0);
+                    if (mantleSelfDamage > 0)
+                        nextTurnStartSelfDamages.Add(mantleSelfDamage);
+                    break;
+                case InfernoPower inferno:
+                    var infernoSelfDamage = ReadDynamicVarInt(inferno, "SelfDamage", 0);
+                    if (infernoSelfDamage > 0)
+                        nextTurnStartSelfDamages.Add(infernoSelfDamage);
+                    break;
+                case PoisonPower when amount > 0:
+                    playerPoisonAmount += amount;
+                    break;
+            }
+        }
+
+        // PoisonPower.AfterSideTurnStart triggers after SetupPlayerTurn (AfterPlayerTurnStart).
+        if (playerPoisonAmount > 0)
+        {
+            var accelerant = livingEnemies.Sum(enemy => enemy.GetPowerAmount<AccelerantPower>());
+            var triggers = Math.Min(playerPoisonAmount, 1 + Math.Max(0, accelerant));
+            for (var i = 0; i < triggers; i++)
+            {
+                var hit = playerPoisonAmount - i;
+                if (hit > 0)
+                    nextTurnStartSelfDamages.Add(hit);
             }
         }
 
@@ -718,10 +760,13 @@ internal static class EndTurnPreviewReader
         var anyAttackIntent = false;
         var anySummonIntent = false;
         var combatEndsBeforeEnemyTurn = false;
+        var combatEndsAfterEnemyTurn = false;
 
         if (!takesExtraTurn && !combatEndsInOrbStage)
         {
             var poisonOutcomes = new PoisonTurnStartOutcome[livingEnemies.Count];
+            var poisonDamages = new int[livingEnemies.Count];
+            var effectiveHps = new int[livingEnemies.Count];
             var hasPrimaryEnemy = false;
             var allPrimaryKilledByPoison = true;
 
@@ -731,7 +776,8 @@ internal static class EndTurnPreviewReader
                 var effectiveHp = ReferenceEquals(enemy, singleLightningTarget) && !lightningTargetUncertain
                     ? singleTargetHp
                     : enemy.CurrentHp;
-                poisonOutcomes[i] = TryEvaluatePoisonBeforeEnemyTurn(run, combat, enemy, effectiveHp);
+                effectiveHps[i] = effectiveHp;
+                poisonOutcomes[i] = TryEvaluatePoisonBeforeEnemyTurn(run, combat, enemy, effectiveHp, out poisonDamages[i]);
                 if (poisonOutcomes[i] == PoisonTurnStartOutcome.Uncertain)
                     uncertain.Add($"{FormatModelType(typeof(PoisonPower))} may alter or kill {FormatCreature(enemy)} before enemy intents resolve");
 
@@ -796,6 +842,35 @@ internal static class EndTurnPreviewReader
                                 anySummonIntent = true;
                         }
                     }
+                }
+
+                if (hasPrimaryEnemy && !anySummonIntent && !HasGlobalDeathReactionListener(combat))
+                {
+                    var allPrimaryKilledByEndOfEnemyTurn = true;
+                    for (var i = 0; i < livingEnemies.Count; i++)
+                    {
+                        var enemy = livingEnemies[i];
+                        if (!enemy.IsPrimaryEnemy)
+                            continue;
+                        if (poisonOutcomes[i] == PoisonTurnStartOutcome.GuaranteedKill)
+                            continue;
+                        if (poisonOutcomes[i] == PoisonTurnStartOutcome.Uncertain)
+                        {
+                            allPrimaryKilledByEndOfEnemyTurn = false;
+                            break;
+                        }
+
+                        var hpAfterPoison = poisonOutcomes[i] == PoisonTurnStartOutcome.GuaranteedSurvives
+                            ? Math.Max(1, effectiveHps[i] - poisonDamages[i])
+                            : effectiveHps[i];
+                        if (!IsGuaranteedDoomKillAtEnemyTurnEnd(enemy, hpAfterPoison))
+                        {
+                            allPrimaryKilledByEndOfEnemyTurn = false;
+                            break;
+                        }
+                    }
+
+                    combatEndsAfterEnemyTurn = allPrimaryKilledByEndOfEnemyTurn;
                 }
             }
         }
@@ -890,16 +965,21 @@ internal static class EndTurnPreviewReader
             DisintegrationDamage = disintegrationDamage,
             TakesExtraTurn = takesExtraTurn,
             CombatEndsBeforeEnemyTurn = combatEndsBeforeEnemyTurn,
+            CombatEndsAfterEnemyTurn = combatEndsAfterEnemyTurn,
             EnemyAttacks = enemyAttacks.ToImmutable(),
-            HasIntangible = hasIntangible,
+            HasIntangible = intangibleStacks > 0,
+            IntangibleStacks = intangibleStacks,
             SlipperyStacks = slipperyStacks,
             TungstenRodReduction = tungstenRodReduction,
             HasBeatingRemnant = hasBeatingRemnant,
+            BeatingRemnantBeforeTungstenRod = beatingRemnantBeforeTungstenRod,
             BeatingRemnantCap = beatingRemnantCap,
             BeatingRemnantDamageReceivedThisTurn = beatingRemnantDamageThisTurn,
             BufferStacks = bufferStacks,
+            HasDemonTongue = hasDemonTongue,
             BlockRetention = blockRetention,
             BlockRetentionLoss = blockRetentionLoss,
+            NextTurnStartSelfDamages = nextTurnStartSelfDamages.ToImmutable(),
             UncertainFactors = [.. uncertain],
         };
 
@@ -1095,12 +1175,52 @@ internal static class EndTurnPreviewReader
         "ShouldStopCombatFromEnding",
     ];
 
+    private static bool HasGlobalDeathReactionListener(CombatState combat)
+    {
+        foreach (var listener in combat.IterateHookListeners())
+        {
+            var listenerType = listener.GetType();
+            if (OverridesAnyHook(listenerType, GlobalDeathReactionHooks))
+                return true;
+            if (listenerType != typeof(BookRepairKnife) && OverridesSingleHook(listenerType, "AfterDiedToDoom"))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsGuaranteedDoomKillAtEnemyTurnEnd(Creature enemy, int hpAfterPoison)
+    {
+        var doom = enemy.Powers.OfType<DoomPower>().FirstOrDefault(p => p.Amount > 0);
+        if (doom is null || hpAfterPoison > doom.Amount)
+            return false;
+
+        var nextMove = enemy.Monster?.NextMove;
+        if (nextMove is null)
+            return false;
+
+        foreach (var intent in nextMove.Intents)
+        {
+            if (intent.IntentType is IntentType.Heal or IntentType.Hidden or IntentType.Unknown or IntentType.Summon)
+                return false;
+        }
+
+        foreach (var power in enemy.Powers)
+        {
+            if (power is RegenPower)
+                return false;
+        }
+
+        return true;
+    }
+
     private static PoisonTurnStartOutcome TryEvaluatePoisonBeforeEnemyTurn(
         RunState run,
         CombatState combat,
         Creature enemy,
-        int effectiveEnemyHp)
+        int effectiveEnemyHp,
+        out int poisonDamage)
     {
+        poisonDamage = 0;
         var poison = enemy.Powers.OfType<PoisonPower>().FirstOrDefault(p => p.Amount > 0);
         if (poison is null)
             return PoisonTurnStartOutcome.NoPoison;
@@ -1138,13 +1258,13 @@ internal static class EndTurnPreviewReader
         if (hpLostModifiers.Any())
             return PoisonTurnStartOutcome.Uncertain;
 
-        int poisonDamage;
         try
         {
             poisonDamage = poison.CalculateTotalDamageNextTurn();
         }
         catch (Exception)
         {
+            poisonDamage = 0;
             return PoisonTurnStartOutcome.Uncertain;
         }
 

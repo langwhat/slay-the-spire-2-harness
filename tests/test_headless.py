@@ -596,3 +596,545 @@ def test_headless_caches_audio_overlay_and_skips_repeat_probe(
             assert (second_dir / "engine/audio/overlay.pck").read_bytes() == b"audio"
 
     asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="The native launcher targets macOS.")
+def test_headless_external_ready_metadata_cleanup_and_single_failed_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+
+    from sts2_harness.config import Configuration, Driver
+    from sts2_harness.headless import (
+        HeadlessError,
+        HeadlessOptions,
+        StandardRunRecipe,
+        run_headless,
+    )
+    from sts2_harness.journal import StandardCharacter
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    executable, template = game_fixture(tmp_path)
+    recipe = StandardRunRecipe(character=StandardCharacter.IRONCLAD, ascension=1, seed="EXT1")
+
+    async def scenario() -> None:
+        # 1. Clean stop: external-ready.json has backend_pid/game_pid/run_id and is unlinked after.
+        clean_dir = tmp_path / "ext-clean"
+        stop = asyncio.Event()
+        ready_path = clean_dir / "external-ready.json"
+        observed_ready: dict[str, object] = {}
+
+        async def wait_and_stop() -> None:
+            for _ in range(300):
+                if ready_path.exists():
+                    observed_ready.update(json.loads(ready_path.read_text(encoding="utf-8")))
+                    stop.set()
+                    return
+                await asyncio.sleep(0.05)
+            pytest.fail("external-ready.json was not written.")
+
+        stopper = asyncio.create_task(wait_and_stop())
+        try:
+            result = await run_headless(
+                HeadlessOptions(executable, template, tmp_path / "runs", clean_dir, recipe=recipe),
+                Configuration(Driver.EXTERNAL, None),
+                stop_requested=stop,
+                tool_port=0,
+            )
+            await stopper
+        finally:
+            if not stopper.done():
+                stopper.cancel()
+
+        assert result is None
+        assert observed_ready["backend_pid"] == os.getpid()
+        assert isinstance(observed_ready["game_pid"], int) and observed_ready["game_pid"] > 0
+        assert isinstance(observed_ready["run_id"], str) and observed_ready["run_id"]
+        assert isinstance(observed_ready["tool_port"], int) and observed_ready["tool_port"] > 0
+        assert not ready_path.exists()
+
+        # 2. Unexpected child exit: emits Lifecycle.FAILED once and unlinks external-ready.json.
+        crash_dir = tmp_path / "ext-crash"
+        stop2 = asyncio.Event()
+        crash_ready = crash_dir / "external-ready.json"
+
+        async def kill_child_when_ready() -> None:
+            for _ in range(300):
+                if crash_ready.exists():
+                    info = json.loads(crash_ready.read_text(encoding="utf-8"))
+                    os.kill(int(info["game_pid"]), 9)
+                    return
+                await asyncio.sleep(0.05)
+            pytest.fail("external-ready.json was not written before crash test.")
+
+        killer = asyncio.create_task(kill_child_when_ready())
+        try:
+            with pytest.raises(HeadlessError, match="exited before the external session stopped"):
+                await run_headless(
+                    HeadlessOptions(
+                        executable, template, tmp_path / "runs", crash_dir, recipe=recipe
+                    ),
+                    Configuration(Driver.EXTERNAL, None),
+                    stop_requested=stop2,
+                    tool_port=0,
+                )
+            await killer
+        finally:
+            if not killer.done():
+                killer.cancel()
+
+        assert not crash_ready.exists()
+        events = [
+            json.loads(line)
+            for line in (crash_dir / "diagnostics.jsonl").read_text(encoding="utf-8").splitlines()
+        ]
+        failed_events = [
+            ev
+            for ev in events
+            if ev.get("event") == "lifecycle_changed" and ev.get("result") == "failed"
+        ]
+        assert len(failed_events) == 1
+
+    asyncio.run(scenario())
+
+
+def test_reap_child_signals_process_group_and_falls_back_on_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+    import signal
+
+    from sts2_harness.headless import HeadlessOptions, OwnedHeadlessInstance
+
+    class FakeProcess:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+            self.terminated = False
+            self.killed = False
+            self._done = asyncio.Event()
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = -15
+            self._done.set()
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+            self._done.set()
+
+        async def wait(self) -> int:
+            await self._done.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+    async def scenario() -> None:
+        # 1. Uses os.killpg(pid, SIGTERM) when available.
+        proc1 = FakeProcess(424242)
+        sent: list[tuple[int, int]] = []
+
+        def fake_killpg_ok(pgid: int, sig: int) -> None:
+            if sig == 0:
+                if proc1.returncode is not None:
+                    raise ProcessLookupError()
+                return
+            sent.append((pgid, sig))
+            proc1.returncode = -sig
+            proc1._done.set()  # pyright: ignore[reportPrivateUsage]
+
+        monkeypatch.setattr(os, "killpg", fake_killpg_ok)
+        inst1 = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        inst1.process = proc1  # type: ignore[assignment]
+        await inst1._reap_child()  # pyright: ignore[reportPrivateUsage]
+        assert sent == [(424242, signal.SIGTERM)]
+        assert not proc1.terminated
+
+        # 2. Falls back to process.terminate() when os.killpg raises OSError.
+        proc2 = FakeProcess(434343)
+
+        def fake_killpg_fail(pgid: int, sig: int) -> None:
+            raise PermissionError("not permitted")
+
+        monkeypatch.setattr(os, "killpg", fake_killpg_fail)
+        inst2 = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        inst2.process = proc2  # type: ignore[assignment]
+        await inst2._reap_child()  # pyright: ignore[reportPrivateUsage]
+        assert proc2.terminated
+
+    asyncio.run(scenario())
+
+
+def test_ready_terminates_lsof_subprocess_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from sts2_harness.game import SessionStopped
+    from sts2_harness.headless import HeadlessOptions, OwnedHeadlessInstance
+
+    class FakeLsof:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+            self.terminated = False
+            self.waited = False
+            self.started = asyncio.Event()
+            self._done = asyncio.Event()
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            self.started.set()
+            await self._done.wait()
+            return b"", b""
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.returncode = -15
+            self._done.set()
+
+        def kill(self) -> None:
+            self.returncode = -9
+            self._done.set()
+
+        async def wait(self) -> int:
+            self.waited = True
+            await self._done.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+    class AliveGame:
+        pid = 99999
+        returncode: int | None = None
+
+    async def scenario() -> None:
+        stop = asyncio.Event()
+        fake_lsof = FakeLsof()
+
+        async def fake_exec(*args: object, **kwargs: object) -> FakeLsof:
+            del args, kwargs
+            return fake_lsof
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        inst = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path), stop_requested=stop)
+        inst.port = 17877
+        inst.process = AliveGame()  # type: ignore[assignment]
+
+        task = asyncio.create_task(inst._ready(tmp_path / "start.json"))  # pyright: ignore[reportPrivateUsage]
+        await asyncio.wait_for(fake_lsof.started.wait(), timeout=2)
+        stop.set()
+        with pytest.raises(SessionStopped):
+            await task
+        assert fake_lsof.terminated
+        assert fake_lsof.waited
+
+    asyncio.run(scenario())
+
+
+def test_reap_child_escalates_sigkill_for_descendant_after_leader_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+    import sys
+
+    from sts2_harness import headless as headless_mod
+    from sts2_harness.child_output import BoundedChildOutput, ChildStream
+    from sts2_harness.headless import HeadlessOptions, OwnedHeadlessInstance
+
+    monkeypatch.setattr(headless_mod, "_TERMINATE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(headless_mod, "_CLEANUP_TIMEOUT_SECONDS", 2.0)
+
+    pid_file = tmp_path / "grandchild.pid"
+    leader_script = (
+        "import pathlib, signal, subprocess, sys\n"
+        "child_code = (\n"
+        "    'import signal, time; '\n"
+        "    'signal.signal(signal.SIGTERM, signal.SIG_IGN); '\n"
+        "    'time.sleep(60)'\n"
+        ")\n"
+        "proc = subprocess.Popen([sys.executable, '-c', child_code])\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(proc.pid), encoding='utf-8')\n"
+        "sys.stdout.write('leader-done\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+
+    async def scenario() -> None:
+        inst = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            leader_script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        assert process.stdout is not None and process.stderr is not None
+        out_sink = BoundedChildOutput(tmp_path, ChildStream.STDOUT)
+        err_sink = BoundedChildOutput(tmp_path, ChildStream.STDERR)
+        inst.process = process
+        inst._outputs = (out_sink, err_sink)  # pyright: ignore[reportPrivateUsage]
+        inst._drains = (  # pyright: ignore[reportPrivateUsage]
+            asyncio.create_task(out_sink.drain(process.stdout)),
+            asyncio.create_task(err_sink.drain(process.stderr)),
+        )
+        try:
+            # Wait until the leader itself has exited (returncode set) while the SIGTERM-ignoring
+            # grandchild still holds stdout/stderr open (so asyncio's process.wait() stays blocked).
+            for _ in range(200):
+                if process.returncode is not None and pid_file.exists():
+                    break
+                await asyncio.sleep(0.02)
+            assert process.returncode == 0
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+            os.kill(grandchild_pid, 0)
+
+            await asyncio.wait_for(inst._reap_child(), timeout=5)  # pyright: ignore[reportPrivateUsage]
+            assert inst.process is None
+            with pytest.raises(ProcessLookupError):
+                os.kill(grandchild_pid, 0)
+        finally:
+            out_sink.close()
+            err_sink.close()
+
+    asyncio.run(scenario())
+
+
+def test_serve_external_stops_on_terminal_and_bounds_stalled_http_shutdown(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+    import json
+
+    import httpx2 as httpx
+    from test_interactive import ready_run
+
+    from sts2_harness.client import ModClient
+    from sts2_harness.client import models as native
+    from sts2_harness.diagnostics import Diagnostics
+    from sts2_harness.external_http import serve_external
+    from sts2_harness.game import RunEnded, RunEndReason
+
+    def terminal_observation() -> native.Observation:
+        base = ready_run()
+        assert isinstance(base.state, native.RunState)
+        return base.model_copy(
+            update={
+                "location": base.location.model_copy(update={"owner": None}),
+                "input_readiness": native.InputReadiness.TERMINAL,
+                "state": native.TerminalState(
+                    phase=native.Phase.TERMINAL,
+                    control=native.StateControl.UNAVAILABLE,
+                    progress=base.state.progress,
+                    player=native.Player(
+                        name=base.state.player.name,
+                        definition_id=base.state.player.definition_id,
+                        hp=base.state.player.hp,
+                        max_hp=base.state.player.max_hp,
+                        gold=base.state.player.gold,
+                        potion_slot_count=base.state.player.potion_slot_count,
+                        empty_potion_slot_count=base.state.player.empty_potion_slot_count,
+                    ),
+                    relics=base.state.relics,
+                    potions=base.state.potions,
+                    actions=(),
+                    selection=None,
+                    screen=native.TerminalScreen.RUN_COMPLETE,
+                    result=native.TerminalResult.VICTORY,
+                    deck=base.state.deck,
+                ),
+            }
+        )
+
+    class TerminalMod:
+        def __init__(self, start_terminal: bool = False) -> None:
+            self.observation = terminal_observation() if start_terminal else ready_run()
+            self.control = native.ControlIntent.RUNNING
+            self.action_entered: asyncio.Event | None = None
+            self.action_release: asyncio.Event | None = None
+
+        async def respond(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/status":
+                return httpx.Response(
+                    200,
+                    content=native.Status(
+                        presentation=None,
+                        location=self.observation.location,
+                        control_intent=self.control,
+                        input_readiness=self.observation.input_readiness,
+                        receipt=None,
+                    ).to_json(),
+                )
+            if request.url.path == "/action":
+                step = native.StepRequest.model_validate_json(request.content)
+                if self.action_entered is not None and self.action_release is not None:
+                    self.action_entered.set()
+                    await self.action_release.wait()
+                self.observation = terminal_observation()
+                return httpx.Response(
+                    200,
+                    json={
+                        "operation_id": step.operation_id,
+                        "status": "completed",
+                        "boundary": "terminal",
+                    },
+                )
+            assert request.url.path == "/state"
+            return httpx.Response(
+                200,
+                content=native.StateCompleted(
+                    status=native.ResultStatus.COMPLETED, observation=self.observation
+                ).to_json(),
+            )
+
+        def client(self) -> ModClient:
+            return ModClient("http://mod", transport=httpx.MockTransport(self.respond))
+
+    async def scenario() -> None:
+        # 1. Terminal action delivers terminal response to HTTP caller, then shuts down cleanly.
+        mod1 = TerminalMod(start_terminal=False)
+        diag1 = Diagnostics(None, directory=tmp_path / "term-act")
+        stop1 = asyncio.Event()
+        port1_ready: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        server1 = asyncio.create_task(
+            serve_external(
+                mod1.client(),
+                tool_port=0,
+                diagnostics=diag1,
+                stop_requested=stop1,
+                auto_pause=False,
+                stop_on_terminal=True,
+                on_listening=port1_ready.set_result,
+                graceful_shutdown_timeout=1,
+            )
+        )
+        try:
+            port1 = await asyncio.wait_for(port1_ready, timeout=5)
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port1}") as http:
+                await http.post("/tools/run_inspect", json={"area": "state"})
+                act_reply = await http.post(
+                    "/tools/run_act",
+                    json={"steps": [{"kind": "interact", "action": "travel"}]},
+                )
+                assert act_reply.status_code == 200
+                body = json.loads(act_reply.content)
+                assert body["outcome"] == {"status": "completed", "completed_steps": 1}
+                assert body["state"]["phase"] == "terminal"
+            ended1 = await asyncio.wait_for(server1, timeout=5)
+            assert isinstance(ended1, RunEnded)
+            assert ended1.reason is RunEndReason.TERMINAL
+            assert ended1.observation is not None
+            assert ended1.observation.state.phase is native.Phase.TERMINAL
+        finally:
+            stop1.set()
+            if not server1.done():
+                await asyncio.wait_for(server1, timeout=5)
+            diag1.close()
+
+        # 2. Idle terminal detection shuts down cleanly without any HTTP request.
+        mod2 = TerminalMod(start_terminal=True)
+        diag2 = Diagnostics(None, directory=tmp_path / "term-idle")
+        stop2 = asyncio.Event()
+        ended2 = await asyncio.wait_for(
+            serve_external(
+                mod2.client(),
+                tool_port=0,
+                diagnostics=diag2,
+                stop_requested=stop2,
+                auto_pause=False,
+                stop_on_terminal=True,
+                graceful_shutdown_timeout=1,
+            ),
+            timeout=5,
+        )
+        diag2.close()
+        assert isinstance(ended2, RunEnded)
+        assert ended2.reason is RunEndReason.TERMINAL
+
+        # 3. Stalled HTTP request body does not hang shutdown beyond graceful_shutdown_timeout.
+        mod3 = TerminalMod(start_terminal=False)
+        diag3 = Diagnostics(None, directory=tmp_path / "stalled")
+        stop3 = asyncio.Event()
+        port3_ready: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        server3 = asyncio.create_task(
+            serve_external(
+                mod3.client(),
+                tool_port=0,
+                diagnostics=diag3,
+                stop_requested=stop3,
+                auto_pause=False,
+                stop_on_terminal=True,
+                on_listening=port3_ready.set_result,
+                graceful_shutdown_timeout=1,
+            )
+        )
+        writer: asyncio.StreamWriter | None = None
+        try:
+            port3 = await asyncio.wait_for(port3_ready, timeout=5)
+            _, writer = await asyncio.open_connection("127.0.0.1", port3)
+            writer.write(
+                b"POST /tools/run_inspect HTTP/1.1\r\n"
+                b"Host: 127.0.0.1\r\n"
+                b"Content-Length: 100\r\n"
+                b"\r\n"
+            )
+            await writer.drain()
+            await asyncio.sleep(0.05)
+            stop3.set()
+            ended3 = await asyncio.wait_for(server3, timeout=4)
+            assert ended3 is None
+        finally:
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
+            stop3.set()
+            if not server3.done():
+                await asyncio.wait_for(server3, timeout=5)
+            diag3.close()
+
+        # 4. Client disconnect during accepted terminal action still settles and shuts down.
+        mod4 = TerminalMod(start_terminal=False)
+        mod4.action_entered = asyncio.Event()
+        mod4.action_release = asyncio.Event()
+        diag4 = Diagnostics(None, directory=tmp_path / "term-disconnect")
+        stop4 = asyncio.Event()
+        port4_ready: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+        server4 = asyncio.create_task(
+            serve_external(
+                mod4.client(),
+                tool_port=0,
+                diagnostics=diag4,
+                stop_requested=stop4,
+                auto_pause=False,
+                stop_on_terminal=True,
+                on_listening=port4_ready.set_result,
+                graceful_shutdown_timeout=1,
+            )
+        )
+        try:
+            port4 = await asyncio.wait_for(port4_ready, timeout=5)
+            async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port4}") as http:
+                await http.post("/tools/run_inspect", json={"area": "state"})
+                inflight = asyncio.create_task(
+                    http.post(
+                        "/tools/run_act",
+                        json={"steps": [{"kind": "interact", "action": "travel"}]},
+                    )
+                )
+                await asyncio.wait_for(mod4.action_entered.wait(), timeout=5)
+                inflight.cancel()
+                await asyncio.gather(inflight, return_exceptions=True)
+            mod4.action_release.set()
+            ended4 = await asyncio.wait_for(server4, timeout=5)
+            assert isinstance(ended4, RunEnded)
+            assert ended4.reason is RunEndReason.TERMINAL
+            assert ended4.observation is not None
+            assert ended4.observation.state.phase is native.Phase.TERMINAL
+        finally:
+            mod4.action_release.set()
+            stop4.set()
+            if not server4.done():
+                await asyncio.wait_for(server4, timeout=5)
+            diag4.close()
+
+    asyncio.run(scenario())

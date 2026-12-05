@@ -2,21 +2,28 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import StrEnum
 from types import TracebackType
 from typing import Self
 from uuid import uuid4
+
+from pydantic import MISSING
 
 from sts2_harness.client import ClientFailureKind, ClientUnavailable, ModClient
 from sts2_harness.client import models as native
 from sts2_harness.decisions import ActionDecision, ActionProposal, ActTask, DecisionTask
 from sts2_harness.diagnostics import Diagnostics, Event, EventKind, ExceptionDetails, Lifecycle
+from sts2_harness.entry_materials import EntryMaterials, MaterialContext, entry_materials
 from sts2_harness.execution import Execution, RouteChanged
 from sts2_harness.execution import Rejected as UnitRejected
+from sts2_harness.execution.recovery import DecisionInterrupted
 from sts2_harness.game import Endpoint, GameLifetimeEnded, GameReadError, LiveGame
+from sts2_harness.knowledge import Documents, MaterialRole
 from sts2_harness.llm.messages import ToolCall
+from sts2_harness.material_text import MaterialUnavailable
 from sts2_harness.notes import Notes
-from sts2_harness.raw import RawResult, render
+from sts2_harness.raw import ExternalGuidance, RawResult, render
 from sts2_harness.results import (
     ActionToolResult,
     ExecutionResult,
@@ -27,13 +34,26 @@ from sts2_harness.results import (
     Rejected,
     Suggestion,
 )
+from sts2_harness.shop_review import review_shop_proposal
 from sts2_harness.tools import QueryView, ToolCatalog, ToolName
+
+
+class GuidanceMode(StrEnum):
+    ALL = "all"
+    SAME_ROLE = "same_role"
+    NONE = "none"
 
 
 @dataclass(frozen=True, slots=True)
 class ExternalReply:
     result: RawResult
     route: native.Location | None
+    shop_reviewed_node: native.Location | None = None
+    terminal_observation: native.Observation | None = None
+
+
+def _empty_order() -> dict[str, int]:
+    return {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +62,9 @@ class ExternalRun:
     execution: Execution
     run_tools: ToolCatalog
     combat_tools: ToolCatalog
+    documents: Documents | None = None
+    document_order: dict[str, int] = field(default_factory=_empty_order)
+    ascension: int | None = None
 
 
 class _SubmittedDecision:
@@ -65,16 +88,29 @@ class ExternalBackend:
         diagnostics: Diagnostics | None = None,
         wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
         display_reasons: bool = False,
+        materials: EntryMaterials | None = None,
+        auto_pause: bool = True,
+        shop_review: bool = True,
+        default_ascension: int | None = None,
+        on_terminal: Callable[[native.Observation | None], None] | None = None,
     ) -> None:
         self._client = client
         self._diagnostics = diagnostics
         self._wait = wait
         self._display_reasons = display_reasons
+        self._materials = materials
+        self._auto_pause = auto_pause
+        self._shop_review = shop_review
+        self._default_ascension = default_ascension
+        self._on_terminal = on_terminal
         self._status_lock = asyncio.Lock()
         self._run: ExternalRun | None = None
         self._paused_instance: str | None = None
         self._last_exposed: native.Location | None = None
+        self._shop_reviewed_node: native.Location | None = None
         self._active: asyncio.Task[ExternalReply] | None = None
+        self._response_pending_task: asyncio.Task[ExternalReply] | None = None
+        self._terminal_notified = False
         self._closing = False
         self._discovery_failures = 0
         self._discovery_cause: ClientFailureKind | ReasonCode | None = None
@@ -97,32 +133,74 @@ class ExternalBackend:
     def exposed(self, reply: ExternalReply) -> None:
         if reply.result.state is not None:
             self._last_exposed = reply.route
+        if reply.shop_reviewed_node is not None:
+            self._shop_reviewed_node = reply.shop_reviewed_node
 
-    def accept(self, name: ToolName, arguments: str) -> asyncio.Task[ExternalReply] | ExternalReply:
-        if self._active is not None or self._closing:
+    def _notify_terminal(self, observation: native.Observation | None) -> None:
+        if self._terminal_notified or self._on_terminal is None:
+            return
+        self._terminal_notified = True
+        self._on_terminal(observation)
+
+    def accept(
+        self,
+        name: ToolName,
+        arguments: str,
+        *,
+        guidance_mode: GuidanceMode = GuidanceMode.ALL,
+        hold_until_exposed: bool = False,
+    ) -> asyncio.Task[ExternalReply] | ExternalReply:
+        if self._active is not None or self._response_pending_task is not None or self._closing:
             reply = reject(ReasonCode.BUSY, "Another call is active or the backend is stopping.")
             if self._diagnostics is not None:
                 self._diagnostics.tool_finished(name.value, reply.result.outcome)
             return reply
-        task = asyncio.create_task(self._call_boundary(name, arguments))
+        task = asyncio.create_task(
+            self._call_boundary(name, arguments, guidance_mode=guidance_mode)
+        )
         self._active = task
+        if hold_until_exposed:
+            self._response_pending_task = task
         task.add_done_callback(self._settled)
         return task
 
     def _settled(self, task: asyncio.Task[ExternalReply]) -> None:
+        reply: ExternalReply | None = None
         try:
-            task.result()
+            reply = task.result()
         finally:
-            self._active = None
+            if self._active is task:
+                self._active = None
+            if (
+                self._response_pending_task is not task
+                and reply is not None
+                and reply.terminal_observation is not None
+            ):
+                self._notify_terminal(reply.terminal_observation)
+
+    def finish_response(self, task: asyncio.Task[ExternalReply], reply: ExternalReply) -> None:
+        if self._response_pending_task is task:
+            self._response_pending_task = None
+        if reply.terminal_observation is not None:
+            self._notify_terminal(reply.terminal_observation)
+
+    def detach_response(self, task: asyncio.Task[ExternalReply]) -> None:
+        if self._response_pending_task is not task:
+            return
+        self._response_pending_task = None
+        if task.done() and not task.cancelled() and task.exception() is None:
+            reply = task.result()
+            if reply.terminal_observation is not None:
+                self._notify_terminal(reply.terminal_observation)
 
     def stop_accepting(self) -> None:
         self._closing = True
 
     async def maintain(self) -> None:
         while not self._closing:
-            if self._active is None:
+            if self._active is None and self._response_pending_task is None:
                 try:
-                    await self._status()
+                    status = await self._status()
                 except (ClientUnavailable, GameReadError) as error:
                     self._discovery_failures += 1
                     self._discovery_cause = (
@@ -140,6 +218,15 @@ class ExternalBackend:
                                 failures=self._discovery_failures,
                             )
                         )
+                else:
+                    if (
+                        status.input_readiness is native.InputReadiness.TERMINAL
+                        and self._active is None
+                        and self._response_pending_task is None
+                    ):
+                        self._notify_terminal(None)
+                        if self._closing:
+                            return
             await self._wait(1.0)
 
     async def _status(self) -> native.Status:
@@ -151,7 +238,7 @@ class ExternalBackend:
         if not isinstance(status, native.Status):
             raise GameReadError("The Mod status is unavailable.")
         instance = status.location.game_instance_id
-        if self._paused_instance != instance:
+        if self._auto_pause and self._paused_instance != instance:
             control = await self._client.control(native.ControlIntent.PAUSED)
             if (
                 not isinstance(control, native.ControlReply)
@@ -183,10 +270,16 @@ class ExternalBackend:
             self._discovery_cause = None
         return status
 
-    async def _call_boundary(self, name: ToolName, arguments: str) -> ExternalReply:
+    async def _call_boundary(
+        self,
+        name: ToolName,
+        arguments: str,
+        *,
+        guidance_mode: GuidanceMode = GuidanceMode.ALL,
+    ) -> ExternalReply:
         exception: ExceptionDetails | None = None
         try:
-            reply = await self._call(name, arguments)
+            reply = await self._call(name, arguments, guidance_mode=guidance_mode)
         except (ClientUnavailable, GameReadError, GameLifetimeEnded):
             reply = self._failed_call("The current game could not be read.")
         except Exception as error:
@@ -213,12 +306,69 @@ class ExternalBackend:
             None,
         )
 
-    def _bind(self, location: native.Location) -> ExternalRun:
+    def _build_run(
+        self,
+        identity: tuple[str, str],
+        execution: Execution,
+        documents: Documents | None,
+        *,
+        notes: Notes | None,
+        ascension: int | None,
+        document_order: dict[str, int] | None = None,
+    ) -> ExternalRun:
+        return ExternalRun(
+            identity,
+            execution,
+            ToolCatalog(
+                native.DecisionOwner.RUN,
+                observe=execution.observe,
+                inspect=execution.inspect,
+                catalog=execution.catalog,
+                supplements=documents,
+                skills=documents,
+                notes=notes,
+                query_view=QueryView.PUBLIC,
+                notes_write_guard=self._notes_write_guard,
+            ),
+            ToolCatalog(
+                native.DecisionOwner.COMBAT,
+                observe=execution.observe,
+                inspect=execution.inspect,
+                catalog=execution.catalog,
+                supplements=documents,
+                skills=documents,
+                query_view=QueryView.PUBLIC,
+            ),
+            documents=documents,
+            document_order=document_order if document_order is not None else _empty_order(),
+            ascension=ascension,
+        )
+
+    def _bind(self, location: native.Location, *, ascension: int | None = None) -> ExternalRun:
         if location.run_id is None:
             raise GameReadError("There is no current run.")
         identity = (location.game_instance_id, location.run_id)
+        resolved_ascension = ascension if ascension is not None else self._default_ascension
         current = self._run
         if current is not None and current.identity == identity:
+            if (
+                self._materials is not None
+                and current.ascension is None
+                and resolved_ascension is not None
+            ):
+                documents = self._materials.documents(
+                    MaterialContext(ascension=resolved_ascension, minimal=False)
+                )
+                refreshed = self._build_run(
+                    current.identity,
+                    current.execution,
+                    documents,
+                    notes=current.run_tools.notes,
+                    ascension=resolved_ascension,
+                    document_order=current.document_order,
+                )
+                self._run = refreshed
+                return refreshed
             return current
         execution = Execution(
             LiveGame(
@@ -236,33 +386,103 @@ class ExternalBackend:
             diagnostics=self._diagnostics,
             display=self._client.display if self._display_reasons else None,
         )
-        current = ExternalRun(
+        documents = (
+            self._materials.documents(MaterialContext(ascension=resolved_ascension, minimal=False))
+            if self._materials is not None
+            else None
+        )
+        current = self._build_run(
             identity,
             execution,
-            ToolCatalog(
-                native.DecisionOwner.RUN,
-                observe=execution.observe,
-                inspect=execution.inspect,
-                catalog=execution.catalog,
-                notes=Notes(""),
-                query_view=QueryView.PUBLIC,
-                notes_write_guard=self._notes_write_guard,
-            ),
-            ToolCatalog(
-                native.DecisionOwner.COMBAT,
-                observe=execution.observe,
-                inspect=execution.inspect,
-                catalog=execution.catalog,
-                query_view=QueryView.PUBLIC,
-            ),
+            documents,
+            notes=Notes(""),
+            ascension=resolved_ascension,
         )
         self._run = current
+        self._shop_reviewed_node = None
         return current
 
-    async def _call(self, name: ToolName, arguments: str) -> ExternalReply:
+    async def _resolve_guidance(
+        self,
+        current: ExternalRun,
+        observation: native.Observation | None,
+        *,
+        tool_role: MaterialRole,
+        guidance_mode: GuidanceMode,
+    ) -> tuple[ExternalGuidance, ...] | MISSING:
+        if (
+            guidance_mode is GuidanceMode.NONE
+            or self._materials is None
+            or not self._materials.settings.entry_documents_enabled
+            or observation is None
+            or observation.state.phase is native.Phase.TERMINAL
+        ):
+            return MISSING
+        state_role = (
+            MaterialRole.COMBAT
+            if isinstance(observation.state, native.CombatState)
+            else MaterialRole.RUN
+        )
+        if guidance_mode is GuidanceMode.SAME_ROLE and state_role is not tool_role:
+            return MISSING
+        try:
+            if current.ascension is None:
+                current = self._bind(
+                    observation.location, ascension=observation.run_rules.ascension
+                )
+            if current.documents is None:
+                return MISSING
+            act = observation.state.progress.act
+            configured: tuple[str, ...] = (
+                self._materials.settings.battle_guidance
+                if state_role is MaterialRole.COMBAT
+                else (self._materials.settings.act_guidance.get(act, ()) if act is not None else ())
+            )
+            views = await entry_materials(
+                current.execution,
+                current.documents,
+                state_role,
+                observation,
+                configured,
+                document_order=current.document_order,
+            )
+        except (MaterialUnavailable, DecisionInterrupted, GameLifetimeEnded):
+            return MISSING
+        if not views:
+            return MISSING
+        return tuple(
+            ExternalGuidance(id=view.id, name=view.name.body, body=view.text.body) for view in views
+        )
+
+    async def _reply_with_guidance(
+        self,
+        current: ExternalRun,
+        result: QueryToolResult | ActionToolResult,
+        *,
+        tool_role: MaterialRole,
+        guidance_mode: GuidanceMode = GuidanceMode.ALL,
+    ) -> ExternalReply:
+        guidance = (
+            await self._resolve_guidance(
+                current, result.observation, tool_role=tool_role, guidance_mode=guidance_mode
+            )
+            if guidance_mode is not GuidanceMode.NONE
+            else MISSING
+        )
+        return _reply(result, guidance=guidance)
+
+    async def _call(
+        self,
+        name: ToolName,
+        arguments: str,
+        *,
+        guidance_mode: GuidanceMode = GuidanceMode.ALL,
+    ) -> ExternalReply:
         status = await self._status()
-        current = self._bind(status.location)
-        tools = current.run_tools if name.value.startswith("run_") else current.combat_tools
+        current = self._bind(status.location, ascension=status.ascension)
+        is_run_tool = name.value.startswith("run_")
+        tool_role = MaterialRole.RUN if is_run_tool else MaterialRole.COMBAT
+        tools = current.run_tools if is_run_tool else current.combat_tools
         call = ToolCall("external", name.value, arguments)
         if name not in (ToolName.RUN_ACT, ToolName.COMBAT_ACT):
             result = await tools.dispatch(call)
@@ -270,11 +490,21 @@ class ExternalBackend:
                 result.observation.location.game_instance_id,
                 result.observation.location.run_id,
             ):
-                self._bind(result.observation.location)
+                current = self._bind(
+                    result.observation.location,
+                    ascension=result.observation.run_rules.ascension,
+                )
                 return reject(
                     ReasonCode.REFERENCE_EXPIRED, "The current run changed.", result.observation
                 )
-            return _reply(result)
+            effective_mode = (
+                guidance_mode
+                if name in (ToolName.RUN_INSPECT, ToolName.COMBAT_INSPECT)
+                else GuidanceMode.NONE
+            )
+            return await self._reply_with_guidance(
+                current, result, tool_role=tool_role, guidance_mode=effective_mode
+            )
         observation = await current.execution.observe()
         refused = self._write_problem(status, observation)
         if refused is not None:
@@ -296,19 +526,77 @@ class ExternalBackend:
                 owner=owner,
             )
         )
-        proposal = await tools.dispatch_action(call, task, observation)
+
+        shop_reviewed_node: native.Location | None = None
+
+        async def review_shop(proposal: ActionProposal) -> QueryToolResult | None:
+            nonlocal shop_reviewed_node
+            if not self._shop_review or owner is not native.DecisionOwner.RUN:
+                return None
+            if self._shop_reviewed_node == observation.location:
+                return None
+            review = review_shop_proposal(observation, proposal)
+            if review is None:
+                return None
+            shop_reviewed_node = observation.location
+            return QueryToolResult(
+                Rejected(
+                    reason=Reason(
+                        code=ReasonCode.SHOP_REVIEW_REQUIRED,
+                        message=(
+                            "Shop steps and notes were not applied; one-time factual summary "
+                            "of the proposed shop transaction and remaining shop options."
+                        ),
+                    ),
+                    suggested_actions=(
+                        Suggestion(
+                            message=(
+                                "Submit run_act (unchanged or revised, including any notes "
+                                "update); this shop node will not trigger "
+                                "shop_review_required again."
+                            )
+                        ),
+                    ),
+                ),
+                observation,
+                review,
+            )
+
+        proposal = await tools.dispatch_action(
+            call,
+            task,
+            observation,
+            before_commit=review_shop if owner is native.DecisionOwner.RUN else None,
+        )
         if isinstance(proposal, QueryToolResult):
-            return _reply(proposal)
+            return _reply(proposal, shop_reviewed_node=shop_reviewed_node)
         source = _SubmittedDecision(proposal)
         unit = await current.execution.run_unit(source, task)
         if source.feedback is not None:
-            return _reply(source.feedback)
+            effective_mode = (
+                GuidanceMode.NONE
+                if isinstance(source.feedback.outcome, (Rejected, Failed))
+                else guidance_mode
+            )
+            return await self._reply_with_guidance(
+                current, source.feedback, tool_role=tool_role, guidance_mode=effective_mode
+            )
         if isinstance(unit, RouteChanged):
-            return reject(
-                ReasonCode.REFERENCE_EXPIRED, "The current decision changed.", unit.observation
+            return _reply(
+                _refusal(
+                    ReasonCode.REFERENCE_EXPIRED,
+                    "The current decision changed.",
+                    unit.observation,
+                )
             )
         if isinstance(unit, UnitRejected):
-            return reject(unit.reason.code, unit.reason.message, await current.execution.observe())
+            return _reply(
+                _refusal(
+                    unit.reason.code,
+                    unit.reason.message,
+                    await current.execution.observe(),
+                )
+            )
         raise GameReadError("The action could not be admitted.")
 
     def _write_problem(
@@ -363,9 +651,23 @@ class ExternalBackend:
         return self._write_problem(status, observation)
 
 
-def _reply(result: QueryToolResult | ActionToolResult) -> ExternalReply:
+def _reply(
+    result: QueryToolResult | ActionToolResult,
+    *,
+    guidance: tuple[ExternalGuidance, ...] | MISSING = MISSING,
+    shop_reviewed_node: native.Location | None = None,
+) -> ExternalReply:
+    terminal_observation = (
+        result.observation
+        if result.observation is not None
+        and result.observation.state.phase is native.Phase.TERMINAL
+        else None
+    )
     return ExternalReply(
-        render(result), result.observation.location if result.observation else None
+        render(result, guidance=guidance),
+        result.observation.location if result.observation else None,
+        shop_reviewed_node=shop_reviewed_node,
+        terminal_observation=terminal_observation,
     )
 
 

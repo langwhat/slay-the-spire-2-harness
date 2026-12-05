@@ -4,6 +4,8 @@ using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Nodes.RestSite;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
 using Sts2Mod.Core.Identity;
 using Sts2Mod.Execution;
@@ -68,6 +70,130 @@ public sealed class ShopAndRestSiteLifecycleTests
             BindingFlags.Instance | BindingFlags.NonPublic);
         Assert.NotNull(syncInventories);
         Assert.True(typeof(IReadOnlyList<MerchantInventory>).IsAssignableFrom(syncInventories.FieldType));
+    }
+
+    [Theory]
+    [InlineData(false, false, false, false, false, false)]
+    [InlineData(false, true, false, false, false, true)]
+    [InlineData(false, false, true, false, false, true)]
+    [InlineData(false, false, false, true, false, true)]
+    [InlineData(false, false, false, false, true, true)]
+    [InlineData(true, true, true, true, true, false)]
+    [InlineData(true, false, false, true, true, false)]
+    public void RestSiteInputProbe_IsRestSiteSettlingCore_RespectsAsyncTasksExecutingOptionsAndOverlays(
+        bool hasNonMapOverlayOrSelection,
+        bool roomExiting,
+        bool hasIncompleteAfterSelectingTask,
+        bool hasExecutingOption,
+        bool hasMissingOrDisabledEnabledOption,
+        bool expected)
+    {
+        Assert.Equal(
+            expected,
+            RestSiteInputProbe.IsRestSiteSettlingCore(
+                hasNonMapOverlayOrSelection,
+                roomExiting,
+                hasIncompleteAfterSelectingTask,
+                hasExecutingOption,
+                hasMissingOrDisabledEnabledOption));
+    }
+
+    [Theory]
+    [InlineData(false, false, false, false, false)]
+    [InlineData(true, false, false, false, true)]
+    [InlineData(false, true, false, false, true)]
+    [InlineData(false, false, true, false, true)]
+    [InlineData(false, false, false, true, true)]
+    [InlineData(true, true, true, true, true)]
+    public void RestSiteInputProbe_IsMapTravelBlockedCore_BlocksTravelDuringAnyRestSiteWork(
+        bool roomExiting,
+        bool hasIncompleteAfterSelectingTask,
+        bool hasExecutingOption,
+        bool hasMissingOrDisabledEnabledOption,
+        bool expected)
+    {
+        // Map travel stays blocked during MiniatureTent fade-in or 2nd-option execution
+        // even if a non-map overlay (e.g., Dream Catcher / Tiny Mailbox reward) is under the map.
+        Assert.Equal(
+            expected,
+            RestSiteInputProbe.IsMapTravelBlockedCore(
+                roomExiting,
+                hasIncompleteAfterSelectingTask,
+                hasExecutingOption,
+                hasMissingOrDisabledEnabledOption));
+    }
+
+    [Fact]
+    public void RestSiteInputProbe_AreEnabledOptionsReadyCore_HandlesMiniatureTentAndDisabledOptions()
+    {
+        // All remaining enabled options have live, visible, enabled buttons -> ready.
+        Assert.True(RestSiteInputProbe.AreEnabledOptionsReadyCore([
+            (OptionEnabled: true, HasLiveButton: true, ButtonEnabled: true, ButtonVisible: true),
+            (OptionEnabled: true, HasLiveButton: true, ButtonEnabled: true, ButtonVisible: true),
+        ]));
+
+        // MiniatureTent race: remaining enabled SMITH button is still disabled during post-select VFX -> not ready.
+        Assert.False(RestSiteInputProbe.AreEnabledOptionsReadyCore([
+            (OptionEnabled: true, HasLiveButton: true, ButtonEnabled: false, ButtonVisible: true),
+        ]));
+
+        // Remaining enabled option missing a live button or hidden -> not ready.
+        Assert.False(RestSiteInputProbe.AreEnabledOptionsReadyCore([
+            (OptionEnabled: true, HasLiveButton: false, ButtonEnabled: false, ButtonVisible: false),
+        ]));
+        Assert.False(RestSiteInputProbe.AreEnabledOptionsReadyCore([
+            (OptionEnabled: true, HasLiveButton: true, ButtonEnabled: true, ButtonVisible: false),
+        ]));
+
+        // Genuinely disabled remaining option (e.g., Smith with 0 upgradable cards) must NOT deadlock.
+        Assert.True(RestSiteInputProbe.AreEnabledOptionsReadyCore([
+            (OptionEnabled: false, HasLiveButton: true, ButtonEnabled: false, ButtonVisible: true),
+        ]));
+
+        // Empty options list (all options used) -> ready.
+        Assert.True(RestSiteInputProbe.AreEnabledOptionsReadyCore([]));
+    }
+
+    [Fact]
+    public void RestSiteInputProbe_NativeSettlementMembers_ExistWithExpectedTypes()
+    {
+        var afterSelecting = typeof(NRestSiteRoom).GetMethod(
+            "AfterSelectingOptionAsync",
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            [typeof(RestSiteOption)]);
+        Assert.NotNull(afterSelecting);
+        Assert.Equal(typeof(Task), afterSelecting.ReturnType);
+
+        var roomExiting = typeof(NRestSiteRoom).GetField(
+            "_roomExiting",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(roomExiting);
+        Assert.Equal(typeof(bool), roomExiting.FieldType);
+
+        var choicesContainer = typeof(NRestSiteRoom).GetField(
+            "_choicesContainer",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(choicesContainer);
+        Assert.Equal(typeof(Godot.Control), choicesContainer.FieldType);
+
+        var selectOption = typeof(NRestSiteButton).GetMethod(
+            "SelectOption",
+            BindingFlags.Instance | BindingFlags.NonPublic,
+            [typeof(RestSiteOption)]);
+        Assert.NotNull(selectOption);
+        Assert.Equal(typeof(Task), selectOption.ReturnType);
+
+        var executingOption = typeof(NRestSiteButton).GetField(
+            "_executingOption",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(executingOption);
+        Assert.Equal(typeof(bool), executingOption.FieldType);
+
+        var buttonOption = typeof(NRestSiteButton).GetField(
+            "_option",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(buttonOption);
+        Assert.Equal(typeof(RestSiteOption), buttonOption.FieldType);
     }
 
     [Fact]

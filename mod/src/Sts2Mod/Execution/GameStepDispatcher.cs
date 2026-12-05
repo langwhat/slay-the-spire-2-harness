@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Entities.Rewards;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions;
@@ -28,6 +29,7 @@ using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Nodes.Screens.Shops;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using Sts2Mod.Core.Control;
 using Sts2Mod.Core.Developer;
@@ -517,11 +519,36 @@ internal sealed class GameStepDispatcher
             return null;
         }
 
-        if (button is NMapPoint mapPoint
-            && (NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true }
-                || mapPoint.State != MapPointState.Travelable))
+        if (NRestSiteRoom.Instance is { } restRoom
+            && GodotObject.IsInstanceValid(restRoom)
+            && (button is NRestSiteButton || ReferenceEquals(button, restRoom.ProceedButton))
+            && RestSiteInputProbe.IsRestSiteSettling(RunManager.Instance.DebugOnlyGetState()))
         {
-            return StepGateway.Reject(request, StepErrorCode.ActionUnavailable, "The native map point is no longer travelable.");
+            return StepGateway.Reject(request, StepErrorCode.ActionUnavailable, "The native rest site is still settling.");
+        }
+
+        if (button is NRestSiteButton restCheck)
+        {
+            var expectedOption = binding.Subject as RestSiteOption;
+            if (NRestSiteRoom.Instance is not { } currentRestRoom
+                || !GodotObject.IsInstanceValid(currentRestRoom)
+                || (expectedOption is not null && !ReferenceEquals(restCheck.Option, expectedOption))
+                || !restCheck.Option.IsEnabled
+                || !currentRestRoom.Options.Any(candidate => ReferenceEquals(candidate, restCheck.Option)))
+            {
+                return StepGateway.Reject(request, StepErrorCode.ActionUnavailable, "The native rest site option is no longer available.");
+            }
+        }
+
+        if (button is NMapPoint mapPoint)
+        {
+            if (RestSiteInputProbe.IsMapTravelBlocked(RunManager.Instance.DebugOnlyGetState()))
+                return StepGateway.Reject(request, StepErrorCode.ActionUnavailable, "The native rest site is still settling.");
+            if (NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true }
+                || mapPoint.State != MapPointState.Travelable)
+            {
+                return StepGateway.Reject(request, StepErrorCode.ActionUnavailable, "The native map point is no longer travelable.");
+            }
         }
 
         TrackInteractionAcceptance(request, button);
@@ -544,29 +571,63 @@ internal sealed class GameStepDispatcher
             case NMapPoint:
                 throw new InvalidOperationException("The native map point is no longer travelable.");
             case NRestSiteButton rest:
+            {
+                var expectedRoom = NRestSiteRoom.Instance;
+                var expectedOption = binding.Subject as RestSiteOption ?? rest.Option;
                 return PresentFocusAndSubmit(
                     request,
                     rest,
-                    () => IsControlUsable(rest),
+                    () => IsControlUsable(rest)
+                          && expectedRoom is not null
+                          && GodotObject.IsInstanceValid(expectedRoom)
+                          && ReferenceEquals(NRestSiteRoom.Instance, expectedRoom)
+                          && RunManager.Instance.DebugOnlyGetState() is { CurrentRoom: RestSiteRoom } currentRun
+                          && !RestSiteInputProbe.IsRestSiteSettling(currentRun)
+                          && NMapScreen.Instance is not { IsOpen: true }
+                          && !RestSiteInputProbe.HasNonMapOverlayOrSelection()
+                          && ReferenceEquals(rest.Option, expectedOption)
+                          && expectedOption is { IsEnabled: true }
+                          && expectedRoom.Options.Any(candidate => ReferenceEquals(candidate, expectedOption)),
                     focusSeconds: 0.22,
                     () => rest.Call(NRestSiteButton.MethodName.OnRelease),
                     trackGatewayTask: false);
+            }
             case NRewardButton reward:
+            {
+                var expectedRewards = NOverlayStack.Instance?.Peek() as NRewardsScreen;
+                var expectedReward = reward.Reward;
                 return PresentFocusAndSubmit(
                     request,
                     reward,
-                    () => IsControlUsable(reward),
+                    () => IsControlUsable(reward)
+                          && expectedRewards is not null
+                          && ReferenceEquals(NOverlayStack.Instance?.Peek(), expectedRewards)
+                          && NMapScreen.Instance is not { IsOpen: true }
+                          && CardSelectionInterceptor.GetPending() is null
+                          && ReferenceEquals(reward.Reward, expectedReward),
                     focusSeconds: 0.16,
                     () => reward.Call(NRewardButton.MethodName.OnRelease),
                     trackGatewayTask: false);
+            }
             case NEventOptionButton option:
+            {
+                var expectedEventRoom = NEventRoom.Instance;
+                var expectedEventOption = option.Option;
                 return PresentFocusAndSubmit(
                     request,
                     option,
-                    () => IsControlUsable(option) && !option.Option.WasChosen,
+                    () => IsControlUsable(option)
+                          && expectedEventRoom is not null
+                          && GodotObject.IsInstanceValid(expectedEventRoom)
+                          && ReferenceEquals(NEventRoom.Instance, expectedEventRoom)
+                          && NMapScreen.Instance is not { IsOpen: true }
+                          && !RestSiteInputProbe.HasNonMapOverlayOrSelection()
+                          && ReferenceEquals(option.Option, expectedEventOption)
+                          && !expectedEventOption.WasChosen,
                     focusSeconds: 0.22,
                     option.ForceClick,
                     trackGatewayTask: false);
+            }
             case NMerchantButton merchant:
                 _touched = true;
                 merchant.EmitSignal(NMerchantButton.SignalName.MerchantOpened, merchant);
@@ -786,7 +847,7 @@ internal sealed class GameStepDispatcher
                 && ancientLayout is not null
                 && GodotObject.IsInstanceValid(ancientLayout)
                 && ReadAncientDialogueLine(ancientLayout) != ancientLine)
-            || (!mapWasOpen && NMapScreen.Instance?.IsOpen == true)
+            || (NMapScreen.Instance?.IsOpen == true) != mapWasOpen
             || (merchant is not null && GodotObject.IsInstanceValid(merchant) && merchant.IsOpen != shopWasOpen));
     }
 

@@ -140,7 +140,7 @@ Run your launcher with the exact same CLI arguments as `sts2`:
 uv run python my-guides/play_with_guides.py start
 ```
 
-> **Note:** `EntryMaterials` requires built-in driving (`STS2_DRIVER=builtin`). Passing `materials` with `STS2_DRIVER=external` raises a configuration error.
+> **Note:** `EntryMaterials` works with both built-in driving (`STS2_DRIVER=builtin`) and external driving (`STS2_DRIVER=external`). In external mode, configured documents are served through the skill/knowledge tools and attached as `guidance` on state reads and completed actions (configurable via the `?guidance=` query parameter).
 
 ## Authoring tips
 

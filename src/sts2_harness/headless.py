@@ -2,9 +2,11 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import platform
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -544,7 +546,23 @@ class OwnedHeadlessInstance:
                             stdout=asyncio.subprocess.PIPE,
                             stderr=asyncio.subprocess.PIPE,
                         )
-                        stdout, _ = await self._await_with_stop(listener.communicate())
+                        try:
+                            stdout, _ = await self._await_with_stop(listener.communicate())
+                        finally:
+                            if listener.returncode is None:
+                                with suppress(ProcessLookupError):
+                                    listener.terminate()
+                                try:
+                                    await asyncio.wait_for(listener.wait(), timeout=2.0)
+                                except TimeoutError:
+                                    with suppress(ProcessLookupError):
+                                        listener.kill()
+                                    with suppress(TimeoutError):
+                                        await asyncio.wait_for(listener.wait(), timeout=2.0)
+                                except asyncio.CancelledError:
+                                    with suppress(ProcessLookupError):
+                                        listener.kill()
+                                    raise
                         owners = {int(value) for value in stdout.split()}
                         if owners and owners != {self.process.pid}:
                             raise _PortCollision()
@@ -738,6 +756,18 @@ class OwnedHeadlessInstance:
         if cancellation is not None:
             raise cancellation
 
+    async def _wait_process_group_gone(self, pgid: int, deadline: float) -> bool:
+        loop = asyncio.get_running_loop()
+        while True:
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return True
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return False
+            await asyncio.sleep(min(0.05, remaining))
+
     async def _reap_child(self) -> None:
         if self._exit_unconfirmed:
             raise HeadlessError("The owned native process exit could not be confirmed.")
@@ -747,13 +777,37 @@ class OwnedHeadlessInstance:
         if process is None:
             return
         exited = asyncio.create_task(process.wait())
-        if process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.terminate()
-            await asyncio.wait((exited,), timeout=_TERMINATE_TIMEOUT_SECONDS)
-        if not exited.done() and process.returncode is None:
-            with suppress(ProcessLookupError):
-                process.kill()
+        loop = asyncio.get_running_loop()
+        killpg_supported = True
+        group_gone = False
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            group_gone = True
+        except OSError:
+            killpg_supported = False
+            if process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+        if not group_gone:
+            terminate_deadline = loop.time() + _TERMINATE_TIMEOUT_SECONDS
+            if not exited.done():
+                await asyncio.wait((exited,), timeout=max(0.0, terminate_deadline - loop.time()))
+            if killpg_supported and exited.done():
+                group_gone = await self._wait_process_group_gone(process.pid, terminate_deadline)
+        if not exited.done() or (killpg_supported and not group_gone):
+            if killpg_supported:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    group_gone = True
+                except OSError:
+                    if process.returncode is None:
+                        with suppress(ProcessLookupError):
+                            process.kill()
+            elif process.returncode is None:
+                with suppress(ProcessLookupError):
+                    process.kill()
         if not exited.done():
             await asyncio.wait((exited,), timeout=_CLEANUP_TIMEOUT_SECONDS)
         if not exited.done():
@@ -761,6 +815,8 @@ class OwnedHeadlessInstance:
             self._exit_unconfirmed = True
             raise HeadlessError("The owned native process exit could not be confirmed.")
         exited.result()
+        if killpg_supported and not group_gone:
+            await self._wait_process_group_gone(process.pid, loop.time() + _CLEANUP_TIMEOUT_SECONDS)
         drains = self._drains
         captures = self._captures
         output_tasks = (*drains, *captures)
@@ -836,16 +892,20 @@ async def run_headless(
     session_factory: SessionFactory | None = None,
     materials: EntryMaterials | None = None,
     user_input: UserInputSource | None = None,
+    tool_port: int = 17878,
 ) -> RunEnded | None:
-    if configuration.driver is not Driver.BUILTIN or configuration.model is None:
-        raise ConfigurationError(
-            "Headless startup requires builtin driving and a configured model."
-        )
-    model = configuration.model
-    try:
-        Llm.validate_configuration(model)
-    except ModelUnavailable as error:
-        raise ConfigurationError(str(error)) from None
+    if configuration.driver is Driver.BUILTIN:
+        if configuration.model is None:
+            raise ConfigurationError(
+                "Headless startup requires builtin driving and a configured model."
+            )
+        model = configuration.model
+        try:
+            Llm.validate_configuration(model)
+        except ModelUnavailable as error:
+            raise ConfigurationError(str(error)) from None
+    elif not 0 <= tool_port <= 65535:
+        raise ConfigurationError("The tool port must be between 0 and 65535.")
     if stop_requested.is_set():
         return None
     try:
@@ -889,6 +949,76 @@ async def run_headless(
             except BaseException:
                 diagnostics.lifecycle(Lifecycle.FAILED)
                 raise
+            if configuration.driver is Driver.EXTERNAL:
+                from sts2_harness.external_http import serve_external
+
+                child_exited = False
+
+                async def watch_external_child() -> None:
+                    nonlocal child_exited
+                    assert instance.process is not None
+                    await instance.process.wait()
+                    child_exited = True
+                    stop_requested.set()
+
+                ready_path = instance.directory / "external-ready.json"
+
+                def write_ready(bound_port: int) -> None:
+                    assert instance.process is not None
+                    payload = {
+                        "tool_url": f"http://127.0.0.1:{bound_port}",
+                        "tool_port": bound_port,
+                        "mod_port": instance.port,
+                        "backend_pid": os.getpid(),
+                        "game_pid": instance.process.pid,
+                        "run_id": instance.opening.location.run_id,
+                        "seed": instance.receipt.seed,
+                        "character": options.recipe.character.value,
+                        "ascension": options.recipe.ascension,
+                        "instance_dir": str(instance.directory),
+                        "presentation": options.presentation.value,
+                    }
+                    ready_text = json.dumps(payload, ensure_ascii=False)
+                    tmp_path = instance.directory / "external-ready.json.tmp"
+                    tmp_path.write_text(ready_text + "\n", encoding="utf-8")
+                    os.replace(tmp_path, ready_path)
+                    print(ready_text, flush=True)
+
+                monitor = asyncio.create_task(watch_external_child())
+                try:
+                    diagnostics.lifecycle(Lifecycle.RUNNING)
+                    ended = await serve_external(
+                        ModClient(f"http://127.0.0.1:{instance.port}"),
+                        tool_port=tool_port,
+                        diagnostics=diagnostics,
+                        stop_requested=stop_requested,
+                        materials=materials,
+                        auto_pause=False,
+                        display_reasons=True,
+                        default_ascension=options.recipe.ascension,
+                        on_listening=write_ready,
+                        stop_on_terminal=True,
+                    )
+                    if ended is not None:
+                        diagnostics.lifecycle(Lifecycle.TERMINAL)
+                        return ended
+                    if child_exited or instance.process.returncode is not None:
+                        raise HeadlessError(
+                            "The owned game exited before the external session stopped."
+                        )
+                    diagnostics.lifecycle(Lifecycle.STOPPED)
+                    return None
+                except BaseException:
+                    diagnostics.lifecycle(Lifecycle.FAILED)
+                    raise
+                finally:
+                    with suppress(FileNotFoundError):
+                        ready_path.unlink()
+                    monitor.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await monitor
+            assert configuration.model is not None
+            model = configuration.model
             run_id = instance.opening.location.run_id
             assert run_id is not None
             manifest = Manifest(

@@ -504,6 +504,7 @@ class EndTurnPreview(WireModel):
     retained_block: Annotated[int, Field(ge=0)]
     lethal: bool | None
     uncertain_factors: tuple[Nonempty, ...]
+    next_turn_start_self_damage: Annotated[int, Field(ge=0)] | MISSING = MISSING
 
 
 class TurnActivity(WireModel):
@@ -614,6 +615,7 @@ class CardEntry(WireModel):
     is_sly_this_turn: bool | None | MISSING = MISSING
     playable: bool | None | MISSING = MISSING
     needs_target: bool | None | MISSING = MISSING
+    blocked_by_no_retrieved_arrow: bool | None | MISSING = MISSING
     previews: tuple[TargetPreview, ...] | MISSING = MISSING
 
 

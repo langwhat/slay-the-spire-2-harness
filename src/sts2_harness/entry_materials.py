@@ -18,6 +18,7 @@ from sts2_harness.knowledge import (
     Documents,
     DocumentView,
     MaterialRole,
+    RoleScopedLookup,
     SkillRead,
     SubjectId,
     UnknownDocument,
@@ -212,7 +213,11 @@ async def entry_materials(
         elif isinstance(observation.state, native.CombatState):
             subjects.extend(combat_subjects(observation, native.DecisionOwner.COMBAT))
         unique = {(subject.category, subject.definition_id): subject for subject in subjects}
-        matches = await documents.lookup(tuple(unique.values()))
+        unique_subjects = tuple(unique.values())
+        if isinstance(documents, RoleScopedLookup):
+            matches = await documents.lookup_for_role(unique_subjects, role)
+        else:
+            matches = await documents.lookup(unique_subjects)
         matches = tuple(document for document in matches if role in document.auto_roles)
         if document_order is not None:
             for identity in (*selected, *(document.id for document in matches)):

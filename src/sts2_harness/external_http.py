@@ -2,7 +2,7 @@
 
 import asyncio
 import socket
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from importlib.resources import files
 
@@ -14,9 +14,12 @@ from starlette.routing import Route
 from starlette.types import Message, Receive, Scope, Send
 
 from sts2_harness.client import ModClient
+from sts2_harness.client import models as native
 from sts2_harness.config import Configuration, ConfigurationError, validate_mod_url
 from sts2_harness.diagnostics import Diagnostics, Lifecycle
-from sts2_harness.external import ExternalBackend, ExternalReply, reject
+from sts2_harness.entry_materials import EntryMaterials
+from sts2_harness.external import ExternalBackend, ExternalReply, GuidanceMode, reject
+from sts2_harness.game import RunEnded, RunEndReason
 from sts2_harness.interactive import InteractiveOptions
 from sts2_harness.results import ReasonCode, SemanticValue
 from sts2_harness.tools import ToolName
@@ -38,14 +41,18 @@ class _ReplyResponse(Response):
         backend: ExternalBackend,
         reply: ExternalReply,
         disconnected: asyncio.Future[Message],
+        active_task: asyncio.Task[ExternalReply] | None = None,
     ) -> None:
         super().__init__(reply.result.to_json(), media_type="application/json")
         self._backend = backend
         self._reply = reply
         self._disconnected = disconnected
+        self._active_task = active_task
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
+            # Let a pending pre-send disconnect settle before ASGI send (which may no-op).
+            await asyncio.sleep(0)
             await super().__call__(scope, receive, send)
             # ASGI send establishes exposure, not proof that the caller received it.
             if not self._disconnected.done():
@@ -53,6 +60,21 @@ class _ReplyResponse(Response):
         finally:
             self._disconnected.cancel()
             await asyncio.gather(self._disconnected, return_exceptions=True)
+            if self._active_task is not None:
+                self._backend.finish_response(self._active_task, self._reply)
+
+
+def _parse_guidance_mode(raw: str | None) -> GuidanceMode | None:
+    if raw is None:
+        return GuidanceMode.ALL
+    normalized = raw.lower()
+    if normalized in ("1", "true", "yes", "on", "all"):
+        return GuidanceMode.ALL
+    if normalized == "same_role":
+        return GuidanceMode.SAME_ROLE
+    if normalized in ("0", "false", "no", "off", "none"):
+        return GuidanceMode.NONE
+    return None
 
 
 def create_app(backend: ExternalBackend) -> Starlette:
@@ -96,14 +118,33 @@ def create_app(backend: ExternalBackend) -> Starlette:
                 status_code=400,
                 media_type="application/json",
             )
+        guidance_mode = _parse_guidance_mode(request.query_params.get("guidance"))
+        if guidance_mode is None:
+            return Response(
+                reject(
+                    ReasonCode.INVALID_ARGUMENTS, "Invalid guidance query parameter."
+                ).result.to_json(),
+                status_code=400,
+                media_type="application/json",
+            )
         disconnected = asyncio.ensure_future(request.receive())
+        accepted: asyncio.Task[ExternalReply] | ExternalReply | None = None
         try:
-            accepted = backend.accept(name, arguments)
+            accepted = backend.accept(
+                name, arguments, guidance_mode=guidance_mode, hold_until_exposed=True
+            )
             reply = (
                 await asyncio.shield(accepted) if isinstance(accepted, asyncio.Task) else accepted
             )
-            return _ReplyResponse(backend, reply, disconnected)
+            return _ReplyResponse(
+                backend,
+                reply,
+                disconnected,
+                active_task=accepted if isinstance(accepted, asyncio.Task) else None,
+            )
         except BaseException:
+            if isinstance(accepted, asyncio.Task):
+                backend.detach_response(accepted)
             disconnected.cancel()
             await asyncio.gather(disconnected, return_exceptions=True)
             raise
@@ -116,74 +157,142 @@ def create_app(backend: ExternalBackend) -> Starlette:
     )
 
 
+_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 5
+
+
+async def serve_external(
+    client: ModClient,
+    *,
+    tool_port: int,
+    diagnostics: Diagnostics,
+    stop_requested: asyncio.Event,
+    materials: EntryMaterials | None = None,
+    auto_pause: bool = True,
+    display_reasons: bool = True,
+    default_ascension: int | None = None,
+    on_listening: Callable[[int], None] | None = None,
+    stop_on_terminal: bool = False,
+    graceful_shutdown_timeout: int | None = _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+) -> RunEnded | None:
+    if not 0 <= tool_port <= 65535:
+        raise ConfigurationError("The tool port must be between 0 and 65535.")
+    try:
+        listener = socket.create_server(("127.0.0.1", tool_port))
+    except OSError:
+        raise ConfigurationError("The tool port could not be opened.") from None
+    with listener:
+        bound_port = int(listener.getsockname()[1])
+        shutdown = asyncio.Event()
+        terminal_ended: RunEnded | None = None
+        backend_box: list[ExternalBackend] = []
+
+        def handle_terminal(observation: native.Observation | None) -> None:
+            nonlocal terminal_ended
+            if not stop_on_terminal:
+                return
+            if terminal_ended is None:
+                terminal_ended = RunEnded(RunEndReason.TERMINAL, observation)
+            if backend_box:
+                backend_box[0].stop_accepting()
+            shutdown.set()
+
+        async with ExternalBackend(
+            client,
+            diagnostics=diagnostics,
+            display_reasons=display_reasons,
+            materials=materials,
+            auto_pause=auto_pause,
+            default_ascension=default_ascension,
+            on_terminal=handle_terminal if stop_on_terminal else None,
+        ) as backend:
+            backend_box.append(backend)
+            server = LocalServer(
+                uvicorn.Config(
+                    create_app(backend),
+                    host="127.0.0.1",
+                    port=bound_port,
+                    workers=1,
+                    proxy_headers=False,
+                    access_log=False,
+                    log_config=None,
+                    timeout_graceful_shutdown=graceful_shutdown_timeout,
+                    lifespan="off",
+                )
+            )
+            monitor = asyncio.create_task(backend.maintain())
+
+            async def forward_stop() -> None:
+                await stop_requested.wait()
+                shutdown.set()
+
+            async def stop() -> None:
+                await shutdown.wait()
+                backend.stop_accepting()
+                diagnostics.lifecycle(Lifecycle.STOPPING)
+                server.should_exit = True
+
+            forwarding = asyncio.create_task(forward_stop())
+            stopping = asyncio.create_task(stop())
+            serving = asyncio.create_task(server.serve(sockets=[listener]))
+            try:
+                if on_listening is not None:
+                    while (
+                        not server.started
+                        and not serving.done()
+                        and not shutdown.is_set()
+                        and not stop_requested.is_set()
+                    ):
+                        await asyncio.sleep(0.01)
+                    if server.started and not shutdown.is_set() and not stop_requested.is_set():
+                        on_listening(bound_port)
+                done, _ = await asyncio.wait(
+                    (serving, monitor, stopping), return_when=asyncio.FIRST_COMPLETED
+                )
+                if monitor in done:
+                    await monitor
+                if serving in done:
+                    await serving
+            finally:
+                server.should_exit = True
+                backend.stop_accepting()
+                monitor.cancel()
+                forwarding.cancel()
+                stopping.cancel()
+                await asyncio.gather(monitor, forwarding, stopping, return_exceptions=True)
+                await serving
+        return terminal_ended
+
+
 async def run_external(
     options: InteractiveOptions,
     configuration: Configuration,
     *,
     tool_port: int,
     stop_requested: asyncio.Event,
+    materials: EntryMaterials | None = None,
 ) -> None:
-    if not 1 <= tool_port <= 65535:
-        raise ConfigurationError("The tool port must be between 1 and 65535.")
+    if not 0 <= tool_port <= 65535:
+        raise ConfigurationError("The tool port must be between 0 and 65535.")
     mod_port = validate_mod_url(options.mod_url)
+    diagnostics = Diagnostics(
+        None,
+        directory=options.output_directory.resolve(),
+        control_endpoint=options.mod_url.rstrip("/") + "/control",
+    )
+    diagnostics.configured(configuration, mod_port)
     try:
-        listener = socket.create_server(("127.0.0.1", tool_port))
-    except OSError:
-        raise ConfigurationError("The tool port could not be opened.") from None
-    with listener:
-        diagnostics = Diagnostics(
-            None,
-            directory=options.output_directory.resolve(),
-            control_endpoint=options.mod_url.rstrip("/") + "/control",
+        await serve_external(
+            ModClient(options.mod_url),
+            tool_port=tool_port,
+            diagnostics=diagnostics,
+            stop_requested=stop_requested,
+            materials=materials,
+            auto_pause=True,
+            display_reasons=True,
         )
-        diagnostics.configured(configuration, mod_port)
-        try:
-            async with ExternalBackend(
-                ModClient(options.mod_url),
-                diagnostics=diagnostics,
-                display_reasons=True,
-            ) as backend:
-                server = LocalServer(
-                    uvicorn.Config(
-                        create_app(backend),
-                        host="127.0.0.1",
-                        port=tool_port,
-                        workers=1,
-                        proxy_headers=False,
-                        access_log=False,
-                        log_config=None,
-                        timeout_graceful_shutdown=None,
-                        lifespan="off",
-                    )
-                )
-                monitor = asyncio.create_task(backend.maintain())
-
-                async def stop() -> None:
-                    await stop_requested.wait()
-                    backend.stop_accepting()
-                    diagnostics.lifecycle(Lifecycle.STOPPING)
-                    server.should_exit = True
-
-                stopping = asyncio.create_task(stop())
-                serving = asyncio.create_task(server.serve(sockets=[listener]))
-                try:
-                    done, _ = await asyncio.wait(
-                        (serving, monitor, stopping), return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if monitor in done:
-                        await monitor
-                    if serving in done:
-                        await serving
-                finally:
-                    server.should_exit = True
-                    backend.stop_accepting()
-                    monitor.cancel()
-                    stopping.cancel()
-                    await asyncio.gather(monitor, stopping, return_exceptions=True)
-                    await serving
-            diagnostics.lifecycle(Lifecycle.STOPPED)
-        finally:
-            diagnostics.close()
+        diagnostics.lifecycle(Lifecycle.STOPPED)
+    finally:
+        diagnostics.close()
 
 
 class LocalServer(uvicorn.Server):

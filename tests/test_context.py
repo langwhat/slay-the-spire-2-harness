@@ -1884,3 +1884,69 @@ def test_combat_context_emits_progress_boss_when_map_arrives_later() -> None:
         {"name": "女王", "definition_id": "ENCOUNTER.QUEEN_BOSS"},
         {"name": "实验体", "definition_id": "ENCOUNTER.TEST_SUBJECT_BOSS"},
     ]
+
+
+def test_combat_context_emits_and_clears_draw_summary() -> None:
+    base = Observation.model_validate_json(COMBAT)
+    assert isinstance(base.state, CombatState)
+    card_entry = base.objects["c1"]
+    assert isinstance(card_entry, CardEntry)
+    atk = card_entry.model_copy(update={"card_type": "attack"})
+    skl = card_entry.model_copy(
+        update={"definition_id": "CARD.TWO", "name": "防御", "card_type": "skill"}
+    )
+
+    small_objects = {**base.objects, "d1": atk, "d2": atk, "d3": skl}
+    small_obs = base.model_copy(
+        update={
+            "objects": small_objects,
+            "descriptions": {**base.descriptions, "d1": "a", "d2": "a", "d3": "s"},
+            "modifier_descriptions": {
+                **base.modifier_descriptions,
+                "d1": base.modifier_descriptions["c1"],
+                "d2": base.modifier_descriptions["c1"],
+                "d3": base.modifier_descriptions["c1"],
+            },
+            "state": base.state.model_copy(
+                update={"piles": base.state.piles.model_copy(update={"draw": ("d1", "d2", "d3")})}
+            ),
+        }
+    )
+    large_refs = tuple(f"dl{i}" for i in range(13))
+    large_obs = base.model_copy(
+        update={
+            "objects": {**base.objects, **{r: atk for r in large_refs}},
+            "descriptions": {**base.descriptions, **{r: "a" for r in large_refs}},
+            "modifier_descriptions": {
+                **base.modifier_descriptions,
+                **{r: base.modifier_descriptions["c1"] for r in large_refs},
+            },
+            "state": base.state.model_copy(
+                update={"piles": base.state.piles.model_copy(update={"draw": large_refs})}
+            ),
+        }
+    )
+    empty_obs = base.model_copy(
+        update={
+            "state": base.state.model_copy(
+                update={"piles": base.state.piles.model_copy(update={"draw": ()})}
+            )
+        }
+    )
+
+    ctx = Context(DecisionOwner.COMBAT)
+    ctx.append_task(CombatActInput(), small_obs)
+    first_obs = json.loads(ctx.model_input()[-1].text)["observation"]
+    assert first_obs["draw_summary"] == {"count": 3, "types": {"attack": 2, "skill": 1}}
+
+    ctx.append_task(CombatActInput(), large_obs)
+    second_obs = json.loads(ctx.model_input()[-1].text)["observation"]
+    assert second_obs["draw_summary"] is None
+
+    ctx.append_task(CombatActInput(), small_obs)
+    third_obs = json.loads(ctx.model_input()[-1].text)["observation"]
+    assert third_obs["draw_summary"] == {"count": 3, "types": {"attack": 2, "skill": 1}}
+
+    ctx.append_task(CombatActInput(), empty_obs)
+    fourth_obs = json.loads(ctx.model_input()[-1].text)["observation"]
+    assert fourth_obs["draw_summary"] is None
