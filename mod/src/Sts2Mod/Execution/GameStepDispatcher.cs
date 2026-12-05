@@ -53,6 +53,7 @@ internal sealed class GameStepDispatcher
     private readonly AgentControlState _control;
     private readonly StepGateway _gateway;
     private readonly MapInkPresenter _mapPresenter;
+    private readonly PileShowcasePresenter _pileShowcase;
     private readonly RewardOpenTracker _rewardOpen = new();
     private readonly RewardOpenQueue _rewardOpenQueue = new();
     private (StepRequest Request, Task Cue)? _visualPresentation;
@@ -73,12 +74,24 @@ internal sealed class GameStepDispatcher
     {
         _control = control;
         _gateway = new StepGateway(control, ObservationHub.GameInstanceId, inputAdmission);
-        _gateway.SetExternalInputBusyCheck(() => externalInputBusy() || _rewardOpen.IsBusy);
         _mapPresenter = new MapInkPresenter(_gateway);
+        _pileShowcase = new PileShowcasePresenter(
+            control,
+            isBusyExternal: () => externalInputBusy()
+                                  || _rewardOpen.IsBusy
+                                  || _gateway.HasPendingStep
+                                  || _gateway.Presentation is { Phase: PresentationPhase.Running or PresentationPhase.Verifying }
+                                  || _mapPresenter.IsBusy
+                                  || _visualPresentation is { Cue.IsCompleted: false }
+                                  || _confirmationScreen is not null
+                                  || _submittedChoice is not null);
+        _gateway.SetExternalInputBusyCheck(() => externalInputBusy() || _rewardOpen.IsBusy || _pileShowcase.IsBusy);
         RewardOpen = new RewardOpenTransport(SubmitRewardOpenAsync, SubmitRewardCloseAsync);
     }
 
     public MapPresentationTransport MapPresentation => _mapPresenter.Transport;
+
+    public PileShowcaseTransport PileShowcase => _pileShowcase.Transport;
 
     public RewardOpenTransport RewardOpen { get; }
 
@@ -96,10 +109,15 @@ internal sealed class GameStepDispatcher
 
     public void ClearOnRunReset()
     {
+        _pileShowcase.ResetForRunBoundary();
         _rewardOpen.Reset();
         DrainRewardOpenRequests();
         _gateway.ClearReceiptOnRunReset();
     }
+
+    public void OnRunBoundaryCleanup() => _pileShowcase.ResetForRunBoundary();
+
+    public void OnCombatEnded() => _pileShowcase.OnCombatEnded();
 
     public void Advance(long runInstanceId, MainMenuReadinessObservation menuReadiness)
     {
@@ -177,6 +195,7 @@ internal sealed class GameStepDispatcher
                     : null);
         _mapPresenter.Advance();
         ProcessRewardOpenRequests(location, readiness);
+        _pileShowcase.Advance(location, readiness);
 
         if (_selectionOrigin is { } selectionOrigin
             && _gateway.Status().Receipt is { } receipt

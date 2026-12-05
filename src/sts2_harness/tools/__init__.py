@@ -147,6 +147,7 @@ class ToolCatalog:
         notes_write_guard: Callable[[native.Observation | None], Awaitable[QueryToolResult | None]]
         | None = None,
         minimal: bool = False,
+        pile_showcase: bool = False,
         deck_stats: DeckStatistics | None = None,
         focused_deck: bool = False,
         fights: FightHistory | None = None,
@@ -156,6 +157,7 @@ class ToolCatalog:
             raise ValueError("Run tools require the run's notes owner.")
         self._notes_owner = notes
         self.minimal = minimal
+        self._pile_showcase = pile_showcase
         self.deck_stats = deck_stats
         self.fights = fights
         self._diagnostics = diagnostics
@@ -232,7 +234,12 @@ class ToolCatalog:
                 item.description,
                 item.parameters,
                 json.dumps(
-                    tool_schema(item.name, minimal=self.minimal, game_language=game_language),
+                    tool_schema(
+                        item.name,
+                        minimal=self.minimal,
+                        game_language=game_language,
+                        pile_showcase=self._pile_showcase,
+                    ),
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ),
@@ -330,7 +337,16 @@ class ToolCatalog:
                 steps.append(ActionStep(ActionKind.INTERACT, step.action))
             else:
                 steps.append(ActionStep(ActionKind.END_TURN))
-        proposal = ActionProposal(tuple(steps), None if query.reason is MISSING else query.reason)
+        pile_showcase = (
+            None
+            if query.show_pile is MISSING or not self._pile_showcase
+            else native.PileShowcase(pile=query.show_pile.pile, cards=query.show_pile.cards)
+        )
+        proposal = ActionProposal(
+            tuple(steps),
+            None if query.reason is MISSING else query.reason,
+            pile_showcase=pile_showcase,
+        )
         if before_commit is not None:
             blocked = await before_commit(proposal)
             if blocked is not None:

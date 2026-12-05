@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from sts2_harness.client import ClientUnavailable, DisplayResult, ModClient
+from sts2_harness.client import ClientUnavailable, DisplayResult, ModClient, PilePresentResult
 from sts2_harness.client import models as native
 from sts2_harness.deck import card_rewards
 from sts2_harness.diagnostics import Diagnostics, Event, EventKind
@@ -72,6 +72,12 @@ class QueuedDisplay:
 
 
 @dataclass(frozen=True, slots=True)
+class QueuedPileShowcase:
+    pile: native.ShowcasePile
+    cards: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class QueuedStep:
     batch_id: int
     shadow_before: native.Observation
@@ -79,6 +85,7 @@ class QueuedStep:
     step: native.NativeStep
     shadow_boundary: native.InputReadiness
     displays_before: tuple[QueuedDisplay, ...] = ()
+    pile_showcases_before: tuple[QueuedPileShowcase, ...] = ()
     journal_sequence: int | None = None
 
 
@@ -286,6 +293,7 @@ class ShadowAheadGame:
         self._shadow_preview_task: asyncio.Task[tuple[native.RouteKey, str] | None] | None = None
 
         self._pending_displays: list[QueuedDisplay] = []
+        self._pending_pile_showcases: list[QueuedPileShowcase] = []
         self._active_batch_id: int = 0
         self._gui_completed_batch_id: int = 0
         self._settled_in_current_batch: bool = False
@@ -489,6 +497,24 @@ class ShadowAheadGame:
             return await self._gui_client.display(reason)
         self._pending_displays.append(QueuedDisplay(reason))
         return native.DisplayReply(status=native.DisplayStatus.SHOWN)
+
+    async def present_pile_for_viewer(
+        self,
+        route: native.RouteKey,
+        pile: native.ShowcasePile,
+        cards: tuple[str, ...],
+    ) -> PilePresentResult:
+        """SessionDependencies.present_pile hook; delays showcase until GUI plays the step."""
+        if self._mode is MirrorMode.DIRECT_GUI:
+            if self._last_admitted_in_shadow:
+                return native.PilePresentReply(
+                    status=native.PilePresentStatus.SKIPPED, shown_cards=0
+                )
+            return await self._gui_client.present_pile(route, pile, cards)
+        self._pending_pile_showcases.append(QueuedPileShowcase(pile=pile, cards=cards))
+        return native.PilePresentReply(
+            status=native.PilePresentStatus.SHOWN, shown_cards=len(cards)
+        )
 
     async def present(
         self, route: native.RouteKey, edges: tuple[native.PresentationEdge, ...]
@@ -1050,6 +1076,8 @@ class ShadowAheadGame:
             shadow_after = await self._read_shadow_observation()
             displays = tuple(self._pending_displays)
             self._pending_displays.clear()
+            pile_showcases = tuple(self._pending_pile_showcases)
+            self._pending_pile_showcases.clear()
             batch_id = self._active_batch_id if self._active_batch_id > 0 else 1
             if self._active_batch_id == 0:
                 self._active_batch_id = 1
@@ -1063,6 +1091,7 @@ class ShadowAheadGame:
                 step=step,
                 shadow_boundary=boundary,
                 displays_before=displays,
+                pile_showcases_before=pile_showcases,
                 journal_sequence=journal_sequence,
             )
             await self._enqueue_mirror_item(queued_step)
@@ -1091,6 +1120,8 @@ class ShadowAheadGame:
                     )
                 self._synthetic_counter += 1
                 return _rejected_route_changed(route, caller_step, self._synthetic_counter)
+        else:
+            self._pending_pile_showcases.clear()
         return self._virtualize_settlement(reply, caller_step=caller_step)
 
     async def pause_until_resumed(self, reason: Reason | None) -> GameReply[Resumed]:
@@ -1354,6 +1385,7 @@ class ShadowAheadGame:
             self._pending_items.clear()
             self._active_item = None
             self._pending_displays.clear()
+            self._pending_pile_showcases.clear()
             self._active_batch_id = 0
             self._gui_completed_batch_id = 0
             self._settled_in_current_batch = False
@@ -1616,6 +1648,24 @@ class ShadowAheadGame:
             for cue in item.displays_before:
                 with suppress(ClientUnavailable):
                     await self._gui_client.display(cue.text)
+            loc = gui_obs.location
+            if (
+                item.pile_showcases_before
+                and loc.run_id is not None
+                and loc.node_id is not None
+                and loc.owner is not None
+            ):
+                gui_route = native.RouteKey(
+                    game_instance_id=loc.game_instance_id,
+                    run_id=loc.run_id,
+                    node_id=loc.node_id,
+                    owner=loc.owner,
+                )
+                for showcase in item.pile_showcases_before:
+                    with suppress(ClientUnavailable):
+                        await self._gui_client.present_pile(
+                            gui_route, showcase.pile, showcase.cards
+                        )
             return False
 
         allow_unloaded = self._allow_unloaded_for(item.shadow_before)
@@ -1655,6 +1705,9 @@ class ShadowAheadGame:
             node_id=loc.node_id,
             owner=loc.owner,
         )
+        for showcase in item.pile_showcases_before:
+            with suppress(ClientUnavailable):
+                await self._gui_client.present_pile(gui_route, showcase.pile, showcase.cards)
 
         reply = await self._mirror_gui.settle(gui_route, gui_step)
         if isinstance(reply.outcome, LifetimeEnded):
@@ -2171,6 +2224,7 @@ class ShadowAheadGame:
             self._pending_items.clear()
             self._active_item = None
             self._pending_displays.clear()
+            self._pending_pile_showcases.clear()
             self._queue_nonempty.clear()
             self._gui_idle.set()
             self._active_item_done.set()

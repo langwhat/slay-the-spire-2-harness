@@ -646,6 +646,32 @@
         "reason": {
           "type": "string",
           "description": "Briefly explain the one tactical point that decides this play. {reason_language_guidance}"
+        },
+        "show_pile": {
+          "type": "object",
+          "description": "Optional viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order while your reason is shown. Use sparingly—only when your reason directly discusses that pile or specific cards in it; omit cards to briefly show the whole pile. Never changes game state.",
+          "properties": {
+            "pile": {
+              "type": "string",
+              "enum": [
+                "draw",
+                "discard",
+                "exhaust"
+              ]
+            },
+            "cards": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "pile"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [
@@ -792,6 +818,30 @@
               ]
             }
           ]
+        },
+        "show_pile": {
+          "type": "object",
+          "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order while your reason is shown. Use sparingly—only when your reason directly discusses your deck or specific cards in it; omit cards to briefly show the whole deck. Never changes game state.",
+          "properties": {
+            "pile": {
+              "type": "string",
+              "enum": [
+                "deck"
+              ]
+            },
+            "cards": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "maxItems": 4
+            }
+          },
+          "required": [
+            "pile"
+          ],
+          "additionalProperties": false
         }
       },
       "required": [

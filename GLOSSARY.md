@@ -64,6 +64,10 @@ _Avoid_: Action batch
 **Map annotation**:
 A visible marking of a submitted route plan on the in-game map. Annotations can pile up across replans and show old intentions; they are not the active plan or proof that a move is legal.
 
+**Pile showcase**:
+A brief, viewer-only display that opens a card pile and highlights selected cards before an action runs. It does not change game state, provide model decision data, or block a legal action.
+_Avoid_: Pile inspect, card preview
+
 ## Observations and context
 
 **Public observation**:

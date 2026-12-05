@@ -24,6 +24,7 @@ public interface IModHttpHandlers
     Task<HttpReply> CloseCardReward(string body);
     Task<HttpReply> PresentMap(string body);
     Task<HttpReply> VerifyMapRestoration(string body);
+    Task<HttpReply> PresentPile(string body);
     HttpReply GetCheckpointIdentity();
     HttpReply SubmitCheckpoint(string body);
     Task<HttpReply> PrepareLaboratoryScenario(string body);
@@ -190,6 +191,7 @@ public sealed class LoopbackHttpServer : IDisposable
                     ("POST", "/rewards/close") => await _handlers.CloseCardReward(body).ConfigureAwait(false),
                     ("POST", "/map/present") => await _handlers.PresentMap(body).ConfigureAwait(false),
                     ("POST", "/map/restore/verify") => await _handlers.VerifyMapRestoration(body).ConfigureAwait(false),
+                    ("POST", "/pile/present") => await _handlers.PresentPile(body).ConfigureAwait(false),
                     ("GET", "/operator/checkpoint/identity") => _handlers.GetCheckpointIdentity(),
                     ("POST", "/operator/checkpoint") => _handlers.SubmitCheckpoint(body),
                     ("POST", "/operator/eval/scenario") => await _handlers.PrepareLaboratoryScenario(body).ConfigureAwait(false),

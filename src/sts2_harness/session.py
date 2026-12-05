@@ -6,7 +6,7 @@ from types import TracebackType
 from typing import Self
 
 from sts2_harness.agent import MaterialReader
-from sts2_harness.client import DisplayResult
+from sts2_harness.client import DisplayResult, PilePresentResult
 from sts2_harness.client import models as native
 from sts2_harness.combat import CombatAgent
 from sts2_harness.context.models import AutomaticProgress
@@ -55,6 +55,12 @@ class SessionDependencies:
     model: ModelFactory
     card_completion: Callable[[CardChoiceCompletion], None] | None = None
     display: Callable[[str], Awaitable[DisplayResult]] | None = None
+    present_pile: (
+        Callable[
+            [native.RouteKey, native.ShowcasePile, tuple[str, ...]], Awaitable[PilePresentResult]
+        ]
+        | None
+    ) = None
     viewer_reason: Callable[[ViewerReason], None] | None = None
 
 
@@ -111,6 +117,7 @@ class RunSession:
             recovery=self.recovery,
             diagnostics=self._diagnostics,
             display=self._dependencies.display,
+            present_pile=self._dependencies.present_pile,
             on_viewer_reason=self._dependencies.viewer_reason,
             deck_stats=self.deck_stats,
         )
@@ -191,6 +198,7 @@ class RunSession:
             skills=self._dependencies.documents,
             supplements=self._dependencies.documents,
             minimal=self._manifest.minimal,
+            pile_showcase=self._dependencies.present_pile is not None,
             deck_stats=self.deck_stats,
             focused_deck=focused_deck,
             fights=self.execution.fights if role is native.DecisionOwner.RUN else None,

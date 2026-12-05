@@ -77,6 +77,15 @@ public sealed class StepGateway
         }
     }
 
+    public bool HasPendingStep
+    {
+        get
+        {
+            lock (_sync)
+                return _pending is not null || _awaitingObservationAfterUncertain;
+        }
+    }
+
     public void SetExternalInputBusyCheck(Func<bool> externalInputBusy)
     {
         lock (_sync)

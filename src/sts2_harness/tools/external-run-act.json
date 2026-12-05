@@ -151,6 +151,30 @@
             ]
           }
         ]
+      },
+      "show_pile": {
+        "type": "object",
+        "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order while your reason is shown. Use sparingly—only when your reason directly discusses your deck or specific cards in it; omit cards to briefly show the whole deck. Never changes game state.",
+        "properties": {
+          "pile": {
+            "type": "string",
+            "enum": [
+              "deck"
+            ]
+          },
+          "cards": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "maxItems": 4
+          }
+        },
+        "required": [
+          "pile"
+        ],
+        "additionalProperties": false
       }
     },
     "required": [

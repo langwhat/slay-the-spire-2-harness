@@ -12,6 +12,7 @@ from sts2_harness.client.http import (
     CatalogResult,
     DisplayResult,
     InspectResult,
+    PilePresentResult,
     RewardCloseResult,
     RewardOpenResult,
 )
@@ -102,6 +103,45 @@ class Rejected:
 type UnitResult = Executed | TaskComplete | RouteChanged | Rejected | Interrupted
 
 
+def resolve_pile_showcase(
+    showcase: native.PileShowcase, observation: native.Observation
+) -> tuple[native.ShowcasePile, tuple[str, ...]] | None:
+    """Resolve requested pile showcase against the current observation, or None to skip."""
+    state = observation.state
+    refs: tuple[str, ...]
+    if showcase.pile is native.ShowcasePile.DECK:
+        if not isinstance(state, native.RunState):
+            return None
+        refs = state.deck
+    elif isinstance(state, native.CombatState):
+        if showcase.pile is native.ShowcasePile.DRAW:
+            refs = state.piles.draw
+        elif showcase.pile is native.ShowcasePile.DISCARD:
+            refs = state.piles.discard
+        else:
+            refs = state.piles.exhaust
+    else:
+        return None
+    if not refs:
+        return None
+    if showcase.cards is MISSING or not showcase.cards:
+        return showcase.pile, ()
+    present_ids = {
+        entry.definition_id
+        for ref in refs
+        if isinstance((entry := observation.objects.get(ref)), native.CardEntry)
+    }
+    seen: set[str] = set()
+    resolved: list[str] = []
+    for card_id in showcase.cards:
+        if card_id in present_ids and card_id not in seen:
+            seen.add(card_id)
+            resolved.append(card_id)
+    if not resolved:
+        return None
+    return showcase.pile, tuple(resolved)
+
+
 class Execution:
     def __init__(
         self,
@@ -112,6 +152,10 @@ class Execution:
         recovery: ToolRecoveryBudget | None = None,
         diagnostics: Diagnostics | None = None,
         display: Callable[[str], Awaitable[DisplayResult]] | None = None,
+        present_pile: Callable[
+            [native.RouteKey, native.ShowcasePile, tuple[str, ...]], Awaitable[PilePresentResult]
+        ]
+        | None = None,
         on_viewer_reason: Callable[[ViewerReason], None] | None = None,
         deck_stats: DeckStatistics | None = None,
     ) -> None:
@@ -121,6 +165,7 @@ class Execution:
         self._game_instance_id = game_instance_id
         self._run_id = run_id
         self._display = display
+        self._present_pile = present_pile
         self._on_viewer_reason = on_viewer_reason
         self._last_displayed_reason: str | None = None
         self._last_recorded_reason: str | None = None
@@ -186,6 +231,27 @@ class Execution:
             return
         if isinstance(reply, native.DisplayReply):
             self._last_displayed_reason = text
+
+    async def present_pile_showcase(
+        self,
+        route: native.RouteKey,
+        showcase: native.PileShowcase | None,
+        *,
+        observation: native.Observation | None = None,
+    ) -> None:
+        if self._present_pile is None or showcase is None:
+            return
+        current = observation if observation is not None else self._last_observation
+        if current is None:
+            return
+        resolved = resolve_pile_showcase(showcase, current)
+        if resolved is None:
+            return
+        pile, cards = resolved
+        try:
+            await self._present_pile(route, pile, cards)
+        except ClientUnavailable:
+            return
 
     def end_reason(self, location: native.Location | None) -> RunEndReason:
         """Classify a confirmed lifetime end against this execution's bound run."""
@@ -358,7 +424,7 @@ class Execution:
                     )
                 assert isinstance(task, ActTask)
                 result, final_read_failed, ended = await self._execute_plan(
-                    decision.proposal, task.expected_route
+                    decision.proposal, task.expected_route, initial_observation=observation
                 )
                 proposal: ActionProposal | CardRewardPlan = decision.proposal
                 execution_result: ExecutionResult = result
@@ -524,6 +590,7 @@ class Execution:
         route: native.RouteKey,
         *,
         reward: tuple[CardRewardPlan, int] | None = None,
+        initial_observation: native.Observation | None = None,
     ) -> tuple[ActionToolResult, bool, RunEnded | None]:
         steps = tuple(_native_step(step) for step in proposal.steps)
         confirmed = 0
@@ -616,6 +683,16 @@ class Execution:
                         )
                     else:
                         await self.display_reason(proposal.reason, repeat=False)
+                        if proposal.pile_showcase is not None:
+                            await self.present_pile_showcase(
+                                route,
+                                proposal.pile_showcase,
+                                observation=(
+                                    self._last_observation
+                                    if self._last_observation is not None
+                                    else initial_observation
+                                ),
+                            )
                 settlement = await self._game.settle(route, step)
                 for observation in settlement.observations:
                     self._observe_telemetry(observation)

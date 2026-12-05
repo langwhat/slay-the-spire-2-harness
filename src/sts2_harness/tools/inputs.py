@@ -36,14 +36,23 @@ _DEFINITIONS_BY_NAME = {item.name: item for item in DEFINITIONS}
 
 
 def tool_schema(
-    name: str, *, minimal: bool = False, game_language: str | None = None
+    name: str,
+    *,
+    minimal: bool = False,
+    game_language: str | None = None,
+    pile_showcase: bool = False,
 ) -> dict[str, JsonValue]:
     schema = resolve_schema(_DEFINITIONS_BY_NAME[name].input_schema, game_language)
+    excluded: set[str] = set()
     if minimal and name in {"run_act", "run_next"}:
+        excluded.add("notes")
+    if not pile_showcase and name in {"combat_act", "run_act"}:
+        excluded.add("show_pile")
+    if excluded:
         properties = schema["properties"]
         assert isinstance(properties, dict)
         return schema | {
-            "properties": {key: value for key, value in properties.items() if key != "notes"}
+            "properties": {key: value for key, value in properties.items() if key not in excluded}
         }
     return schema
 
@@ -122,6 +131,7 @@ class CombatAct(native.WireModel):
         Field(min_length=1),
     ]
     reason: str | MISSING = MISSING
+    show_pile: native.CombatPileShowcase | MISSING = MISSING
 
 
 class CombatActInput(RootModel[CombatAct]):
@@ -157,6 +167,7 @@ class RunAct(native.WireModel):
     ]
     reason: str | MISSING = MISSING
     notes: NotesPatch | MISSING = MISSING
+    show_pile: native.RunPileShowcase | MISSING = MISSING
 
 
 class ExternalRunAct(native.WireModel):
@@ -173,6 +184,7 @@ class ExternalRunAct(native.WireModel):
     ]
     reason: str | MISSING = MISSING
     notes: NotesPatch | MISSING = MISSING
+    show_pile: native.RunPileShowcase | MISSING = MISSING
 
 
 class RunActInput(RootModel[RunAct]):

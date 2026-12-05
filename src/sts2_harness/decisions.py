@@ -43,6 +43,7 @@ class ActionProposal:
     steps: tuple[Step, ...]
     reason: str | None = None
     allow_map_travel: bool = True
+    pile_showcase: native.PileShowcase | None = None
 
 
 @dataclass(frozen=True, slots=True)

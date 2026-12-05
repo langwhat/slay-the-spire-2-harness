@@ -69,6 +69,7 @@ public static class ModEntry
         if (_steps is not null)
             _steps.Advance(ObservationHub.CurrentRunInstanceId, MainMenuProbe.Observe());
         ControlState.SetMode(AgentControlMode.Paused);
+        _steps?.OnRunBoundaryCleanup();
         ReasonFeed.Clear();
         CardSelectionInterceptor.ResetForRunBoundary();
         GD.Print($"[sts2agent] Mechanism extraction metrics (process cumulative): {EnemyMechanismReader.FormatLatencySummary()}.");
@@ -78,6 +79,7 @@ public static class ModEntry
     {
         if (_checkpoints?.OwnsInput != true)
             ControlState.SetMode(AgentControlMode.Paused);
+        _steps?.OnRunBoundaryCleanup();
         ReasonFeed.Clear();
         CardSelectionInterceptor.ResetForRunBoundary();
         ObservationHub.OnRunCleanUp();
@@ -99,8 +101,16 @@ public static class ModEntry
 
         var combat = CombatManager.Instance;
         combat.CombatSetUp += _ => CardSelectionInterceptor.Install();
-        combat.CombatEnded += _ => CardSelectionInterceptor.Uninstall();
-        combat.CombatWon += _ => CardSelectionInterceptor.Uninstall();
+        combat.CombatEnded += _ =>
+        {
+            CardSelectionInterceptor.Uninstall();
+            _steps?.OnCombatEnded();
+        };
+        combat.CombatWon += _ =>
+        {
+            CardSelectionInterceptor.Uninstall();
+            _steps?.OnCombatEnded();
+        };
     }
 
     private static void StartHttpServer()
@@ -226,6 +236,9 @@ public static class ModEntry
 
         public Task<HttpReply> VerifyMapRestoration(string body) =>
             steps.MapPresentation.Verify(body);
+
+        public Task<HttpReply> PresentPile(string body) =>
+            steps.PileShowcase.Present(body);
 
         public HttpReply GetCheckpointIdentity() =>
             checkpoints.ReadIdentity();

@@ -238,6 +238,7 @@ async def run_interactive(
                         user_input=user_input,
                         display_reasons=True,
                         present_card_rewards=True,
+                        pile_showcase=True,
                         shadow_spawner=effective_spawner,
                         lookahead_policy=lookahead_policy,
                     )

@@ -77,20 +77,43 @@ def _parse_guidance_mode(raw: str | None) -> GuidanceMode | None:
     return None
 
 
+def _without_show_pile(definition: Definition) -> Definition:
+    properties = definition.input_schema.get("properties")
+    if not isinstance(properties, dict) or "show_pile" not in properties:
+        return definition
+    return definition.model_copy(
+        update={
+            "input_schema": definition.input_schema
+            | {
+                "properties": {
+                    key: value for key, value in properties.items() if key != "show_pile"
+                }
+            }
+        }
+    )
+
+
 def create_app(backend: ExternalBackend) -> Starlette:
     external_run_act = Definition.model_validate_json(
         files("sts2_harness.tools").joinpath("external-run-act.json").read_text(encoding="utf-8"),
         strict=True,
     )
     model_only_tools = frozenset({ToolName.RUN_PLAN, ToolName.RUN_NEXT, ToolName.RUN_DECK_CHOICE})
+    include_show_pile = backend.pile_showcase_enabled
+
+    def expose(definition: Definition) -> Definition:
+        if include_show_pile or definition.name not in (ToolName.RUN_ACT, ToolName.COMBAT_ACT):
+            return definition
+        return _without_show_pile(definition)
+
     discovery = Discovery(
         roles=RoleDefinitions(
             run=tuple(
-                external_run_act if item.name == ToolName.RUN_ACT else item
+                expose(external_run_act if item.name == ToolName.RUN_ACT else item)
                 for item in DEFINITIONS
                 if item.name.startswith("run_") and item.name not in model_only_tools
             ),
-            combat=tuple(item for item in DEFINITIONS if item.name.startswith("combat_")),
+            combat=tuple(expose(item) for item in DEFINITIONS if item.name.startswith("combat_")),
         )
     ).to_json()
 
@@ -169,6 +192,7 @@ async def serve_external(
     materials: EntryMaterials | None = None,
     auto_pause: bool = True,
     display_reasons: bool = True,
+    pile_showcase: bool = False,
     default_ascension: int | None = None,
     on_listening: Callable[[int], None] | None = None,
     stop_on_terminal: bool = False,
@@ -200,6 +224,7 @@ async def serve_external(
             client,
             diagnostics=diagnostics,
             display_reasons=display_reasons,
+            pile_showcase=pile_showcase,
             materials=materials,
             auto_pause=auto_pause,
             default_ascension=default_ascension,
@@ -289,6 +314,7 @@ async def run_external(
             materials=materials,
             auto_pause=True,
             display_reasons=True,
+            pile_showcase=True,
         )
         diagnostics.lifecycle(Lifecycle.STOPPED)
     finally:

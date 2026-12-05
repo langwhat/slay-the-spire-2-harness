@@ -88,6 +88,7 @@ class ExternalBackend:
         diagnostics: Diagnostics | None = None,
         wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
         display_reasons: bool = False,
+        pile_showcase: bool = False,
         materials: EntryMaterials | None = None,
         auto_pause: bool = True,
         shop_review: bool = True,
@@ -98,6 +99,7 @@ class ExternalBackend:
         self._diagnostics = diagnostics
         self._wait = wait
         self._display_reasons = display_reasons
+        self._pile_showcase = pile_showcase
         self._materials = materials
         self._auto_pause = auto_pause
         self._shop_review = shop_review
@@ -129,6 +131,10 @@ class ExternalBackend:
         if self._active is not None:
             await asyncio.shield(self._active)
         await self._client.__aexit__(exc_type, exc_value, traceback)
+
+    @property
+    def pile_showcase_enabled(self) -> bool:
+        return self._pile_showcase
 
     def exposed(self, reply: ExternalReply) -> None:
         if reply.route is not None and reply.result.state is not None:
@@ -329,6 +335,7 @@ class ExternalBackend:
                 notes=notes,
                 query_view=QueryView.PUBLIC,
                 notes_write_guard=self._notes_write_guard,
+                pile_showcase=self._pile_showcase,
             ),
             ToolCatalog(
                 native.DecisionOwner.COMBAT,
@@ -338,6 +345,7 @@ class ExternalBackend:
                 supplements=documents,
                 skills=documents,
                 query_view=QueryView.PUBLIC,
+                pile_showcase=self._pile_showcase,
             ),
             documents=documents,
             document_order=document_order if document_order is not None else _empty_order(),
@@ -385,6 +393,7 @@ class ExternalBackend:
             run_id=identity[1],
             diagnostics=self._diagnostics,
             display=self._client.display if self._display_reasons else None,
+            present_pile=self._client.present_pile if self._pile_showcase else None,
         )
         documents = (
             self._materials.documents(MaterialContext(ascension=resolved_ascension, minimal=False))

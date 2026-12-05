@@ -50,6 +50,7 @@ async def live_session(
     user_input: UserInputSource | None = None,
     display_reasons: bool = False,
     present_card_rewards: bool = False,
+    pile_showcase: bool = False,
     shadow_spawner: ShadowSpawner | None = None,
     lookahead_policy: LookaheadPolicy = LookaheadPolicy.OVERLAP_1,
 ) -> AsyncGenerator[RunSession]:
@@ -120,9 +121,11 @@ async def live_session(
             resources.push_async_callback(shadow_game.aclose)
             raw_game = shadow_game
             display_hook = shadow_game.display_for_viewer if display_reasons else None
+            present_pile_hook = shadow_game.present_pile_for_viewer if pile_showcase else None
         else:
             raw_game = gui_live
             display_hook = client.display if display_reasons else None
+            present_pile_hook = client.present_pile if pile_showcase else None
         game = RecordedGame(raw_game, journal)
 
         def model_client(purpose: ModelPurpose, stream: str) -> ModelClient:
@@ -137,6 +140,7 @@ async def live_session(
             model_client,
             journal.record_card_choice,
             display=display_hook,
+            present_pile=present_pile_hook,
             viewer_reason=journal.record_viewer_reason,
         )
         async with RunSession(

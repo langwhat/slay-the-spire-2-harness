@@ -41,6 +41,7 @@ public sealed class LoopbackHttpServerTests
         public Task<HttpReply> CloseCardReward(string body) => Task.FromResult(new HttpReply(200, "{\"route\":\"rewards_close\"}"));
         public Task<HttpReply> PresentMap(string body) => Task.FromResult(new HttpReply(200, "{\"route\":\"present\"}"));
         public Task<HttpReply> VerifyMapRestoration(string body) => Task.FromResult(new HttpReply(200, "{\"route\":\"verify\"}"));
+        public Task<HttpReply> PresentPile(string body) => Task.FromResult(new HttpReply(200, "{\"route\":\"pile_present\"}"));
         public HttpReply GetCheckpointIdentity() => new(200, "{\"route\":\"checkpoint_identity\"}");
         public HttpReply SubmitCheckpoint(string body) => new(200, "{\"route\":\"checkpoint\"}");
         public Task<HttpReply> PrepareLaboratoryScenario(string body) => Task.FromResult(new HttpReply(200, "{\"route\":\"scenario\"}"));
@@ -91,6 +92,7 @@ public sealed class LoopbackHttpServerTests
                      ("/rewards/close", "rewards_close"),
                      ("/map/present", "present"),
                      ("/map/restore/verify", "verify"),
+                     ("/pile/present", "pile_present"),
                      ("/operator/checkpoint", "checkpoint"),
                      ("/operator/eval/scenario", "scenario"),
                  })

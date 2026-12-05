@@ -37,6 +37,8 @@ from sts2_harness.client.models import (
     LookupData,
     LookupQuery,
     MapData,
+    PilePresentReply,
+    PilePresentRequest,
     PresentReply,
     PresentRequest,
     ResultStatus,
@@ -46,6 +48,7 @@ from sts2_harness.client.models import (
     RouteKey,
     RunBootstrapReply,
     SearchData,
+    ShowcasePile,
     StateReply,
     Status,
     StepReceipt,
@@ -61,6 +64,7 @@ type PresentResult = PresentReply | InvalidRequestReply | TechnicalError
 type VerifyPresentationResult = VerifyPresentationReply | InvalidRequestReply | TechnicalError
 type ControlResult = ControlReply | ControlFailed | InvalidRequestReply | TechnicalError
 type DisplayResult = DisplayReply | InvalidRequestReply | TechnicalError
+type PilePresentResult = PilePresentReply | InvalidRequestReply | TechnicalError
 type RewardOpenResult = RewardOpenReply | InvalidRequestReply | TechnicalError
 type RewardCloseResult = RewardCloseReply | InvalidRequestReply | TechnicalError
 
@@ -76,6 +80,7 @@ _PRESENT = TypeAdapter(PresentReply)
 _VERIFY_PRESENTATION = TypeAdapter(VerifyPresentationReply)
 _CONTROL = TypeAdapter(ControlReply | ControlFailed)
 _DISPLAY = TypeAdapter(DisplayReply)
+_PILE_PRESENT = TypeAdapter(PilePresentReply)
 _REWARD_OPEN = TypeAdapter(RewardOpenReply)
 _REWARD_CLOSE = TypeAdapter(RewardCloseReply)
 _STATUS = TypeAdapter(Status)
@@ -161,6 +166,22 @@ class ModClient:
             "/display",
             _DISPLAY,
             DisplayRequest(reason=reason),
+            timeout_seconds=timeout_seconds,
+        )
+
+    async def present_pile(
+        self,
+        route: RouteKey,
+        pile: ShowcasePile,
+        cards: tuple[str, ...] = (),
+        *,
+        timeout_seconds: float = 10.0,
+    ) -> PilePresentResult:
+        return await self._request(
+            "POST",
+            "/pile/present",
+            _PILE_PRESENT,
+            PilePresentRequest(expected_route=route, pile=pile, cards=cards),
             timeout_seconds=timeout_seconds,
         )
 

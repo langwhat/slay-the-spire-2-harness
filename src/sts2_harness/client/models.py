@@ -1695,6 +1695,45 @@ class DisplayReply(WireModel):
     status: Literal[DisplayStatus.SHOWN]
 
 
+class ShowcasePile(StrEnum):
+    DRAW = "draw"
+    DISCARD = "discard"
+    EXHAUST = "exhaust"
+    DECK = "deck"
+
+
+class PileShowcase(WireModel):
+    pile: ShowcasePile
+    cards: Annotated[tuple[Nonempty, ...], Field(max_length=4)] | MISSING = MISSING
+
+
+class CombatPileShowcase(WireModel):
+    pile: Literal[ShowcasePile.DRAW, ShowcasePile.DISCARD, ShowcasePile.EXHAUST]
+    cards: Annotated[tuple[Nonempty, ...], Field(max_length=4)] | MISSING = MISSING
+
+
+class RunPileShowcase(WireModel):
+    pile: Literal[ShowcasePile.DECK]
+    cards: Annotated[tuple[Nonempty, ...], Field(max_length=4)] | MISSING = MISSING
+
+
+class PilePresentStatus(StrEnum):
+    SHOWN = "shown"
+    SKIPPED = "skipped"
+    ABORTED = "aborted"
+
+
+class PilePresentRequest(WireModel):
+    expected_route: RouteKey
+    pile: ShowcasePile
+    cards: Annotated[tuple[Nonempty, ...], Field(max_length=4)] = ()
+
+
+class PilePresentReply(WireModel):
+    status: PilePresentStatus
+    shown_cards: Annotated[int, Field(ge=0)]
+
+
 class RewardOpenStatus(StrEnum):
     OPENED = "opened"
     ALREADY_OPEN = "already_open"

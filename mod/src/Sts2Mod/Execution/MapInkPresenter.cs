@@ -211,6 +211,8 @@ internal sealed class MapInkPresenter
 
     public MapPresentationTransport Transport { get; }
 
+    public bool IsBusy => _display is not null;
+
     public void Advance()
     {
         while (_requests.TryDequeue(out var request))
