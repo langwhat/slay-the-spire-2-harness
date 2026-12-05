@@ -818,3 +818,81 @@ def test_reference_expired_reemits_choice_and_omits_option_subject_ref() -> None
     }
     assert lookup_route_plan(plans, loc, s2) == plan
     assert lookup_route_plan(plans, loc, s3) is None
+
+
+def test_safe_projection_gates_deck_upgrades_splits_map_stretches_and_keeps_legacy_prompts() -> (
+    None
+):
+    from sts2_harness.client import models as native
+    from sts2_harness.material_text import MaterialText
+    from sts2_harness.prompts import state_format_prompt
+
+    # 1. Run deck keeps inline card text, omits upgrade on MAP, keeps upgrade on REST/EVENT,
+    #    and delivers static map_stretches once without resending on unchanged moves.
+    combat_obs = Observation.model_validate_json(COMBAT)
+    run_obs = Observation.model_validate_json(RUN)
+    combat_card = combat_obs.objects["c1"]
+    assert isinstance(run_obs.state, RunState)
+    raw_map = native.PublicMap.model_validate_json(
+        '{"bosses":[{"name":"首领","definition_id":"ENCOUNTER.BOSS"}],'
+        '"elite_pool":[{"name":"精英","definition_id":"ENCOUNTER.ELITE"}],"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    upgrade = native.UpgradeNotUpgradable(status=native.UpgradeStatus.NOT_UPGRADABLE)
+    map_obs = run_obs.model_copy(
+        update={
+            "state": run_obs.state.model_copy(
+                update={
+                    "screen": native.RunScreen.MAP,
+                    "deck": ("c1",),
+                    "progress": run_obs.state.progress.model_copy(
+                        update={"position": "map:0:0", "room_type": "ancient"}
+                    ),
+                }
+            ),
+            "objects": {**run_obs.objects, "c1": combat_card},
+            "descriptions": {**run_obs.descriptions, "c1": "造成3点伤害。"},
+            "upgrades": {"c1": upgrade},
+            "map": raw_map,
+        }
+    )
+    r_ctx = Context(DecisionOwner.RUN)
+    r_ctx.append_task(RunActInput(), map_obs)
+    map_view = json.loads(r_ctx.model_input()[-1].text)["observation"]
+    assert map_view["deck"][0]["text"] == "造成3点伤害。"
+    assert "upgrade" not in map_view["deck"][0]
+    assert "map_stretches" in map_view
+    assert "stretches" not in map_view["map"]
+
+    for screen in (native.RunScreen.REST, native.RunScreen.EVENT):
+        next_obs = map_obs.model_copy(
+            update={"state": map_obs.state.model_copy(update={"screen": screen})}
+        )
+        r_ctx.append_task(RunActInput(), next_obs)
+        view = json.loads(r_ctx.model_input()[-1].text)["observation"]
+        assert "map_stretches" not in view
+        if screen is native.RunScreen.REST:
+            assert view["deck"][0]["upgrade"]["status"] == "not_upgradable"
+
+    # 2. Legacy state-format.md without '## Combat fields' stays compatible.
+    class LegacyPrompts:
+        def read(self, name: str) -> MaterialText:
+            assert name == "state-format"
+            return MaterialText.create(
+                "prompt:state-format",
+                "Common.\n## Deck reward fields\nDeck. `notes` shows the strategy notes.\n",
+            )
+
+    legacy = LegacyPrompts()
+    assert state_format_prompt(legacy, deck_fields=False, minimal=False).body == "Common."
+    assert state_format_prompt(legacy, deck_fields=False, minimal=True).body == "Common."
+    assert (
+        state_format_prompt(legacy, deck_fields=True, minimal=False).body
+        == "Common.\n## Deck reward fields\nDeck. `notes` shows the strategy notes.\n"
+    )
+    assert (
+        state_format_prompt(legacy, deck_fields=True, minimal=True).body
+        == "Common.\n## Deck reward fields\nDeck.\n"
+    )

@@ -377,7 +377,11 @@ class RunDelivery:
             modifier_text = observation.modifier_descriptions.get(ref)
             if modifier_text is not None:
                 row["modifier_text"] = _json(modifier_text)
-            if ref in observation.upgrades and (actionable or text):
+            show_upgrade = actionable or (
+                isinstance(state, native.RunState)
+                and state.screen in (native.RunScreen.REST, native.RunScreen.EVENT)
+            )
+            if ref in observation.upgrades and show_upgrade:
                 row["upgrade"] = upgrade_changes(
                     obj, observation.descriptions.get(ref), observation.upgrades[ref]
                 )
@@ -429,9 +433,11 @@ class RunDelivery:
                 projected = _json(project_map(source.map, state.progress, self.route_plan))
                 if self.elites_fought is not None:
                     projected["elites_fought"] = [_json(elite) for elite in self.elites_fought]
+                sections["map_stretches"] = projected.pop("stretches")
                 sections["map"] = projected
             except MapUnavailable:
                 sections["map"] = None
+                sections["map_stretches"] = None
         if self.role is native.DecisionOwner.COMBAT or self.focused_deck:
             if source.map is not MISSING:
                 try:
@@ -727,7 +733,9 @@ class RunDelivery:
         self.delivered_mechanisms.update(mechanisms)
         # Each ordinary section replaces its predecessor, including empty sections.
         sections = {
-            name: value if name in ("notes", "fights", "map") else _slim(value, self.definitions)
+            name: value
+            if name in ("notes", "fights", "map", "map_stretches")
+            else _slim(value, self.definitions)
             for name, value in sections.items()
         }
         baseline = not self.sections

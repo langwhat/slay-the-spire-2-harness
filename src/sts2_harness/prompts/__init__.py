@@ -47,19 +47,27 @@ def state_format_prompt(prompts: PromptReader, *, deck_fields: bool, minimal: bo
     block = prompts.read("state-format")
     body = block.body
     before_combat, combat_sep, after_combat = body.partition(COMBAT_STATE_FORMAT_SECTION)
-    if not combat_sep:
-        raise ValueError(
-            f"Expected section {COMBAT_STATE_FORMAT_SECTION!r} in state-format prompt."
-        )
-    combat_body, deck_sep, deck_body = after_combat.partition(DECK_STATE_FORMAT_SECTION)
-    if not deck_sep:
-        raise ValueError(f"Expected section {DECK_STATE_FORMAT_SECTION!r} in state-format prompt.")
-    if not deck_fields:
-        body = before_combat + combat_sep + combat_body
-    else:
-        body = before_combat + deck_sep + deck_body
-        if minimal:
-            body = _replace_once(body, _STATE_FORMAT_NOTES_SENTENCE, "")
+    if combat_sep:
+        combat_body, deck_sep, deck_body = after_combat.partition(DECK_STATE_FORMAT_SECTION)
+        if not deck_sep:
+            raise ValueError(
+                f"Expected section {DECK_STATE_FORMAT_SECTION!r} in state-format prompt."
+            )
+        if not deck_fields:
+            body = before_combat + combat_sep + combat_body
+        else:
+            body = before_combat + deck_sep + deck_body
+            if minimal:
+                body = _replace_once(body, _STATE_FORMAT_NOTES_SENTENCE, "")
+    elif not deck_fields:
+        before, separator, _ = body.partition(DECK_STATE_FORMAT_SECTION)
+        if not separator:
+            raise ValueError(
+                f"Expected section {DECK_STATE_FORMAT_SECTION!r} in state-format prompt."
+            )
+        body = before
+    elif minimal:
+        body = _replace_once(body, _STATE_FORMAT_NOTES_SENTENCE, "")
     return _rewrite(block, body)
 
 

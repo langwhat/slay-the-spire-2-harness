@@ -5,6 +5,7 @@ from typing import Literal
 from pydantic import MISSING, JsonValue
 
 from sts2_harness.client.models import ArrowSlot, DistinctMelodies
+from sts2_harness.context.map_projection import StretchView
 from sts2_harness.fights import Fight
 from sts2_harness.note_values import NotesView
 from sts2_harness.results import SemanticValue
@@ -24,6 +25,7 @@ class RunObservation(SemanticValue):
     relics: tuple[dict[str, JsonValue], ...] | MISSING = MISSING
     potions: tuple[dict[str, JsonValue], ...] | MISSING = MISSING
     map: dict[str, JsonValue] | None | MISSING = MISSING
+    map_stretches: tuple[StretchView, ...] | None | MISSING = MISSING
     turn: int | None | MISSING = MISSING
     hand: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
     draw: tuple[dict[str, JsonValue], ...] | None | MISSING = MISSING
