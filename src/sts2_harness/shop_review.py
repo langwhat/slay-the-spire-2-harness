@@ -168,7 +168,7 @@ def review_shop_proposal(
             if available_potion_slots <= 0:
                 potion_without_free_slot = True
                 break
-            if not action.enabled and not freed_potions:
+            if not action.enabled and (empty_potion_slots > 0 or not freed_potions):
                 break
             available_potion_slots -= 1
         elif not action.enabled:

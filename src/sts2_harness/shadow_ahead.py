@@ -79,6 +79,7 @@ class QueuedStep:
     step: native.NativeStep
     shadow_boundary: native.InputReadiness
     displays_before: tuple[QueuedDisplay, ...] = ()
+    journal_sequence: int | None = None
 
 
 type MirrorItem = QueuedStep
@@ -210,6 +211,8 @@ class ShadowAheadGame:
         policy: LookaheadPolicy = LookaheadPolicy.OVERLAP_1,
         diagnostics: Diagnostics | None = None,
         output_directory: Path | None = None,
+        on_divergence: Callable[[str, int | None], None] | None = None,
+        sequence_provider: Callable[[], int] | None = None,
         wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
         stop_requested: Callable[[], bool] | None = None,
         transient_settle_seconds: float = 2.5,
@@ -240,6 +243,8 @@ class ShadowAheadGame:
         self._policy = policy
         self._diagnostics = diagnostics
         self._output_directory = output_directory
+        self._on_divergence = on_divergence
+        self._sequence_provider = sequence_provider
         self._wait = wait
         self._stop_requested = stop_requested
         self._transient_settle_seconds = transient_settle_seconds
@@ -290,6 +295,7 @@ class ShadowAheadGame:
         self._synthetic_counter: int = 0
         self._divergence_counter: int = 0
         self._diverged_reason: str | None = None
+        self._divergence_reported: bool = False
         self._gui_ended: bool = False
         self._gui_ended_location: native.Location | None = None
         self._gui_paused_in_mirror: bool = False
@@ -503,8 +509,22 @@ class ShadowAheadGame:
         assert self._shadow is not None
         shadow_obs = await self._read_shadow_observation()
         if shadow_obs is None:
-            await self._drain_on_shadow_failure()
+            drained = await self._drain_on_shadow_failure()
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                return GameReply[Presented](outcome=LifetimeEnded(location=loc))
+            lossless = self._is_lossless_drain(drained)
             await self._fallback_to_direct_gui("shadow_observe_failed_before_present")
+            if not lossless:
+                return GameReply[Presented](
+                    outcome=ReadFailure(
+                        message=(
+                            "Shadow worker closed before pending GUI actions drained during "
+                            "presentation; foreground GUI may have diverged."
+                        )
+                    )
+                )
             self._synthetic_counter += 1
             return _rejected_presentation_route_changed(route, edges, self._synthetic_counter)
 
@@ -768,15 +788,10 @@ class ShadowAheadGame:
                 await self._close_shadow()
                 self._last_admitted_in_shadow = False
                 return GameReply[Admitted](outcome=LifetimeEnded(location=loc))
-            queue_empty = (
-                self._gui_idle.is_set() and not self._pending_items and self._active_item is None
-            )
-            lossless_pause = (
-                queue_empty and self._diverged_reason is None and self._gui_paused_in_mirror
-            )
+            lossless = self._is_lossless_drain(drained)
             await self._fallback_to_direct_gui(f"shadow_admit_failed:{reply.outcome.kind}")
             self._last_admitted_in_shadow = False
-            if not drained and not lossless_pause:
+            if not lossless:
                 return GameReply[Admitted](
                     outcome=ReadFailure(
                         message=(
@@ -810,12 +825,22 @@ class ShadowAheadGame:
         assert self._shadow is not None
         reply = await self._shadow.live.observe()
         if not isinstance(reply.outcome, Observed):
-            await self._drain_on_shadow_failure()
+            drained = await self._drain_on_shadow_failure()
             if self._gui_ended:
                 loc = self._gui_ended_location
                 await self._close_shadow()
                 return GameReply[Observed](outcome=LifetimeEnded(location=loc))
+            lossless = self._is_lossless_drain(drained)
             await self._fallback_to_direct_gui(f"shadow_observe_failed:{reply.outcome.kind}")
+            if not lossless:
+                return GameReply[Observed](
+                    outcome=ReadFailure(
+                        message=(
+                            "Shadow worker closed during observe before pending GUI actions "
+                            "drained; foreground GUI may have diverged."
+                        )
+                    )
+                )
             return await self._gui.observe()
         return self._virtualize_observed(reply)
 
@@ -967,8 +992,22 @@ class ShadowAheadGame:
 
         shadow_before = await self._read_shadow_observation()
         if shadow_before is None:
-            await self._drain_on_shadow_failure()
+            drained = await self._drain_on_shadow_failure()
+            if self._gui_ended:
+                loc = self._gui_ended_location
+                await self._close_shadow()
+                return GameReply[Settlement](outcome=LifetimeEnded(location=loc))
+            lossless = self._is_lossless_drain(drained)
             await self._fallback_to_direct_gui("shadow_observe_failed_before_settle")
+            if not lossless:
+                return GameReply[Settlement](
+                    outcome=ReadFailure(
+                        message=(
+                            "Shadow worker closed before settle and pending GUI actions did not "
+                            "drain; foreground GUI may have diverged."
+                        )
+                    )
+                )
             self._synthetic_counter += 1
             return _rejected_route_changed(route, caller_step, self._synthetic_counter)
 
@@ -978,17 +1017,27 @@ class ShadowAheadGame:
             or isinstance(reply.outcome.receipt, native.ReceiptUnknown)
         )
         if isinstance(reply.outcome, (IOFailure, ReadFailure, LifetimeEnded)) or shadow_unconfirmed:
-            await self._drain_on_shadow_failure()
+            drained = await self._drain_on_shadow_failure()
             if self._gui_ended:
                 loc = self._gui_ended_location
                 await self._close_shadow()
                 return GameReply[Settlement](outcome=LifetimeEnded(location=loc))
+            lossless = self._is_lossless_drain(drained)
             reason_tag = (
                 "shadow_settle_unconfirmed"
                 if shadow_unconfirmed
                 else f"shadow_settle_failed:{reply.outcome.kind}"
             )
             await self._fallback_to_direct_gui(reason_tag)
+            if not lossless:
+                return GameReply[Settlement](
+                    outcome=ReadFailure(
+                        message=(
+                            "Shadow worker failed during settle before pending GUI actions "
+                            "drained; foreground GUI may have diverged."
+                        )
+                    )
+                )
             self._synthetic_counter += 1
             return _rejected_route_changed(route, caller_step, self._synthetic_counter)
 
@@ -1004,6 +1053,9 @@ class ShadowAheadGame:
             batch_id = self._active_batch_id if self._active_batch_id > 0 else 1
             if self._active_batch_id == 0:
                 self._active_batch_id = 1
+            journal_sequence = (
+                self._sequence_provider() if self._sequence_provider is not None else None
+            )
             queued_step = QueuedStep(
                 batch_id=batch_id,
                 shadow_before=shadow_before,
@@ -1011,6 +1063,7 @@ class ShadowAheadGame:
                 step=step,
                 shadow_boundary=boundary,
                 displays_before=displays,
+                journal_sequence=journal_sequence,
             )
             await self._enqueue_mirror_item(queued_step)
             if boundary is native.InputReadiness.TERMINAL:
@@ -1028,6 +1081,14 @@ class ShadowAheadGame:
                     await self._close_shadow()
                     return GameReply[Settlement](outcome=LifetimeEnded(location=loc))
                 await self._fallback_to_direct_gui(f"terminal_drain:{drain.value}")
+                if drain is TerminalDrainOutcome.DIVERGED:
+                    return GameReply[Settlement](
+                        outcome=ReadFailure(
+                            message=(
+                                "Foreground GUI diverged while draining terminal Shadow action."
+                            )
+                        )
+                    )
                 self._synthetic_counter += 1
                 return _rejected_route_changed(route, caller_step, self._synthetic_counter)
         return self._virtualize_settlement(reply, caller_step=caller_step)
@@ -1390,6 +1451,11 @@ class ShadowAheadGame:
                     requeue = False
                     try:
                         requeue = await self._execute_mirrored_step(item, ready_obs)
+                    except Exception as error:
+                        await self._trigger_divergence(
+                            f"mirror_error:{type(error).__name__}", item, ready_obs
+                        )
+                        return
                     finally:
                         if requeue:
                             self._pending_items.appendleft(item)
@@ -1685,6 +1751,67 @@ class ShadowAheadGame:
         self._gui_idle.set()
         await self._notify_mirror_state()
 
+    def _pending_queue_empty(self) -> bool:
+        return self._gui_idle.is_set() and not self._pending_items and self._active_item is None
+
+    def _is_lossless_drain(self, drained: bool) -> bool:
+        if drained:
+            return True
+        return (
+            self._pending_queue_empty()
+            and self._diverged_reason is None
+            and self._gui_paused_in_mirror
+        )
+
+    def _unsynced_items(self, extra_item: MirrorItem | None = None) -> list[MirrorItem]:
+        items: list[MirrorItem] = []
+        if extra_item is not None:
+            items.append(extra_item)
+        if self._active_item is not None and self._active_item is not extra_item:
+            items.append(self._active_item)
+        for entry in self._pending_items:
+            if entry is not extra_item and entry is not self._active_item:
+                items.append(entry)
+        return items
+
+    def _earliest_unsynced_sequence(self, extra_item: MirrorItem | None = None) -> int | None:
+        sequences = [
+            entry.journal_sequence
+            for entry in self._unsynced_items(extra_item)
+            if entry.journal_sequence is not None and entry.journal_sequence > 0
+        ]
+        return min(sequences) if sequences else None
+
+    def _pending_queue_summary(
+        self, extra_item: MirrorItem | None = None
+    ) -> list[dict[str, object]]:
+        summary: list[dict[str, object]] = []
+        for entry in self._unsynced_items(extra_item):
+            summary.append(
+                {
+                    "batch_id": entry.batch_id,
+                    "step_kind": entry.step.kind.value,
+                    "shadow_boundary": entry.shadow_boundary.value,
+                    "journal_sequence": entry.journal_sequence,
+                }
+            )
+        return summary
+
+    def _notify_divergence_once(
+        self,
+        reason: str,
+        shadow_obs: native.Observation | None,
+        gui_obs: native.Observation | None,
+        *,
+        extra_item: MirrorItem | None = None,
+    ) -> None:
+        if self._divergence_reported:
+            return
+        self._divergence_reported = True
+        self._record_divergence_artifact(reason, shadow_obs, gui_obs, extra_item=extra_item)
+        if self._on_divergence is not None:
+            self._on_divergence(reason, self._earliest_unsynced_sequence(extra_item))
+
     async def _trigger_divergence(
         self,
         reason: str,
@@ -1694,7 +1821,7 @@ class ShadowAheadGame:
         if self._diverged_reason is None:
             self._diverged_reason = reason
             shadow_obs = item.shadow_before if item is not None else None
-            self._record_divergence_artifact(reason, shadow_obs, gui_obs)
+            self._notify_divergence_once(reason, shadow_obs, gui_obs, extra_item=item)
             if self._diagnostics is not None:
                 self._diagnostics.emit(
                     Event(
@@ -1710,6 +1837,8 @@ class ShadowAheadGame:
         reason: str,
         shadow_obs: native.Observation | None,
         gui_obs: native.Observation | None,
+        *,
+        extra_item: MirrorItem | None = None,
     ) -> None:
         if self._output_directory is None:
             return
@@ -1723,6 +1852,7 @@ class ShadowAheadGame:
                 shadow_obs.location.model_dump() if shadow_obs is not None else None
             ),
             "gui_location": gui_obs.location.model_dump() if gui_obs is not None else None,
+            "unsynced_pending_steps": self._pending_queue_summary(extra_item=extra_item),
         }
         with suppress(OSError):
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1975,6 +2105,9 @@ class ShadowAheadGame:
                         if terminal_item.shadow_after is None or not isinstance(
                             terminal_item.shadow_after.state, native.TerminalState
                         ):
+                            await self._trigger_divergence(
+                                "terminal_shadow_state_missing", terminal_item, None
+                            )
                             return TerminalDrainOutcome.DIVERGED
                         gui_terminal = await self._read_gui_observation()
                         if (
@@ -1983,6 +2116,9 @@ class ShadowAheadGame:
                             or gui_terminal.state.result
                             is not terminal_item.shadow_after.state.result
                         ):
+                            await self._trigger_divergence(
+                                "terminal_result_mismatch", terminal_item, gui_terminal
+                            )
                             return TerminalDrainOutcome.DIVERGED
                         return TerminalDrainOutcome.CONFIRMED_TERMINAL
                     rem_sleep = deadline - clock()
@@ -1996,6 +2132,10 @@ class ShadowAheadGame:
             return TerminalDrainOutcome.PAUSED_OR_TIMEOUT
 
     async def _fallback_to_direct_gui(self, reason: str) -> None:
+        if self._mode is MirrorMode.SHADOW_AHEAD and (
+            self._diverged_reason is not None or not self._pending_queue_empty()
+        ):
+            self._notify_divergence_once(reason, None, None)
         if self._diagnostics is not None and self._mode is MirrorMode.SHADOW_AHEAD:
             self._diagnostics.emit(
                 Event(
@@ -2007,6 +2147,15 @@ class ShadowAheadGame:
         await self._close_shadow()
 
     async def _close_shadow(self) -> None:
+        if self._mode is MirrorMode.SHADOW_AHEAD and (
+            self._diverged_reason is not None or not self._pending_queue_empty()
+        ):
+            reason = self._diverged_reason or (
+                "gui_lifetime_ended_before_drain"
+                if self._gui_ended
+                else "shadow_closed_before_drain"
+            )
+            self._notify_divergence_once(reason, None, None)
         task = self._mirror_task
         self._mirror_task = None
         shadow = self._shadow
@@ -2027,6 +2176,7 @@ class ShadowAheadGame:
             self._active_item_done.set()
             self._mirror_resume_gate.set()
             self._diverged_reason = None
+            self._divergence_reported = False
             self._gui_paused_in_mirror = False
             self._confirmed_terminal_item = None
             self._batch_gate_pending = False

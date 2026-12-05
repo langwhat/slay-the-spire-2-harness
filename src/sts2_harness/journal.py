@@ -226,6 +226,8 @@ class Manifest(native.WireModel):
     materials: SessionMaterials
     capacity_policy: CapacityPolicy = CapacityPolicy()
     minimal: bool = False
+    shadow_ahead: bool = False
+    lookahead_policy: str | None = None
     run_context_policy: Literal["node_local_v1", "act_local_v1"] = "act_local_v1"
     deck_context_policy: DeckContextPolicy = DeckContextPolicy.NODE_LOCAL_V1
     state_format: Literal["sections_v2"] = "sections_v2"
@@ -327,6 +329,7 @@ class SceneVariant(native.WireModel):
 
 class GapCause(StrEnum):
     STORAGE_UNAVAILABLE = "storage_unavailable"
+    SHADOW_DIVERGENCE = "shadow_divergence"
 
 
 class RecordingAvailability(native.WireModel):
@@ -1763,6 +1766,10 @@ class Journal:
             )
         self._native_failures.clear()
 
+    @property
+    def current_sequence(self) -> int:
+        return self._sequence
+
     def end(self) -> None:
         self._finish_native_failures()
         self._active_request = None
@@ -1770,10 +1777,61 @@ class Journal:
         self._active_attempt = 0
         self.diagnostics.finished()
 
+    @staticmethod
+    def _upsert_gap(connection: sqlite3.Connection, gap: Gap) -> None:
+        row = connection.execute(
+            "SELECT last_sequence, cause FROM gaps WHERE first_sequence = ?",
+            (gap.first_sequence,),
+        ).fetchone()
+        if row is None:
+            connection.execute(
+                "INSERT INTO gaps VALUES (?,?,?)",
+                (gap.first_sequence, gap.last_sequence, gap.cause.value),
+            )
+            return
+        existing_last, existing_cause = int(row[0]), str(row[1])
+        merged_last = max(existing_last, gap.last_sequence)
+        merged_cause = (
+            GapCause.SHADOW_DIVERGENCE.value
+            if (
+                existing_cause == GapCause.SHADOW_DIVERGENCE.value
+                or gap.cause is GapCause.SHADOW_DIVERGENCE
+            )
+            else existing_cause
+        )
+        connection.execute(
+            "UPDATE gaps SET last_sequence = ?, cause = ? WHERE first_sequence = ?",
+            (merged_last, merged_cause, gap.first_sequence),
+        )
+
+    def record_shadow_divergence(self, *, first_sequence: int | None = None) -> None:
+        if self._read_only:
+            return
+        current = max(1, self._sequence)
+        first = (
+            max(1, min(first_sequence, current))
+            if first_sequence is not None and first_sequence > 0
+            else current
+        )
+        self._boundary = None
+        gap = Gap(
+            first_sequence=first,
+            last_sequence=current,
+            cause=GapCause.SHADOW_DIVERGENCE,
+        )
+        self._pending_gaps.append(gap)
+        with self._storage() as connection:
+            if connection is None:
+                return
+
     def _mark_gap(self, error: OSError | sqlite3.DatabaseError) -> None:
         self._boundary = None
         self._storage_error = GapCause.STORAGE_UNAVAILABLE
-        if self._pending_gaps and self._pending_gaps[-1].last_sequence >= self._sequence - 1:
+        if (
+            self._pending_gaps
+            and self._pending_gaps[-1].cause is GapCause.STORAGE_UNAVAILABLE
+            and self._pending_gaps[-1].last_sequence >= self._sequence - 1
+        ):
             previous = self._pending_gaps.pop()
             self._pending_gaps.append(
                 Gap(first_sequence=previous.first_sequence, last_sequence=self._sequence)
@@ -1796,10 +1854,7 @@ class Journal:
             return
         try:
             for gap in self._pending_gaps:
-                connection.execute(
-                    "INSERT OR REPLACE INTO gaps VALUES (?,?,?)",
-                    (gap.first_sequence, gap.last_sequence, gap.cause.value),
-                )
+                self._upsert_gap(connection, gap)
         except (sqlite3.ProgrammingError, sqlite3.IntegrityError):
             connection.close()
             raise

@@ -297,6 +297,33 @@ def test_shop_review_triggers_and_counterfactual_guards() -> None:
         is None
     )
 
+    # A potion offer disabled even while an empty slot already exists (e.g., Sozu) is not counted
+    # as purchasable merely because another potion was discarded earlier in the batch.
+    blocked_pot = _shop_observation(
+        gold=200,
+        deck_size=30,
+        owned_potions=1,
+        empty_potion_slots=1,
+        potion_prices=(50,),
+        with_curse=True,
+        removal_price=75,
+    )
+    assert isinstance(blocked_pot.state, native.RunState)
+    blocked_actions = tuple(
+        a.model_copy(update={"enabled": False}) if a.ref == "buy_potion_1" else a
+        for a in blocked_pot.state.actions
+    )
+    blocked_pot = blocked_pot.model_copy(
+        update={"state": blocked_pot.state.model_copy(update={"actions": blocked_actions})}
+    )
+    discard_then_blocked = ActionProposal(
+        (
+            ActionStep(ActionKind.DISCARD_POTION, "pot:1"),
+            ActionStep(ActionKind.INTERACT, "buy_potion_1"),
+        )
+    )
+    assert review_shop_proposal(blocked_pot, discard_then_blocked) is None
+
     # 2. Trailing over-budget / duplicate / invalid steps cannot bypass curse-skip review.
     for trailing in (
         ActionStep(ActionKind.INTERACT, "buy_relic_1"),  # 75 + 160 > 200 over-budget

@@ -56,6 +56,7 @@ class DeckStatistics:
         self._session: tuple[str, str | None] | None = None
         self._battles: dict[str | None, _BattleSample] = {}
         self._choices: dict[int | None, Counter[bool]] = {}
+        self._known_deck: frozenset[str] | None = None
 
     def _enter(self, observation: native.Observation) -> None:
         location = observation.location
@@ -64,15 +65,30 @@ class DeckStatistics:
             return
         self._battles.clear()
         self._choices.clear()
+        self._known_deck = None
         self._session = session
 
     def _record_battle(
-        self, observation: native.Observation, cards: tuple[native.NamedDefinition, ...]
+        self,
+        observation: native.Observation,
+        cards: tuple[native.NamedDefinition, ...],
+        *,
+        from_combat: bool,
     ) -> None:
         self._enter(observation)
         node_id = observation.location.node_id
         existing = self._battles.get(node_id)
-        owned = existing.owned if existing is not None else _playable_deck_ids(observation)
+        owned: frozenset[str]
+        if existing is not None:
+            owned = existing.owned
+        elif from_combat:
+            owned = _playable_deck_ids(observation)
+        elif self._known_deck is not None:
+            owned = self._known_deck
+        else:
+            # First observation of this run already arrived post-battle (e.g., takeover on
+            # rewards after a card was added); keep real play counts without guessing owned cards.
+            owned = frozenset()
         self._battles[node_id] = _BattleSample(played=cards, owned=owned)
         if len(self._battles) > 5:
             del self._battles[next(iter(self._battles))]
@@ -80,14 +96,22 @@ class DeckStatistics:
     def capture(self, observation: native.Observation, history: native.HistoryData) -> None:
         if not isinstance(observation.state, native.CombatState):
             return
-        self._record_battle(observation, history.cards_played_this_combat)
+        self._record_battle(observation, history.cards_played_this_combat, from_combat=True)
+        self._known_deck = _playable_deck_ids(observation)
 
     def observe(self, observation: native.Observation) -> None:
-        if (
-            isinstance(observation.state, native.RunState)
-            and observation.state.battle_cards_played is not MISSING
-        ):
-            self._record_battle(observation, observation.state.battle_cards_played)
+        if isinstance(observation.state, native.CombatState):
+            self._enter(observation)
+            self._known_deck = _playable_deck_ids(observation)
+            return
+        if not isinstance(observation.state, native.RunState):
+            return
+        self._enter(observation)
+        if observation.state.battle_cards_played is not MISSING:
+            self._record_battle(
+                observation, observation.state.battle_cards_played, from_combat=False
+            )
+        self._known_deck = _playable_deck_ids(observation)
 
     def record_choice(
         self, observation: native.Observation, taken: bool, *, count: int = 1

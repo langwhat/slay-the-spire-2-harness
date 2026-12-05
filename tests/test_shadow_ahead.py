@@ -1499,3 +1499,154 @@ def test_mid_decision_shadow_activation_preserves_caller_step_in_receipt() -> No
                 await game.aclose()
 
     asyncio.run(scenario())
+
+
+def test_shadow_divergence_records_journal_gap_manifest_and_artifact_queue(tmp_path: Path) -> None:
+    import json
+
+    from sts2_harness.journal import GapCause, Journal, Manifest, RecordedGame, SessionMaterials
+
+    async def scenario() -> None:
+        sh_n1 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+        )
+        sh_n2 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:1",
+        )
+        # GUI diverges immediately (different gold on n1) when mirror executes the settled step.
+        gui_n1 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+            gold=99,
+        )
+        gui_diverged = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            action_ref="interaction:1:1",
+            gold=555,
+        )
+
+        class _DivergingGuiServer(_FakeModServer):
+            def __init__(self) -> None:
+                super().__init__(
+                    [gui_n1],
+                    bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+                )
+                self._state_reads = 0
+
+            async def handle(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/state":
+                    self._state_reads += 1
+                    if self._state_reads >= 3:
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status": "completed",
+                                "observation": gui_diverged.model_dump(mode="json"),
+                            },
+                        )
+                return await super().handle(request)
+
+        gui_server = _DivergingGuiServer()
+        sh_server = _FakeModServer([sh_n1, sh_n2])
+        spawner = _FakeSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        manifest = Manifest(
+            materials=SessionMaterials(
+                entry_documents_enabled=False, act_guidance={}, battle_guidance=()
+            ),
+            recording_id="rec-div",
+            core_version="test",
+            game_instance_id="gui",
+            run_id="rg",
+            shadow_ahead=True,
+            lookahead_policy=LookaheadPolicy.BUFFER_1.value,
+            run_context_policy="act_local_v1",
+            initial_notes="",
+        )
+        archive_path = tmp_path / "archive.sqlite"
+        journal = Journal.create(archive_path, manifest)
+        try:
+            async with ModClient(
+                "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+            ) as gui_client:
+                gui_live = LiveGame(
+                    gui_client,
+                    namespace="gui",
+                    audit=journal,
+                    game_instance_id="gui",
+                    run_id="rg",
+                )
+                shadow = ShadowAheadGame(
+                    gui_client,
+                    gui_live,
+                    spawner,
+                    gui_instance_id="gui",
+                    gui_run_id="rg",
+                    policy=LookaheadPolicy.BUFFER_1,
+                    output_directory=tmp_path,
+                    on_divergence=lambda _reason, first_seq: journal.record_shadow_divergence(
+                        first_sequence=first_seq
+                    ),
+                    sequence_provider=lambda: journal.current_sequence,
+                    transient_settle_seconds=0.05,
+                )
+                recorded = RecordedGame(shadow, journal)
+                try:
+                    assert unwrap(await recorded.admit()).allowed
+                    assert shadow.mode is MirrorMode.SHADOW_AHEAD
+                    route = native.RouteKey(
+                        game_instance_id="gui",
+                        run_id="rg",
+                        node_id="n1",
+                        owner=native.DecisionOwner.RUN,
+                    )
+                    step = native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    unwrap(await recorded.settle(route, step))
+                    diverged_seq = journal.current_sequence
+                    # Wait for mirror task to detect divergence on GUI gold=555.
+                    for _ in range(40):
+                        if shadow.diverged_reason is not None:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert shadow.diverged_reason is not None
+                finally:
+                    await shadow.aclose()
+        finally:
+            journal.close()
+
+        reopened = Journal.open(archive_path)
+        try:
+            assert reopened.manifest.shadow_ahead is True
+            assert reopened.manifest.lookahead_policy == LookaheadPolicy.BUFFER_1.value
+            div_gaps = [gap for gap in reopened.gaps if gap.cause is GapCause.SHADOW_DIVERGENCE]
+            assert len(div_gaps) == 1
+            assert div_gaps[0].first_sequence == diverged_seq
+        finally:
+            reopened.close()
+
+        artifact = tmp_path / "shadow-divergence-1.json"
+        assert artifact.exists()
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+        assert len(payload["unsynced_pending_steps"]) >= 1
+        assert payload["unsynced_pending_steps"][0]["step_kind"] == "interact"
+        assert payload["unsynced_pending_steps"][0]["journal_sequence"] == diverged_seq
+
+    asyncio.run(scenario())

@@ -409,19 +409,21 @@ def test_execution_observes_post_battle_cards_played_automatically() -> None:
             )
             observed = await execution.observe()
             _, uses = stats.view(observed)
-            assert uses == {"CARD.0": 0, "CARD.STRIKE": 1, "CARD.BASH": 1}
+            # First takeover post-battle keeps real play counts without guessing unplayed 0s.
+            assert uses == {"CARD.STRIKE": 1, "CARD.BASH": 1}
 
     asyncio.run(scenario())
 
 
 def test_newly_added_cards_do_not_receive_zero_observed_plays_until_fought() -> None:
     statistics = DeckStatistics()
-    battle_one = observation(1, 1)
-    assert isinstance(battle_one.state, native.RunState)
-    battle_one = battle_one.model_copy(
+    pre_battle = observation(1, 1)
+    assert isinstance(pre_battle.state, native.RunState)
+    statistics.observe(pre_battle)
+    battle_one = pre_battle.model_copy(
         update={
-            "location": battle_one.location.model_copy(update={"node_id": "battle-1"}),
-            "state": battle_one.state.model_copy(
+            "location": pre_battle.location.model_copy(update={"node_id": "battle-1"}),
+            "state": pre_battle.state.model_copy(
                 update={
                     "battle_cards_played": (
                         native.NamedDefinition(name="Card 0", definition_id="CARD.0"),
@@ -452,6 +454,12 @@ def test_newly_added_cards_do_not_receive_zero_observed_plays_until_fought() -> 
     stats_after_pick, uses_after_pick = statistics.view(after_pick)
     assert stats_after_pick["battles_observed"] == 1
     assert uses_after_pick == {"CARD.0": 1, "CARD.1": 0}
+
+    # A fresh session taking over directly on after_pick must not mark CARD.NEW as 0 plays.
+    takeover_stats = DeckStatistics()
+    takeover_stats.observe(after_pick)
+    _, takeover_uses = takeover_stats.view(after_pick)
+    assert takeover_uses == {"CARD.0": 1}
 
     # Once a subsequent battle completes with CARD.NEW owned and unplayed, it gets 0.
     battle_two = after_pick.model_copy(

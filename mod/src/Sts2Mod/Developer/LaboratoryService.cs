@@ -355,19 +355,41 @@ internal sealed class LaboratoryService(
                 return $"Enchantment '{add.EnchantmentId}' cannot be applied to '{add.Id}'.";
         }
 
-        // Compute effective relics after relic mutations (which run before card mutations) so Deck
-        // AddCards/Deck replacement accurately account for Egg auto-upgrades.
-        var effectiveRelics = new HashSet<string>(
-            recipe.Relics is not null
-                ? recipe.Relics
-                : player.Relics.Select(relic => relic.Id.ToString()),
-            StringComparer.Ordinal);
-        if (recipe.Relics is null)
+        // Validate RemoveRelics sequentially and compute effective relics after relic mutations
+        // (which run before card and potion mutations) so Egg auto-upgrades, Sozu, and slot changes
+        // are accurately pre-checked before any mutation occurs.
+        var simulatedRelics = player.Relics.Select(relic => relic.Id.ToString()).ToList();
+        var effectiveRelics = new HashSet<string>(StringComparer.Ordinal);
+        var simPotionSlots = player.PotionSlots.Count;
+        var simOccupiedPotions = player.Potions.Count();
+        if (recipe.Relics is not null)
+        {
+            foreach (var id in recipe.Relics)
+            {
+                effectiveRelics.Add(id);
+                var (addedSlots, procuredPotions) = AddedPotionCapacityOnObtain(catalogs.Relics[id]);
+                simPotionSlots += addedSlots;
+                simOccupiedPotions = Math.Min(simPotionSlots, simOccupiedPotions + procuredPotions);
+            }
+        }
+        else
         {
             foreach (var id in recipe.RemoveRelics ?? [])
-                effectiveRelics.Remove(id);
-            foreach (var id in recipe.AddRelics ?? [])
+            {
+                if (!simulatedRelics.Remove(id))
+                    return $"Cannot remove relic '{id}'; player does not own enough copies.";
+            }
+            foreach (var id in simulatedRelics)
                 effectiveRelics.Add(id);
+            foreach (var id in recipe.AddRelics ?? [])
+            {
+                if (effectiveRelics.Add(id))
+                {
+                    var (addedSlots, procuredPotions) = AddedPotionCapacityOnObtain(catalogs.Relics[id]);
+                    simPotionSlots += addedSlots;
+                    simOccupiedPotions = Math.Min(simPotionSlots, simOccupiedPotions + procuredPotions);
+                }
+            }
         }
         bool HasMatchingEgg(CardModel probe) =>
             effectiveRelics.Any(id =>
@@ -454,12 +476,6 @@ internal sealed class LaboratoryService(
             }
         }
 
-        foreach (var id in recipe.RemoveRelics ?? [])
-        {
-            if (player.Relics.All(relic => relic.Id.ToString() != id))
-                return $"Cannot remove relic '{id}'; player does not own it.";
-        }
-
         var ownedPotions = player.Potions.Select(p => p.Id.ToString()).ToList();
         foreach (var id in recipe.RemovePotions ?? [])
         {
@@ -467,7 +483,39 @@ internal sealed class LaboratoryService(
                 return $"Cannot remove potion '{id}'; player does not own enough copies.";
         }
 
+        var hasSozu = effectiveRelics.Any(id => catalogs.Relics.TryGetValue(id, out var relic) && relic is Sozu);
+        if (hasSozu && ((recipe.Potions is { Length: > 0 }) || (recipe.AddPotions is { Length: > 0 })))
+            return "Cannot procure potions while RELIC.SOZU is active.";
+
+        if (recipe.Potions is not null)
+        {
+            if (recipe.Potions.Length > simPotionSlots)
+                return $"Cannot procure {recipe.Potions.Length} potion(s); only {simPotionSlots} slot(s) available.";
+        }
+        else if (recipe.AddPotions is { Length: > 0 })
+        {
+            var remainingOccupied = Math.Max(0, simOccupiedPotions - (recipe.RemovePotions?.Length ?? 0));
+            var requiredSlots = remainingOccupied + recipe.AddPotions.Length;
+            if (requiredSlots > simPotionSlots)
+                return $"Cannot add {recipe.AddPotions.Length} potion(s); {remainingOccupied} occupied plus {recipe.AddPotions.Length} exceeds {simPotionSlots} slot(s).";
+        }
+
         return null;
+    }
+
+    private static (int AddedSlots, int ProcuredPotions) AddedPotionCapacityOnObtain(RelicModel relic)
+    {
+        var addedSlots = relic is PotionBelt or PhialHolster or AlchemicalCoffer
+            && relic.DynamicVars.TryGetValue("PotionSlots", out var slotVar)
+            ? Math.Max(0, slotVar.IntValue)
+            : 0;
+        var procuredPotions = relic switch
+        {
+            AlchemicalCoffer => addedSlots,
+            PhialHolster when relic.DynamicVars.TryGetValue("Potions", out var potionVar) => Math.Max(0, potionVar.IntValue),
+            _ => 0,
+        };
+        return (addedSlots, procuredPotions);
     }
 
     private static async Task ExecuteMutationsOnGameThreadAsync(
@@ -578,7 +626,12 @@ internal sealed class LaboratoryService(
                 throw new InvalidOperationException($"Missing targets while upgrading '{match.Id}' in {match.Pile}.");
             markMutated();
             foreach (var card in targets)
+            {
+                var beforeLevel = card.CurrentUpgradeLevel;
                 CardCmd.Upgrade(card, CardPreviewStyle.None);
+                if (card.CurrentUpgradeLevel <= beforeLevel)
+                    throw new InvalidOperationException($"Failed to upgrade '{match.Id}' in {match.Pile}.");
+            }
         }
 
         // 3. Potions (replace or incremental remove then add)
@@ -649,6 +702,64 @@ internal sealed class LaboratoryService(
         }
         if (recipe.Gold is not null && player.Gold != recipe.Gold.Value)
             throw new InvalidOperationException($"Gold settled to {player.Gold} instead of {recipe.Gold.Value}.");
+        if (recipe.Relics is not null)
+        {
+            var expectedCounts = recipe.Relics.GroupBy(id => id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            var actualCounts = player.Relics.GroupBy(relic => relic.Id.ToString(), StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            if (expectedCounts.Count != actualCounts.Count || expectedCounts.Any(kv => !actualCounts.TryGetValue(kv.Key, out var n) || n != kv.Value))
+                throw new InvalidOperationException("Final Relics did not match requested full relic replacement.");
+        }
+        else if (recipe.AddRelics is { Length: > 0 })
+        {
+            var actualRelics = player.Relics.Select(relic => relic.Id.ToString()).ToHashSet(StringComparer.Ordinal);
+            foreach (var expectedId in recipe.AddRelics)
+            {
+                if (!actualRelics.Contains(expectedId))
+                    throw new InvalidOperationException($"Relic '{expectedId}' missing after add_relics.");
+            }
+        }
+        if (recipe.Deck is not null)
+        {
+            var expectedCounts = recipe.Deck.GroupBy(id => id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            foreach (var match in recipe.RemoveCards ?? [])
+            {
+                if (match.Pile != LaboratoryPile.Deck)
+                    continue;
+                if (expectedCounts.TryGetValue(match.Id, out var current))
+                {
+                    var next = current - match.Count;
+                    if (next > 0)
+                        expectedCounts[match.Id] = next;
+                    else
+                        expectedCounts.Remove(match.Id);
+                }
+            }
+            foreach (var add in recipe.AddCards ?? [])
+            {
+                if (add.Pile != LaboratoryPile.Deck)
+                    continue;
+                expectedCounts[add.Id] = expectedCounts.TryGetValue(add.Id, out var current) ? current + 1 : 1;
+            }
+            var actualCounts = player.Deck.Cards.GroupBy(c => c.Id.ToString(), StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            if (expectedCounts.Count != actualCounts.Count || expectedCounts.Any(kv => !actualCounts.TryGetValue(kv.Key, out var n) || n != kv.Value))
+                throw new InvalidOperationException("Final Deck cards did not match requested deck replacement.");
+        }
+        if (recipe.Potions is not null)
+        {
+            var expectedCounts = recipe.Potions.GroupBy(id => id, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            var actualCounts = player.Potions.GroupBy(p => p.Id.ToString(), StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            if (expectedCounts.Count != actualCounts.Count || expectedCounts.Any(kv => !actualCounts.TryGetValue(kv.Key, out var n) || n != kv.Value))
+                throw new InvalidOperationException("Final Potions did not match requested potion replacement.");
+        }
+        else if (recipe.AddPotions is { Length: > 0 })
+        {
+            var actualCounts = player.Potions.GroupBy(p => p.Id.ToString(), StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+            foreach (var group in recipe.AddPotions.GroupBy(id => id, StringComparer.Ordinal))
+            {
+                if (!actualCounts.TryGetValue(group.Key, out var n) || n < group.Count())
+                    throw new InvalidOperationException($"Potion '{group.Key}' count ({n}) below requested add_potions count ({group.Count()}).");
+            }
+        }
     }
 
     private static PileType ToPileType(LaboratoryPile pile) => pile switch

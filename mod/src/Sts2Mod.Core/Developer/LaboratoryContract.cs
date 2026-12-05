@@ -226,6 +226,8 @@ public sealed record LaboratoryScenario(
             throw new ArgumentException("Combat pile card mutations require Combat phase.");
         if (Potions is not null && Relics is null && AddRelics is null && Potions.Length > state.PotionSlotCount)
             throw new ArgumentException("Requested potions exceed available potion slots.");
+        if (AddPotions is not null && Relics is null && AddRelics is null && AddPotions.Length > state.PotionSlotCount)
+            throw new ArgumentException("Requested add_potions exceed available potion slots.");
         var effectiveMaxHp = MaxHp ?? state.MaxHp;
         if (Hp is not null && Relics is null && AddRelics is null && Hp > effectiveMaxHp)
             throw new ArgumentException("Requested hp exceeds effective max_hp.");

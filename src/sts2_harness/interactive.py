@@ -191,6 +191,8 @@ async def run_interactive(
                 archive = directory / recording_id / "archive.sqlite"
                 manifest = Manifest(
                     minimal=configuration.minimal,
+                    shadow_ahead=configuration.shadow_ahead,
+                    lookahead_policy=lookahead_policy.value if configuration.shadow_ahead else None,
                     deck_context_policy=DeckContextPolicy.ACT_LOCAL_V1,
                     capacity_policy=CapacityPolicy.for_configuration(model),
                     materials=materials.settings

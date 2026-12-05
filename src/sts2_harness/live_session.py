@@ -72,7 +72,13 @@ async def live_session(
             await resources.enter_async_context(model)
             for purpose in ModelPurpose:
                 models[purpose] = model.for_purpose(purpose, recording_id=manifest.recording_id)
-        journal = Journal.create(archive_path, manifest, diagnostics=diagnostics)
+        effective_manifest = manifest.model_copy(
+            update={
+                "shadow_ahead": shadow_spawner is not None,
+                "lookahead_policy": lookahead_policy.value if shadow_spawner is not None else None,
+            }
+        )
+        journal = Journal.create(archive_path, effective_manifest, diagnostics=diagnostics)
         journal.diagnostics.set_native_card_preview(present_card_rewards)
 
         def close_recording() -> None:
@@ -104,6 +110,10 @@ async def live_session(
                 policy=lookahead_policy,
                 diagnostics=journal.diagnostics,
                 output_directory=archive_path.parent,
+                on_divergence=lambda _reason, first_seq: journal.record_shadow_divergence(
+                    first_sequence=first_seq
+                ),
+                sequence_provider=lambda: journal.current_sequence,
                 wait=wait,
                 stop_requested=stop_requested,
             )
