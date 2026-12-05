@@ -394,6 +394,8 @@ class ExternalBackend:
             diagnostics=self._diagnostics,
             display=self._client.display if self._display_reasons else None,
             present_pile=self._client.present_pile if self._pile_showcase else None,
+            read_status=self._client.status if self._pile_showcase else None,
+            wait=self._wait,
         )
         documents = (
             self._materials.documents(MaterialContext(ascension=resolved_ascension, minimal=False))

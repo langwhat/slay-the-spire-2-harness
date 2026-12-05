@@ -12,6 +12,7 @@ using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.HoverTips;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.Capstones;
+using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Nodes.Screens.Overlays;
 using MegaCrit.Sts2.Core.Runs;
@@ -80,6 +81,7 @@ internal sealed class PileShowcasePresenter
         public NCardHolder? HoveredHolder;
         public ShowcasePhase Phase = ShowcasePhase.WaitOpenSettle;
         public double PhaseStartedAtSec = startedAtSec;
+        public double? OpenSettleTimerStartedAtSec;
         public int OpenFrames;
         public int AllocateWaitFrames;
         public List<CardModel> TargetCards = [];
@@ -93,17 +95,23 @@ internal sealed class PileShowcasePresenter
     }
 
     private readonly AgentControlState _control;
+    private readonly object _inputAdmission;
     private readonly Func<bool> _isBusyExternal;
     private readonly PetBridgeLaserClient _laserClient;
     private readonly PileShowcaseQueue _queue = new();
-    private ActiveShowcase? _active;
+    private readonly ManualResetEventSlim _idleEvent = new(initialState: true);
+    private volatile bool _starting;
+    private volatile bool _cancelRequested;
+    private volatile ActiveShowcase? _active;
 
     public PileShowcasePresenter(
         AgentControlState control,
+        object inputAdmission,
         Func<bool> isBusyExternal,
         PetBridgeLaserClient? laserClient = null)
     {
         _control = control;
+        _inputAdmission = inputAdmission;
         _isBusyExternal = isBusyExternal;
         _laserClient = laserClient ?? PetBridgeLaserClient.Shared;
         Transport = new PileShowcaseTransport(SubmitAsync);
@@ -111,7 +119,18 @@ internal sealed class PileShowcasePresenter
 
     public PileShowcaseTransport Transport { get; }
 
-    public bool IsBusy => _active is not null;
+    public bool IsBusy => _starting || _active is not null;
+
+    public bool HasQueued => !_queue.IsEmpty;
+
+    public void RequestCancel()
+    {
+        _queue.DrainAll(PileShowcaseStatus.Skipped);
+        if (IsBusy)
+            _cancelRequested = true;
+    }
+
+    public bool WaitUntilIdle(TimeSpan timeout) => _idleEvent.Wait(timeout);
 
     public void Advance(StepLocation location, NativeInputReadiness readiness)
     {
@@ -147,8 +166,17 @@ internal sealed class PileShowcasePresenter
         if (active is null)
             return;
 
-        _active = null;
-        CloseAndCleanupResources(active);
+        try
+        {
+            CloseAndCleanupResources(active);
+        }
+        finally
+        {
+            _active = null;
+            _cancelRequested = false;
+            _idleEvent.Set();
+        }
+
         active.Reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Aborted, active.ShownCards));
     }
 
@@ -185,8 +213,9 @@ internal sealed class PileShowcasePresenter
             }
 
             if (_active is not null
+                || _starting
                 || _isBusyExternal()
-                || readiness is not (NativeInputReadiness.Ready or NativeInputReadiness.Selection))
+                || readiness != NativeInputReadiness.Ready)
             {
                 reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Skipped));
                 return false;
@@ -215,7 +244,7 @@ internal sealed class PileShowcasePresenter
                 return false;
             }
 
-            if (HasBlockingModalOrInspectScreen())
+            if (HasBlockingModalOrInspectScreen() || HasActiveCardSelection())
             {
                 reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Skipped));
                 return false;
@@ -246,34 +275,76 @@ internal sealed class PileShowcasePresenter
             var overlayBeforeOpen = NOverlayStack.Instance is { } overlays && GodotObject.IsInstanceValid(overlays)
                 ? overlays.Peek()
                 : null;
+            var screenBeforeOpen = capstone.CurrentCapstoneScreen;
 
-            var opened = OpenNativePileScreen(request.Pile, targetPile, player);
-            if (opened is null
-                || opened is not Node openedNode
-                || !GodotObject.IsInstanceValid(openedNode)
-                || !ReferenceEquals(capstone.CurrentCapstoneScreen, opened))
+            lock (_inputAdmission)
             {
-                if (opened is not null
-                    && GodotObject.IsInstanceValid(capstone)
-                    && ReferenceEquals(capstone.CurrentCapstoneScreen, opened))
+                if (!_control.IsRunning || _active is not null || _starting || _isBusyExternal())
                 {
-                    TryCloseOwnedCapstone(opened);
+                    reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Skipped));
+                    return false;
                 }
+
+                _cancelRequested = false;
+                _starting = true;
+                _idleEvent.Reset();
+            }
+
+            var started = false;
+            try
+            {
+                ICapstoneScreen? opened;
+                try
+                {
+                    opened = OpenNativePileScreen(request.Pile, targetPile, player);
+                }
+                catch (Exception openError)
+                {
+                    GD.PrintErr($"[sts2agent] Pile showcase open failed: {openError.Message}");
+                    TryCloseLeakedCapstone(capstone, screenBeforeOpen);
+                    reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Skipped));
+                    return false;
+                }
+
+                if (opened is null
+                    || opened is not Node openedNode
+                    || !GodotObject.IsInstanceValid(openedNode)
+                    || !ReferenceEquals(capstone.CurrentCapstoneScreen, opened))
+                {
+                    TryCloseLeakedCapstone(capstone, screenBeforeOpen);
+                    reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Skipped));
+                    return false;
+                }
+
+                var now = NowSeconds();
+                _active = new ActiveShowcase(
+                    request,
+                    expectedLocation,
+                    isCombatContext,
+                    reply,
+                    opened,
+                    openedNode,
+                    overlayBeforeOpen,
+                    now);
+                started = true;
+                return true;
+            }
+            catch (Exception error)
+            {
+                GD.PrintErr($"[sts2agent] Pile showcase start skipped: {error.Message}");
+                TryCloseLeakedCapstone(capstone, screenBeforeOpen);
                 reply.TrySetResult(PileShowcaseTransport.ReplyJson(PileShowcaseStatus.Skipped));
                 return false;
             }
-
-            var now = NowSeconds();
-            _active = new ActiveShowcase(
-                request,
-                expectedLocation,
-                isCombatContext,
-                reply,
-                opened,
-                openedNode,
-                overlayBeforeOpen,
-                now);
-            return true;
+            finally
+            {
+                _starting = false;
+                if (!started)
+                {
+                    _cancelRequested = false;
+                    _idleEvent.Set();
+                }
+            }
         }
         catch (Exception error)
         {
@@ -334,6 +405,8 @@ internal sealed class PileShowcasePresenter
 
     private bool ShouldAbort(ActiveShowcase active, StepLocation location, double now)
     {
+        if (_cancelRequested)
+            return true;
         if (now - active.StartedAtSec >= HardTimeoutSeconds)
             return true;
         if (Engine.GetMainLoop() is not SceneTree tree || tree.Paused)
@@ -374,7 +447,16 @@ internal sealed class PileShowcasePresenter
     private void AdvanceWaitOpenSettle(ActiveShowcase active, double now)
     {
         active.OpenFrames++;
-        if (active.OpenFrames < MinInitFrames || now - active.PhaseStartedAtSec < OpenSettleSeconds)
+        if (active.OpenFrames < MinInitFrames)
+            return;
+
+        if (active.OpenSettleTimerStartedAtSec is null)
+        {
+            active.OpenSettleTimerStartedAtSec = now;
+            return;
+        }
+
+        if (now - active.OpenSettleTimerStartedAtSec.Value < OpenSettleSeconds)
             return;
 
         var grid = ResolveCardGrid(active.OwnedScreenNode);
@@ -587,7 +669,10 @@ internal sealed class PileShowcasePresenter
             return;
 
         var holder = grid.GetCardHolder(targetCard);
-        if (holder is null || !GodotObject.IsInstanceValid(holder) || !holder.IsInsideTree())
+        if (holder is null
+            || !GodotObject.IsInstanceValid(holder)
+            || !holder.IsInsideTree()
+            || !ReferenceEquals(holder.CardModel, targetCard))
         {
             active.CurrentCardCursor++;
             StartNextCardTarget(active, now);
@@ -605,8 +690,12 @@ internal sealed class PileShowcasePresenter
 
     private void AdvanceWaitHoverTransformFrame(ActiveShowcase active, double now)
     {
+        var targetCard = active.TargetCards[active.CurrentCardCursor];
         var holder = active.HoveredHolder;
-        if (holder is null || !GodotObject.IsInstanceValid(holder) || !holder.IsInsideTree())
+        if (holder is null
+            || !GodotObject.IsInstanceValid(holder)
+            || !holder.IsInsideTree()
+            || !ReferenceEquals(holder.CardModel, targetCard))
         {
             ClearHoverSafely(active);
             active.CurrentCardCursor++;
@@ -624,10 +713,33 @@ internal sealed class PileShowcasePresenter
 
     private void AdvanceHoverHold(ActiveShowcase active, double now)
     {
+        var targetCard = active.TargetCards[active.CurrentCardCursor];
+        var holder = active.HoveredHolder;
+        if (holder is null
+            || !GodotObject.IsInstanceValid(holder)
+            || !holder.IsInsideTree()
+            || !ReferenceEquals(holder.CardModel, targetCard))
+        {
+            ClearHoverSafely(active);
+            _laserClient.SendClear();
+            active.CurrentCardCursor++;
+            if (active.CurrentCardCursor < active.TargetCards.Count)
+            {
+                active.Phase = ShowcasePhase.InterCardGap;
+                active.PhaseStartedAtSec = now;
+                return;
+            }
+
+            var status = active.ShownCards > 0 ? PileShowcaseStatus.Shown : PileShowcaseStatus.Skipped;
+            BeginClose(active, status, now);
+            return;
+        }
+
         if (now - active.PhaseStartedAtSec < HoverHoldSeconds)
             return;
 
         ClearHoverSafely(active);
+        _laserClient.SendClear();
         active.CurrentCardCursor++;
 
         if (active.CurrentCardCursor < active.TargetCards.Count)
@@ -650,8 +762,8 @@ internal sealed class PileShowcasePresenter
 
     private void BeginClose(ActiveShowcase active, PileShowcaseStatus finalStatus, double now)
     {
-        CloseAndCleanupResources(active);
-        active.FinalStatus = finalStatus;
+        var closedCleanly = CloseAndCleanupResources(active);
+        active.FinalStatus = closedCleanly ? finalStatus : PileShowcaseStatus.Aborted;
         active.Phase = ShowcasePhase.WaitCloseSettle;
         active.PhaseStartedAtSec = now;
     }
@@ -662,14 +774,23 @@ internal sealed class PileShowcasePresenter
         if (elapsed < CloseSettleSeconds)
             return;
 
-        if (elapsed < OverlayRestoreMaxWaitSeconds && !IsOverlayVisibilityRestored(active.OverlayBeforeOpen))
+        var overlayRestored = IsOverlayVisibilityRestored(active.OverlayBeforeOpen);
+        if (!overlayRestored && elapsed < OverlayRestoreMaxWaitSeconds)
             return;
 
+        if (!overlayRestored && active.FinalStatus == PileShowcaseStatus.Shown)
+            active.FinalStatus = PileShowcaseStatus.Aborted;
+
+        if (active.OwnedScreen is not null && !CloseAndCleanupResources(active))
+            active.FinalStatus = PileShowcaseStatus.Aborted;
+
         _active = null;
+        _cancelRequested = false;
+        _idleEvent.Set();
         active.Reply.TrySetResult(PileShowcaseTransport.ReplyJson(active.FinalStatus, active.ShownCards));
     }
 
-    private void CloseAndCleanupResources(ActiveShowcase active)
+    private bool CloseAndCleanupResources(ActiveShowcase active)
     {
         try
         {
@@ -689,29 +810,50 @@ internal sealed class PileShowcasePresenter
             // Ignore fire-and-forget laser cleanup errors.
         }
 
-        var ownedScreen = active.OwnedScreen;
-        active.OwnedScreen = null;
-        active.OwnedScreenNode = null;
         active.Grid = null;
+        var ownedScreen = active.OwnedScreen;
+        if (ownedScreen is null)
+            return true;
 
-        if (ownedScreen is not null)
-            TryCloseOwnedCapstone(ownedScreen);
+        var closed = TryCloseOwnedCapstone(ownedScreen);
+        if (closed)
+        {
+            active.OwnedScreen = null;
+            active.OwnedScreenNode = null;
+        }
+
+        return closed;
     }
 
-    private static void TryCloseOwnedCapstone(ICapstoneScreen ownedScreen)
+    private static void TryCloseLeakedCapstone(NCapstoneContainer capstone, ICapstoneScreen? screenBeforeOpen)
+    {
+        if (!GodotObject.IsInstanceValid(capstone))
+            return;
+
+        var current = capstone.CurrentCapstoneScreen;
+        if (current is not null && !ReferenceEquals(current, screenBeforeOpen))
+            TryCloseOwnedCapstone(current);
+    }
+
+    private static bool TryCloseOwnedCapstone(ICapstoneScreen ownedScreen)
     {
         try
         {
-            if (NCapstoneContainer.Instance is { } capstone
-                && GodotObject.IsInstanceValid(capstone)
-                && ReferenceEquals(capstone.CurrentCapstoneScreen, ownedScreen))
+            if (NCapstoneContainer.Instance is not { } capstone
+                || !GodotObject.IsInstanceValid(capstone)
+                || !ReferenceEquals(capstone.CurrentCapstoneScreen, ownedScreen))
             {
-                capstone.Close();
+                return true;
             }
+
+            capstone.Close();
+            return !GodotObject.IsInstanceValid(capstone)
+                   || !ReferenceEquals(capstone.CurrentCapstoneScreen, ownedScreen);
         }
-        catch
+        catch (Exception error)
         {
-            // Ignore secondary teardown failures when closing capstone screens.
+            GD.PrintErr($"[sts2agent] Failed to close owned pile capstone screen: {error.Message}");
+            return false;
         }
     }
 
@@ -740,6 +882,26 @@ internal sealed class PileShowcasePresenter
         return false;
     }
 
+    private static bool HasActiveCardSelection()
+    {
+        if (CardSelectionInterceptor.GetPending() is not null)
+            return true;
+
+        if (NOverlayStack.Instance is { } overlays && GodotObject.IsInstanceValid(overlays))
+        {
+            var top = overlays.Peek();
+            if (top is NCardGridSelectionScreen
+                or NChooseACardSelectionScreen
+                or NChooseABundleSelectionScreen
+                or NCardRewardSelectionScreen)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool TryResolveTargetPile(
         PileShowcaseRequest request,
         IRunState run,
@@ -749,6 +911,9 @@ internal sealed class PileShowcasePresenter
     {
         targetPile = null;
 
+        if (HasActiveCardSelection())
+            return false;
+
         if (isCombatContext)
         {
             if (request.Pile != PileShowcasePile.Deck && request.ExpectedRoute.Owner != ObservationOwner.Combat)
@@ -756,8 +921,6 @@ internal sealed class PileShowcasePresenter
             if (!CombatManager.Instance.IsInProgress || CombatManager.Instance.IsOverOrEnding)
                 return false;
             if (NMapScreen.Instance is { IsOpen: true } map && GodotObject.IsInstanceValid(map))
-                return false;
-            if (CardSelectionInterceptor.GetPending() is not null)
                 return false;
             if (NPlayerHand.Instance is { } hand
                 && GodotObject.IsInstanceValid(hand)

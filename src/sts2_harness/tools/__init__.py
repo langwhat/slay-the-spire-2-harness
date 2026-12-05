@@ -76,26 +76,14 @@ from sts2_harness.tools.inputs import (
     StateQuery,
     tool_schema,
 )
+from sts2_harness.tools.inputs import (
+    ToolName as ToolName,
+)
 
 
 class QueryView(StrEnum):
     ROLE = "role"
     PUBLIC = "public"
-
-
-class ToolName(StrEnum):
-    COMBAT_ACT = "combat_act"
-    RUN_ACT = "run_act"
-    RUN_DECK_CHOICE = "run_deck_choice"
-    RUN_PLAN = "run_plan"
-    RUN_NEXT = "run_next"
-    RUN_NOTES = "run_notes"
-    RUN_SKILL = "run_skill"
-    COMBAT_SKILL = "combat_skill"
-    RUN_INSPECT = "run_inspect"
-    RUN_KNOWLEDGE = "run_knowledge"
-    COMBAT_INSPECT = "combat_inspect"
-    COMBAT_KNOWLEDGE = "combat_knowledge"
 
 
 def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:

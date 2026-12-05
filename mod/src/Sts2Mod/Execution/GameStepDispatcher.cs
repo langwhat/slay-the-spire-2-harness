@@ -77,11 +77,11 @@ internal sealed class GameStepDispatcher
         _mapPresenter = new MapInkPresenter(_gateway);
         _pileShowcase = new PileShowcasePresenter(
             control,
+            inputAdmission,
             isBusyExternal: () => externalInputBusy()
                                   || _rewardOpen.IsBusy
                                   || _gateway.HasPendingStep
-                                  || _gateway.Presentation is { Phase: PresentationPhase.Running or PresentationPhase.Verifying }
-                                  || _mapPresenter.IsBusy
+                                  || _mapPresenter.IsBlockingInput
                                   || _visualPresentation is { Cue.IsCompleted: false }
                                   || _confirmationScreen is not null
                                   || _submittedChoice is not null);
@@ -97,7 +97,16 @@ internal sealed class GameStepDispatcher
 
     public NativeReadPublication Project(NativeReadPublication publication) => _gateway.Project(publication);
 
-    public HttpReply Submit(string body) => _gateway.Submit(body);
+    public HttpReply Submit(string body)
+    {
+        if (_pileShowcase.IsBusy || _pileShowcase.HasQueued)
+        {
+            _pileShowcase.RequestCancel();
+            _pileShowcase.WaitUntilIdle(TimeSpan.FromMilliseconds(500));
+        }
+
+        return _gateway.Submit(body);
+    }
 
     public NativeStepStatus CurrentStatus() => _gateway.Status();
 

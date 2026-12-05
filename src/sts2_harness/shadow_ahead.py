@@ -5,7 +5,7 @@ import json
 from collections import deque
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
@@ -15,6 +15,7 @@ from sts2_harness.client import ClientUnavailable, DisplayResult, ModClient, Pil
 from sts2_harness.client import models as native
 from sts2_harness.deck import card_rewards
 from sts2_harness.diagnostics import Diagnostics, Event, EventKind
+from sts2_harness.execution import wait_after_pile_showcase_unavailable
 from sts2_harness.game import (
     Admitted,
     CardRewardClosed,
@@ -294,6 +295,8 @@ class ShadowAheadGame:
 
         self._pending_displays: list[QueuedDisplay] = []
         self._pending_pile_showcases: list[QueuedPileShowcase] = []
+        self._drain_depth: int = 0
+        self._active_pile_showcase_task: asyncio.Task[PilePresentResult] | None = None
         self._active_batch_id: int = 0
         self._gui_completed_batch_id: int = 0
         self._settled_in_current_batch: bool = False
@@ -957,6 +960,14 @@ class ShadowAheadGame:
     async def settle(
         self, route: native.RouteKey, step: native.NativeStep
     ) -> GameReply[Settlement]:
+        try:
+            return await self._settle_impl(route, step)
+        finally:
+            self._pending_pile_showcases.clear()
+
+    async def _settle_impl(
+        self, route: native.RouteKey, step: native.NativeStep
+    ) -> GameReply[Settlement]:
         caller_step = step
         if self._gui_ended:
             loc = self._gui_ended_location
@@ -1490,7 +1501,12 @@ class ShadowAheadGame:
                         return
                     finally:
                         if requeue:
-                            self._pending_items.appendleft(item)
+                            requeued = (
+                                replace(item, pile_showcases_before=())
+                                if item.pile_showcases_before
+                                else item
+                            )
+                            self._pending_items.appendleft(requeued)
                         self._active_item = None
                         self._active_item_done.set()
 
@@ -1661,11 +1677,7 @@ class ShadowAheadGame:
                     node_id=loc.node_id,
                     owner=loc.owner,
                 )
-                for showcase in item.pile_showcases_before:
-                    with suppress(ClientUnavailable):
-                        await self._gui_client.present_pile(
-                            gui_route, showcase.pile, showcase.cards
-                        )
+                await self._run_mirrored_pile_showcases(gui_route, item.pile_showcases_before)
             return False
 
         allow_unloaded = self._allow_unloaded_for(item.shadow_before)
@@ -1705,9 +1717,7 @@ class ShadowAheadGame:
             node_id=loc.node_id,
             owner=loc.owner,
         )
-        for showcase in item.pile_showcases_before:
-            with suppress(ClientUnavailable):
-                await self._gui_client.present_pile(gui_route, showcase.pile, showcase.cards)
+        await self._run_mirrored_pile_showcases(gui_route, item.pile_showcases_before)
 
         reply = await self._mirror_gui.settle(gui_route, gui_step)
         if isinstance(reply.outcome, LifetimeEnded):
@@ -2055,34 +2065,98 @@ class ShadowAheadGame:
         )
         return check.matched
 
-    async def _drain_on_shadow_failure(self) -> bool:
-        clock = asyncio.get_running_loop().time
-        deadline = clock() + _SHADOW_CRASH_DRAIN_TIMEOUT_SECONDS
-        while (
-            (
-                not self._gui_idle.is_set()
-                or bool(self._pending_items)
-                or self._active_item is not None
-            )
-            and self._diverged_reason is None
-            and not self._gui_ended
-            and not self._gui_paused_in_mirror
-            and clock() < deadline
-        ):
-            if self._stop_requested is not None and self._stop_requested():
+    @property
+    def _draining_mirror(self) -> bool:
+        return self._drain_depth > 0
+
+    def _enter_drain(self) -> None:
+        self._drain_depth += 1
+        task = self._active_pile_showcase_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _exit_drain(self) -> None:
+        self._drain_depth = max(0, self._drain_depth - 1)
+
+    async def _run_mirrored_pile_showcases(
+        self,
+        gui_route: native.RouteKey,
+        showcases: tuple[QueuedPileShowcase, ...],
+    ) -> None:
+        if not showcases or self._draining_mirror:
+            return
+        interrupted = False
+        for showcase in showcases:
+            if self._draining_mirror:
                 break
-            await self._wait_mirror_progress(timeout=min(0.2, max(0.01, deadline - clock())))
-        return (
-            self._gui_idle.is_set()
-            and not self._pending_items
-            and self._active_item is None
-            and self._diverged_reason is None
-            and not self._gui_ended
-            and not self._gui_paused_in_mirror
-        )
+            task = asyncio.create_task(
+                self._gui_client.present_pile(gui_route, showcase.pile, showcase.cards)
+            )
+            self._active_pile_showcase_task = task
+            try:
+                await task
+            except ClientUnavailable:
+                interrupted = True
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+                interrupted = True
+                break
+            finally:
+                if self._active_pile_showcase_task is task:
+                    self._active_pile_showcase_task = None
+        if interrupted and not self._draining_mirror:
+            await wait_after_pile_showcase_unavailable(
+                self._gui_client.status,
+                wait=self._wait,
+            )
+
+    async def _drain_on_shadow_failure(self) -> bool:
+        self._enter_drain()
+        try:
+            clock = asyncio.get_running_loop().time
+            deadline = clock() + _SHADOW_CRASH_DRAIN_TIMEOUT_SECONDS
+            while (
+                (
+                    not self._gui_idle.is_set()
+                    or bool(self._pending_items)
+                    or self._active_item is not None
+                )
+                and self._diverged_reason is None
+                and not self._gui_ended
+                and not self._gui_paused_in_mirror
+                and clock() < deadline
+            ):
+                if self._stop_requested is not None and self._stop_requested():
+                    break
+                await self._wait_mirror_progress(timeout=min(0.2, max(0.01, deadline - clock())))
+            return (
+                self._gui_idle.is_set()
+                and not self._pending_items
+                and self._active_item is None
+                and self._diverged_reason is None
+                and not self._gui_ended
+                and not self._gui_paused_in_mirror
+            )
+        finally:
+            self._exit_drain()
 
     async def _drain_gui_until_terminal(self, terminal_item: QueuedStep) -> TerminalDrainOutcome:
         """Bounded drain requiring GUI to settle terminal_item and match TERMINAL outcome."""
+        self._enter_drain()
+        try:
+            return await self._drain_gui_until_terminal_impl(terminal_item)
+        finally:
+            self._exit_drain()
+
+    async def _drain_gui_until_terminal_impl(
+        self, terminal_item: QueuedStep
+    ) -> TerminalDrainOutcome:
         clock = asyncio.get_running_loop().time
         deadline = clock() + self._terminal_drain_timeout_seconds
 
@@ -2110,7 +2184,11 @@ class ShadowAheadGame:
                 if self._diverged_reason is not None:
                     return TerminalDrainOutcome.DIVERGED
                 # GUI MUST have actually executed and settled the mirrored terminal step!
-                if self._confirmed_terminal_item is not terminal_item:
+                if self._confirmed_terminal_item is not terminal_item and (
+                    self._confirmed_terminal_item is None
+                    or replace(self._confirmed_terminal_item, pile_showcases_before=())
+                    != replace(terminal_item, pile_showcases_before=())
+                ):
                     if self._gui_ended and (
                         self._gui_ended_location is None
                         or not self._same_gui_run(self._gui_ended_location)
@@ -2220,11 +2298,18 @@ class ShadowAheadGame:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
+            pile_task = self._active_pile_showcase_task
+            self._active_pile_showcase_task = None
+            if pile_task is not None and not pile_task.done():
+                pile_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pile_task
         finally:
             self._pending_items.clear()
             self._active_item = None
             self._pending_displays.clear()
             self._pending_pile_showcases.clear()
+            self._drain_depth = 0
             self._queue_nonempty.clear()
             self._gui_idle.set()
             self._active_item_done.set()

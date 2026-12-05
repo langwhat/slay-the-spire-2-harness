@@ -213,6 +213,11 @@ internal sealed class MapInkPresenter
 
     public bool IsBusy => _display is not null;
 
+    public bool IsBlockingInput =>
+        _display is not null
+        || !_requests.IsEmpty
+        || _gateway.Presentation is { Gate: PresentationGate.Locked };
+
     public void Advance()
     {
         while (_requests.TryDequeue(out var request))

@@ -173,6 +173,8 @@ public sealed class PileShowcaseQueue(
     private readonly ConcurrentQueue<PendingPileShowcaseRequest> _items = new();
     private int _count;
 
+    public bool IsEmpty => Volatile.Read(ref _count) <= 0;
+
     public Task<HttpReply> Enqueue(PileShowcaseRequest request)
     {
         if (Interlocked.Increment(ref _count) > _maxQueued)

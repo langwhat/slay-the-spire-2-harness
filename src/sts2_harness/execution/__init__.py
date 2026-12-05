@@ -1,5 +1,6 @@
 """Admit and close one model-independent decision and its ordered actions."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import assert_never
@@ -15,6 +16,7 @@ from sts2_harness.client.http import (
     PilePresentResult,
     RewardCloseResult,
     RewardOpenResult,
+    StatusResult,
 )
 from sts2_harness.decisions import (
     ActionDecision,
@@ -142,6 +144,36 @@ def resolve_pile_showcase(
     return showcase.pile, tuple(resolved)
 
 
+_PILE_RECOVERY_TIMEOUT_SECONDS = 2.0
+_PILE_RECOVERY_POLL_SECONDS = 0.1
+
+
+async def wait_after_pile_showcase_unavailable(
+    read_status: Callable[[], Awaitable[StatusResult]],
+    *,
+    timeout_seconds: float = _PILE_RECOVERY_TIMEOUT_SECONDS,
+    poll_interval_seconds: float = _PILE_RECOVERY_POLL_SECONDS,
+    wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
+    """Wait briefly after a /pile/present transport failure until native input is no longer busy."""
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + timeout_seconds
+    while True:
+        try:
+            reply = await read_status()
+        except ClientUnavailable:
+            reply = None
+        if (
+            isinstance(reply, native.Status)
+            and reply.input_readiness is not native.InputReadiness.BUSY
+        ):
+            return
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return
+        await wait(min(poll_interval_seconds, remaining))
+
+
 class Execution:
     def __init__(
         self,
@@ -156,6 +188,8 @@ class Execution:
             [native.RouteKey, native.ShowcasePile, tuple[str, ...]], Awaitable[PilePresentResult]
         ]
         | None = None,
+        read_status: Callable[[], Awaitable[StatusResult]] | None = None,
+        wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
         on_viewer_reason: Callable[[ViewerReason], None] | None = None,
         deck_stats: DeckStatistics | None = None,
     ) -> None:
@@ -166,6 +200,8 @@ class Execution:
         self._run_id = run_id
         self._display = display
         self._present_pile = present_pile
+        self._read_status = read_status
+        self._wait = wait
         self._on_viewer_reason = on_viewer_reason
         self._last_displayed_reason: str | None = None
         self._last_recorded_reason: str | None = None
@@ -251,6 +287,11 @@ class Execution:
         try:
             await self._present_pile(route, pile, cards)
         except ClientUnavailable:
+            if self._read_status is not None:
+                await wait_after_pile_showcase_unavailable(
+                    self._read_status,
+                    wait=self._wait,
+                )
             return
 
     def end_reason(self, location: native.Location | None) -> RunEndReason:

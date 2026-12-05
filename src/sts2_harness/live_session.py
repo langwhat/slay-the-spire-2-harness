@@ -141,6 +141,8 @@ async def live_session(
             journal.record_card_choice,
             display=display_hook,
             present_pile=present_pile_hook,
+            read_status=client.status if pile_showcase else None,
+            wait=wait,
             viewer_reason=journal.record_viewer_reason,
         )
         async with RunSession(

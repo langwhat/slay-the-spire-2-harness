@@ -1,12 +1,13 @@
 """Own one run's software state using injected logical dependencies."""
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from types import TracebackType
 from typing import Self
 
 from sts2_harness.agent import MaterialReader
-from sts2_harness.client import DisplayResult, PilePresentResult
+from sts2_harness.client import DisplayResult, PilePresentResult, StatusResult
 from sts2_harness.client import models as native
 from sts2_harness.combat import CombatAgent
 from sts2_harness.context.models import AutomaticProgress
@@ -61,6 +62,8 @@ class SessionDependencies:
         ]
         | None
     ) = None
+    read_status: Callable[[], Awaitable[StatusResult]] | None = None
+    wait: Callable[[float], Awaitable[None]] = asyncio.sleep
     viewer_reason: Callable[[ViewerReason], None] | None = None
 
 
@@ -118,6 +121,8 @@ class RunSession:
             diagnostics=self._diagnostics,
             display=self._dependencies.display,
             present_pile=self._dependencies.present_pile,
+            read_status=self._dependencies.read_status,
+            wait=self._dependencies.wait,
             on_viewer_reason=self._dependencies.viewer_reason,
             deck_stats=self.deck_stats,
         )

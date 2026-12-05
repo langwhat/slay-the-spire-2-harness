@@ -1,12 +1,13 @@
 using System.Net.Http;
 using System.Text;
+using System.Threading.Channels;
 using Sts2Mod.Core.Execution;
 using Sts2Mod.Core.Transport;
 
 namespace Sts2Mod.Execution;
 
 /// <summary>
-/// Strictly fire-and-forget HTTP client for pushing non-blocking card laser highlights to <c>gpt-pet</c>.
+/// Strictly fire-and-forget FIFO HTTP client for pushing non-blocking card laser highlights to <c>gpt-pet</c>.
 /// Never blocks the Godot main thread and swallows all network or serialization failures.
 /// </summary>
 internal sealed class PetBridgeLaserClient
@@ -15,6 +16,7 @@ internal sealed class PetBridgeLaserClient
     public const string DefaultBaseUrl = "http://127.0.0.1:4173";
     public const int DefaultPointDurationMs = 1200;
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromMilliseconds(500);
+    private const int MaxQueuedMessages = 32;
 
     private sealed record GuidePointPayload(
         double X,
@@ -36,11 +38,23 @@ internal sealed class PetBridgeLaserClient
 
     private readonly HttpClient _http;
     private readonly Uri? _pointUri;
+    private readonly Channel<string>? _channel;
+    private readonly Task? _worker;
 
     internal PetBridgeLaserClient(HttpClient http, Uri? pointUri)
     {
         _http = http;
         _pointUri = pointUri;
+        if (_pointUri is not null)
+        {
+            _channel = Channel.CreateBounded<string>(new BoundedChannelOptions(MaxQueuedMessages)
+            {
+                SingleReader = true,
+                SingleWriter = false,
+                FullMode = BoundedChannelFullMode.DropOldest,
+            });
+            _worker = Task.Run(DrainLoopAsync);
+        }
     }
 
     public static PetBridgeLaserClient Shared => LazyShared.Value;
@@ -52,7 +66,7 @@ internal sealed class PetBridgeLaserClient
     /// <summary>
     /// Resolves the <c>POST /guide/point</c> target URI from <c>PET_BRIDGE_URL</c>.
     /// Unset or whitespace defaults to <c>http://127.0.0.1:4173/guide/point</c>;
-    /// <c>off</c>, <c>none</c>, or <c>0</c> (case-insensitive) disables laser requests.
+    /// <c>off</c> or <c>none</c> (case-insensitive) disables laser requests.
     /// </summary>
     public static Uri? ResolvePointUri(string? rawEnvValue)
     {
@@ -65,22 +79,31 @@ internal sealed class PetBridgeLaserClient
         {
             var trimmed = rawEnvValue.Trim();
             if (string.Equals(trimmed, "off", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase)
-                || string.Equals(trimmed, "0", StringComparison.OrdinalIgnoreCase))
+                || string.Equals(trimmed, "none", StringComparison.OrdinalIgnoreCase))
             {
                 return null;
             }
 
-            baseUrl = trimmed.TrimEnd('/');
+            baseUrl = trimmed;
         }
 
-        if (!Uri.TryCreate($"{baseUrl}/guide/point", UriKind.Absolute, out var uri))
+        if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var baseUri))
             return null;
 
-        return string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-               || string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-            ? uri
-            : null;
+        if (!string.Equals(baseUri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(baseUri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            return null;
+        }
+
+        var builder = new UriBuilder(baseUri)
+        {
+            Query = string.Empty,
+            Fragment = string.Empty,
+        };
+        var basePath = builder.Path.TrimEnd('/');
+        builder.Path = $"{basePath}/guide/point";
+        return builder.Uri;
     }
 
     public static string SerializePointPayload(NormalizedViewportRect rect, int durationMs = DefaultPointDurationMs) =>
@@ -130,8 +153,24 @@ internal sealed class PetBridgeLaserClient
         }
     }
 
+    internal async Task CompleteAndDrainAsync()
+    {
+        _channel?.Writer.TryComplete();
+        if (_worker is not null)
+            await _worker.ConfigureAwait(false);
+    }
+
     private void FireAndForget(string payload)
     {
-        _ = Task.Run(() => SendPayloadAsync(payload));
+        _channel?.Writer.TryWrite(payload);
+    }
+
+    private async Task DrainLoopAsync()
+    {
+        if (_channel is null)
+            return;
+
+        await foreach (var payload in _channel.Reader.ReadAllAsync().ConfigureAwait(false))
+            await SendPayloadAsync(payload).ConfigureAwait(false);
     }
 }

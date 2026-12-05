@@ -22,6 +22,25 @@ from sts2_harness.note_values import NotesState
 from sts2_harness.tools.reason_language import resolve_schema
 
 
+class ToolName(StrEnum):
+    COMBAT_ACT = "combat_act"
+    RUN_ACT = "run_act"
+    RUN_DECK_CHOICE = "run_deck_choice"
+    RUN_PLAN = "run_plan"
+    RUN_NEXT = "run_next"
+    RUN_NOTES = "run_notes"
+    RUN_SKILL = "run_skill"
+    COMBAT_SKILL = "combat_skill"
+    RUN_INSPECT = "run_inspect"
+    RUN_KNOWLEDGE = "run_knowledge"
+    COMBAT_INSPECT = "combat_inspect"
+    COMBAT_KNOWLEDGE = "combat_knowledge"
+
+
+_MINIMAL_NOTES_TOOLS = frozenset({ToolName.RUN_ACT, ToolName.RUN_NEXT})
+_SHOW_PILE_TOOLS = frozenset({ToolName.COMBAT_ACT, ToolName.RUN_ACT})
+
+
 class Definition(native.WireModel):
     name: str
     description: str
@@ -35,6 +54,23 @@ DEFINITIONS = TypeAdapter(tuple[Definition, ...]).validate_json(
 _DEFINITIONS_BY_NAME = {item.name: item for item in DEFINITIONS}
 
 
+def strip_show_pile_schema(
+    name: str,
+    schema: dict[str, JsonValue],
+    *,
+    pile_showcase: bool = False,
+) -> dict[str, JsonValue]:
+    """Remove optional show_pile from act tool schemas when pile showcase is disabled."""
+    if pile_showcase or name not in _SHOW_PILE_TOOLS:
+        return schema
+    properties = schema.get("properties")
+    if not isinstance(properties, dict) or "show_pile" not in properties:
+        return schema
+    return schema | {
+        "properties": {key: value for key, value in properties.items() if key != "show_pile"}
+    }
+
+
 def tool_schema(
     name: str,
     *,
@@ -43,18 +79,13 @@ def tool_schema(
     pile_showcase: bool = False,
 ) -> dict[str, JsonValue]:
     schema = resolve_schema(_DEFINITIONS_BY_NAME[name].input_schema, game_language)
-    excluded: set[str] = set()
-    if minimal and name in {"run_act", "run_next"}:
-        excluded.add("notes")
-    if not pile_showcase and name in {"combat_act", "run_act"}:
-        excluded.add("show_pile")
-    if excluded:
+    if minimal and name in _MINIMAL_NOTES_TOOLS:
         properties = schema["properties"]
         assert isinstance(properties, dict)
-        return schema | {
-            "properties": {key: value for key, value in properties.items() if key not in excluded}
+        schema = schema | {
+            "properties": {key: value for key, value in properties.items() if key != "notes"}
         }
-    return schema
+    return strip_show_pile_schema(name, schema, pile_showcase=pile_showcase)
 
 
 class StateQuery(native.WireModel):

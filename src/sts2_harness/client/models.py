@@ -36,7 +36,14 @@ def _non_card_category(value: str) -> str:
     return value
 
 
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("Value must not be blank.")
+    return value
+
+
 type Nonempty = Annotated[str, Field(min_length=1)]
+type Nonblank = Annotated[str, Field(min_length=1), AfterValidator(_nonblank)]
 type Number = int | float
 
 
@@ -1726,7 +1733,7 @@ class PilePresentStatus(StrEnum):
 class PilePresentRequest(WireModel):
     expected_route: RouteKey
     pile: ShowcasePile
-    cards: Annotated[tuple[Nonempty, ...], Field(max_length=4)] = ()
+    cards: Annotated[tuple[Nonblank, ...], Field(max_length=4)] = ()
 
 
 class PilePresentReply(WireModel):

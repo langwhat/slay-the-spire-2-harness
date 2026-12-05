@@ -649,7 +649,7 @@
         },
         "show_pile": {
           "type": "object",
-          "description": "Optional viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order while your reason is shown. Use sparingly—only when your reason directly discusses that pile or specific cards in it; omit cards to briefly show the whole pile. Never changes game state.",
+          "description": "Optional viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Use sparingly—only when your reason directly discusses that pile or specific cards in it; omit cards to briefly show the whole pile. Never changes game state.",
           "properties": {
             "pile": {
               "type": "string",
@@ -821,7 +821,7 @@
         },
         "show_pile": {
           "type": "object",
-          "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order while your reason is shown. Use sparingly—only when your reason directly discusses your deck or specific cards in it; omit cards to briefly show the whole deck. Never changes game state.",
+          "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Use sparingly—only when your reason directly discusses your deck or specific cards in it; omit cards to briefly show the whole deck. Never changes game state.",
           "properties": {
             "pile": {
               "type": "string",

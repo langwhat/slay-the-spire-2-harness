@@ -23,7 +23,7 @@ from sts2_harness.game import RunEnded, RunEndReason
 from sts2_harness.interactive import InteractiveOptions
 from sts2_harness.results import ReasonCode, SemanticValue
 from sts2_harness.tools import ToolName
-from sts2_harness.tools.inputs import DEFINITIONS, Definition
+from sts2_harness.tools.inputs import DEFINITIONS, Definition, strip_show_pile_schema
 
 
 class RoleDefinitions(SemanticValue):
@@ -77,22 +77,6 @@ def _parse_guidance_mode(raw: str | None) -> GuidanceMode | None:
     return None
 
 
-def _without_show_pile(definition: Definition) -> Definition:
-    properties = definition.input_schema.get("properties")
-    if not isinstance(properties, dict) or "show_pile" not in properties:
-        return definition
-    return definition.model_copy(
-        update={
-            "input_schema": definition.input_schema
-            | {
-                "properties": {
-                    key: value for key, value in properties.items() if key != "show_pile"
-                }
-            }
-        }
-    )
-
-
 def create_app(backend: ExternalBackend) -> Starlette:
     external_run_act = Definition.model_validate_json(
         files("sts2_harness.tools").joinpath("external-run-act.json").read_text(encoding="utf-8"),
@@ -102,9 +86,14 @@ def create_app(backend: ExternalBackend) -> Starlette:
     include_show_pile = backend.pile_showcase_enabled
 
     def expose(definition: Definition) -> Definition:
-        if include_show_pile or definition.name not in (ToolName.RUN_ACT, ToolName.COMBAT_ACT):
+        schema = strip_show_pile_schema(
+            definition.name,
+            definition.input_schema,
+            pile_showcase=include_show_pile,
+        )
+        if schema is definition.input_schema:
             return definition
-        return _without_show_pile(definition)
+        return definition.model_copy(update={"input_schema": schema})
 
     discovery = Discovery(
         roles=RoleDefinitions(

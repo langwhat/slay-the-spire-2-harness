@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+from importlib.resources import files
 from pathlib import Path
 
 import httpx2 as httpx
 import pytest
+from pydantic import ValidationError
 from test_mod_client import CARD, COMBAT, RUN
 
 from sts2_harness.client import ClientFailureKind, ClientUnavailable, ModClient
@@ -37,7 +39,7 @@ from sts2_harness.route_plan import RoutePlan
 from sts2_harness.run import ActStart, RunRole
 from sts2_harness.shadow_ahead import LookaheadPolicy, MirrorMode, ShadowAheadGame, ShadowHandle
 from sts2_harness.tools import ToolCatalog, ToolName
-from sts2_harness.tools.inputs import tool_schema
+from sts2_harness.tools.inputs import DEFINITIONS, Definition, strip_show_pile_schema, tool_schema
 
 
 def _card_entry(definition_id: str, name: str) -> dict[str, object]:
@@ -175,7 +177,14 @@ class _OrderedModServer:
         self.action_gate = action_gate
         self.viewer_events: list[tuple[str, dict[str, object]]] = []
         self.fail_pile_present = False
+        self.fail_state = False
         self.reject_next_action = False
+        self.pause_on_next_action = False
+        self.control_intent = native.ControlIntent.RUNNING
+        self.pile_present_gate: asyncio.Event | None = None
+        self.pile_present_entered = asyncio.Event()
+        self.busy_polls_remaining = 0
+        self.busy_polls_on_pile_failure = 0
         self.action_entered = asyncio.Event()
 
     @property
@@ -185,17 +194,24 @@ class _OrderedModServer:
     async def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/status":
+            if self.busy_polls_remaining > 0:
+                self.busy_polls_remaining -= 1
+                readiness = native.InputReadiness.BUSY
+            else:
+                readiness = self.current.input_readiness
             return httpx.Response(
                 200,
                 content=native.Status(
                     presentation=None,
                     location=self.current.location,
-                    control_intent=native.ControlIntent.RUNNING,
-                    input_readiness=self.current.input_readiness,
+                    control_intent=self.control_intent,
+                    input_readiness=readiness,
                     receipt=None,
                 ).to_json(),
             )
         if path == "/state":
+            if self.fail_state:
+                return httpx.Response(502, text="shadow crashed")
             return httpx.Response(
                 200,
                 content=native.StateCompleted(
@@ -217,7 +233,11 @@ class _OrderedModServer:
         if path == "/pile/present":
             body = json.loads(request.content)
             self.viewer_events.append(("/pile/present", body))
+            self.pile_present_entered.set()
+            if self.pile_present_gate is not None:
+                await self.pile_present_gate.wait()
             if self.fail_pile_present:
+                self.busy_polls_remaining = self.busy_polls_on_pile_failure
                 return httpx.Response(502, text="bad gateway")
             return httpx.Response(
                 200,
@@ -229,6 +249,26 @@ class _OrderedModServer:
             await self.action_gate.wait()
         body = json.loads(request.content)
         self.viewer_events.append(("/action", body))
+        if self.busy_polls_remaining > 0:
+            return httpx.Response(
+                200,
+                json={
+                    "operation_id": body["operation_id"],
+                    "status": "rejected",
+                    "error": {"code": "native_busy", "message": "pile showcase still closing"},
+                },
+            )
+        if self.pause_on_next_action:
+            self.pause_on_next_action = False
+            self.control_intent = native.ControlIntent.PAUSED
+            return httpx.Response(
+                200,
+                json={
+                    "operation_id": body["operation_id"],
+                    "status": "rejected",
+                    "error": {"code": "action_unavailable", "message": "Agent control is paused."},
+                },
+            )
         if self.reject_next_action:
             self.reject_next_action = False
             return httpx.Response(
@@ -1403,6 +1443,694 @@ def test_shadow_ahead_direct_gui_calls_pile_present_directly_and_tolerates_gui_f
                 assert [path for path, _ in gui_server.viewer_events] == [
                     "/display",
                     "/pile/present",
+                    "/action",
+                ]
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+# ---- 8. Review Regression Tests ----
+
+
+def test_pile_present_request_rejects_whitespace_only_card_ids() -> None:
+    route = native.RouteKey(
+        game_instance_id="game",
+        run_id="run",
+        node_id="n1",
+        owner=native.DecisionOwner.RUN,
+    )
+    for bad in ("", " ", "   ", "\t\n"):
+        with pytest.raises(ValidationError):
+            native.PilePresentRequest(
+                expected_route=route,
+                pile=native.ShowcasePile.DECK,
+                cards=(bad,),
+            )
+
+    valid = native.PilePresentRequest(
+        expected_route=route,
+        pile=native.ShowcasePile.DECK,
+        cards=("CARD.BASH",),
+    )
+    assert valid.cards == ("CARD.BASH",)
+
+
+def test_show_pile_descriptions_and_shared_strip_helper() -> None:
+    external_run_act = Definition.model_validate_json(
+        files("sts2_harness.tools").joinpath("external-run-act.json").read_text(encoding="utf-8"),
+        strict=True,
+    )
+    checked = [
+        next(item for item in DEFINITIONS if item.name == ToolName.COMBAT_ACT),
+        next(item for item in DEFINITIONS if item.name == ToolName.RUN_ACT),
+        external_run_act,
+    ]
+    for definition in checked:
+        properties = definition.input_schema["properties"]
+        assert isinstance(properties, dict)
+        show_pile = properties["show_pile"]
+        assert isinstance(show_pile, dict)
+        description = show_pile["description"]
+        assert isinstance(description, str)
+        assert "alongside your reason" in description
+        assert "while your reason is shown" not in description
+
+        stripped = strip_show_pile_schema(
+            definition.name, definition.input_schema, pile_showcase=False
+        )
+        stripped_props = stripped["properties"]
+        assert isinstance(stripped_props, dict)
+        assert "show_pile" not in stripped_props
+
+        kept = strip_show_pile_schema(definition.name, definition.input_schema, pile_showcase=True)
+        assert kept is definition.input_schema
+
+    inspect_def = next(item for item in DEFINITIONS if item.name == ToolName.RUN_INSPECT)
+    assert (
+        strip_show_pile_schema(inspect_def.name, inspect_def.input_schema, pile_showcase=False)
+        is inspect_def.input_schema
+    )
+
+
+def test_execution_pile_showcase_transport_failure_waits_for_not_busy() -> None:
+    async def scenario() -> None:
+        obs = _run_observation(deck={"k1": ("CARD.BASH", "Bash")})
+        route = native.RouteKey.model_validate(obs.location.model_dump())
+        server = _OrderedModServer([obs])
+        server.fail_pile_present = True
+        server.busy_polls_on_pile_failure = 2
+
+        async def fast_wait(_seconds: float) -> None:
+            await asyncio.sleep(0)
+
+        async with ModClient("http://mod", transport=httpx.MockTransport(server.handle)) as client:
+            game = LiveGame(
+                client,
+                namespace="ns",
+                game_instance_id="game",
+                run_id="run",
+                wait=fast_wait,
+            )
+            execution = Execution(
+                game,
+                game_instance_id="game",
+                run_id="run",
+                present_pile=client.present_pile,
+                read_status=client.status,
+                wait=fast_wait,
+            )
+            proposal = ActionProposal(
+                steps=(ActionStep(ActionKind.INTERACT, "act:1"),),
+                reason="Checking deck.",
+                pile_showcase=native.PileShowcase(
+                    pile=native.ShowcasePile.DECK, cards=("CARD.BASH",)
+                ),
+            )
+            result = await execution.run_unit(
+                _StaticSource(ActionDecision(proposal)), ActTask(route)
+            )
+            assert isinstance(result, Executed)
+            assert result.outcome.outcome == ActionCompleted(completed_steps=1)
+            assert server.busy_polls_remaining == 0
+            assert [path for path, _ in server.viewer_events] == ["/pile/present", "/action"]
+
+    asyncio.run(scenario())
+
+
+def test_shadow_ahead_mirror_transport_failure_waits_for_not_busy(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        gui_obs1 = _run_observation(deck={"g-k1": ("CARD.BASH", "Bash")}).model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        gui_obs2 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=2),
+                "location": gui_obs1.location.model_copy(update={"node_id": "g-n2"}),
+                "state": gui_obs1.state.model_copy(
+                    update={"progress": gui_obs1.state.progress.model_copy(update={"floor": 1})}
+                ),
+            }
+        )
+        sh_obs1 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        sh_obs2 = gui_obs2.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=2),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n2",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+
+        gui_server = _OrderedModServer(
+            [gui_obs1, gui_obs2],
+            bootstrap=_make_bootstrap(instance_id="gui-1", run_id="run-g", floor=0),
+        )
+        gui_server.fail_pile_present = True
+        gui_server.busy_polls_on_pile_failure = 2
+        sh_server = _OrderedModServer([sh_obs1, sh_obs2])
+        spawner = _FakeSpawner(
+            [_FakeShadowHandle(sh_server, sh_obs1, instance_id="sh-1", run_id="run-s")]
+        )
+
+        async def fast_wait(_seconds: float) -> None:
+            await asyncio.sleep(0)
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(
+                gui_client,
+                namespace="gui",
+                game_instance_id="gui-1",
+                run_id="run-g",
+                wait_for_start=False,
+                wait=fast_wait,
+            )
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui-1",
+                gui_run_id="run-g",
+                output_directory=tmp_path,
+                wait=fast_wait,
+            )
+            try:
+                assert isinstance((await game.admit()).outcome, Admitted)
+                route = native.RouteKey(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                await game.present_pile_for_viewer(route, native.ShowcasePile.DECK, ("CARD.BASH",))
+                settled = unwrap(
+                    await game.settle(
+                        route, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                    )
+                )
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+                for _ in range(100):
+                    if game.gui_idle and len(gui_server.viewer_events) >= 2:
+                        break
+                    await asyncio.sleep(0.01)
+                assert game.gui_idle
+                assert game.diverged_reason is None
+                assert gui_server.busy_polls_remaining == 0
+                assert [path for path, _ in gui_server.viewer_events] == [
+                    "/pile/present",
+                    "/action",
+                ]
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_shadow_ahead_fault_drain_skips_and_cancels_slow_pile_showcase(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        def make_run_obs(
+            inst: str, run_id: str, seq: int, node: str, floor: int
+        ) -> native.Observation:
+            base = _run_observation(deck={"g-k1": ("CARD.BASH", "Bash")})
+            return base.model_copy(
+                update={
+                    "stamp": native.Stamp(game_instance_id=inst, observation_sequence=seq),
+                    "location": native.Location(
+                        game_instance_id=inst,
+                        run_id=run_id,
+                        node_id=node,
+                        owner=native.DecisionOwner.RUN,
+                    ),
+                    "state": base.state.model_copy(
+                        update={"progress": base.state.progress.model_copy(update={"floor": floor})}
+                    ),
+                }
+            )
+
+        gui_obs = [
+            make_run_obs("gui-1", "run-g", 1, "g-n1", 0),
+            make_run_obs("gui-1", "run-g", 2, "g-n2", 1),
+            make_run_obs("gui-1", "run-g", 3, "g-n3", 2),
+        ]
+        sh_obs = [
+            make_run_obs("sh-1", "run-s", 1, "s-n1", 0),
+            make_run_obs("sh-1", "run-s", 2, "s-n2", 1),
+            make_run_obs("sh-1", "run-s", 3, "s-n3", 2),
+        ]
+
+        never_set = asyncio.Event()
+        gui_server = _OrderedModServer(
+            gui_obs,
+            bootstrap=_make_bootstrap(instance_id="gui-1", run_id="run-g", floor=0),
+        )
+        gui_server.pile_present_gate = never_set
+        sh_server = _OrderedModServer(sh_obs)
+        spawner = _FakeSpawner(
+            [_FakeShadowHandle(sh_server, sh_obs[0], instance_id="sh-1", run_id="run-s")]
+        )
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(
+                gui_client,
+                namespace="gui",
+                game_instance_id="gui-1",
+                run_id="run-g",
+                wait_for_start=False,
+            )
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui-1",
+                gui_run_id="run-g",
+                policy=LookaheadPolicy.BUFFER_1,
+                output_directory=tmp_path,
+            )
+            try:
+                assert isinstance((await game.admit()).outcome, Admitted)
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                route1 = native.RouteKey(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                await game.present_pile_for_viewer(route1, native.ShowcasePile.DECK, ("CARD.BASH",))
+                settled1 = unwrap(
+                    await game.settle(
+                        route1, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                    )
+                )
+                assert isinstance(settled1.receipt, native.ReceiptCompleted)
+                # Wait until step 1 is blocked inside the slow /pile/present on GUI.
+                await asyncio.wait_for(gui_server.pile_present_entered.wait(), timeout=2.0)
+
+                # Queue step 2 (also with a showcase) while step 1 is stuck in showcase.
+                obs2 = unwrap(await game.observe()).observation
+                route2 = native.RouteKey.model_validate(obs2.location.model_dump())
+                await game.present_pile_for_viewer(route2, native.ShowcasePile.DECK, ("CARD.BASH",))
+                settled2 = unwrap(
+                    await game.settle(
+                        route2, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                    )
+                )
+                assert isinstance(settled2.receipt, native.ReceiptCompleted)
+
+                # Crash shadow worker and trigger fault drain via observe(); must drain both
+                # confirmed /action steps immediately without waiting on slow showcases!
+                sh_server.fail_state = True
+                recovered = unwrap(await asyncio.wait_for(game.observe(), timeout=2.0)).observation
+                assert game.mode is MirrorMode.DIRECT_GUI
+                assert recovered.location.node_id == "g-n3"
+                action_count = sum(1 for path, _ in gui_server.viewer_events if path == "/action")
+                pile_count = sum(
+                    1 for path, _ in gui_server.viewer_events if path == "/pile/present"
+                )
+                assert action_count == 2
+                # Step 2's optional showcase was skipped completely during drain!
+                assert pile_count == 1
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_shadow_ahead_terminal_drain_skips_optional_pile_showcases(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        base_gui = _run_observation(deck={"gui-k1": ("CARD.BASH", "Bash")})
+        gui_obs1 = base_gui.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        assert isinstance(gui_obs1.state, native.RunState)
+        terminal_state = native.TerminalState(
+            control=native.StateControl.UNAVAILABLE,
+            progress=gui_obs1.state.progress,
+            player=native.Player.model_validate(gui_obs1.state.player.model_dump()),
+            relics=gui_obs1.state.relics,
+            potions=gui_obs1.state.potions,
+            actions=(),
+            selection=None,
+            phase=native.Phase.TERMINAL,
+            screen=native.TerminalScreen.RUN_COMPLETE,
+            result=native.TerminalResult.VICTORY,
+            deck=gui_obs1.state.deck,
+        )
+        gui_terminal = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=2),
+                "location": native.Location(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n2",
+                    owner=None,
+                ),
+                "input_readiness": native.InputReadiness.TERMINAL,
+                "state": terminal_state,
+            }
+        )
+        sh_obs1 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        sh_terminal = gui_terminal.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=2),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n2",
+                    owner=None,
+                ),
+            }
+        )
+
+        never_set = asyncio.Event()
+        gui_server = _OrderedModServer(
+            [gui_obs1, gui_terminal],
+            bootstrap=_make_bootstrap(instance_id="gui-1", run_id="run-g", floor=0),
+        )
+        gui_server.pile_present_gate = never_set
+        sh_server = _OrderedModServer([sh_obs1, sh_terminal])
+        spawner = _FakeSpawner(
+            [_FakeShadowHandle(sh_server, sh_obs1, instance_id="sh-1", run_id="run-s")]
+        )
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(
+                gui_client,
+                namespace="gui",
+                game_instance_id="gui-1",
+                run_id="run-g",
+                wait_for_start=False,
+            )
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui-1",
+                gui_run_id="run-g",
+                terminal_drain_timeout_seconds=1.0,
+                output_directory=tmp_path,
+            )
+            try:
+                assert isinstance((await game.admit()).outcome, Admitted)
+                route = native.RouteKey(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                await game.present_pile_for_viewer(route, native.ShowcasePile.DECK, ("CARD.BASH",))
+                settled = unwrap(
+                    await asyncio.wait_for(
+                        game.settle(
+                            route, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                        ),
+                        timeout=2.0,
+                    )
+                )
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+                assert settled.receipt.boundary is native.InputReadiness.TERMINAL
+                assert [path for path, _ in gui_server.viewer_events] == ["/action"]
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_shadow_ahead_clears_pending_pile_showcase_on_unmappable_route_early_return(
+    tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        gui_obs1 = _run_observation(deck={"g-k1": ("CARD.BASH", "Bash")}).model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        gui_obs2 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=2),
+                "location": gui_obs1.location.model_copy(update={"node_id": "g-n2"}),
+                "state": gui_obs1.state.model_copy(
+                    update={"progress": gui_obs1.state.progress.model_copy(update={"floor": 1})}
+                ),
+            }
+        )
+        sh_obs1 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        sh_obs2 = gui_obs2.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=2),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n2",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+
+        gui_server = _OrderedModServer(
+            [gui_obs1, gui_obs2],
+            bootstrap=_make_bootstrap(instance_id="gui-1", run_id="run-g", floor=0),
+        )
+        sh_server = _OrderedModServer([sh_obs1, sh_obs2])
+        spawner = _FakeSpawner(
+            [_FakeShadowHandle(sh_server, sh_obs1, instance_id="sh-1", run_id="run-s")]
+        )
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(
+                gui_client,
+                namespace="gui",
+                game_instance_id="gui-1",
+                run_id="run-g",
+                wait_for_start=False,
+            )
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui-1",
+                gui_run_id="run-g",
+                output_directory=tmp_path,
+            )
+            try:
+                assert isinstance((await game.admit()).outcome, Admitted)
+                stale_route = native.RouteKey(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="unmapped-node",
+                    owner=native.DecisionOwner.RUN,
+                )
+                await game.present_pile_for_viewer(
+                    stale_route, native.ShowcasePile.DECK, ("CARD.BASH",)
+                )
+                rejected = unwrap(
+                    await game.settle(
+                        stale_route, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                    )
+                )
+                assert isinstance(rejected.receipt, native.ReceiptRejected)
+
+                valid_route = native.RouteKey(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                accepted = unwrap(
+                    await game.settle(
+                        valid_route, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                    )
+                )
+                assert isinstance(accepted.receipt, native.ReceiptCompleted)
+                for _ in range(50):
+                    if game.gui_idle and gui_server.viewer_events:
+                        break
+                    await asyncio.sleep(0.01)
+                assert [path for path, _ in gui_server.viewer_events] == ["/action"]
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())
+
+
+def test_shadow_ahead_pause_requeue_does_not_replay_pile_showcase(tmp_path: Path) -> None:
+    async def scenario() -> None:
+        gui_obs1 = _run_observation(deck={"g-k1": ("CARD.BASH", "Bash")}).model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        gui_obs2 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="gui-1", observation_sequence=2),
+                "location": gui_obs1.location.model_copy(update={"node_id": "g-n2"}),
+                "state": gui_obs1.state.model_copy(
+                    update={"progress": gui_obs1.state.progress.model_copy(update={"floor": 1})}
+                ),
+            }
+        )
+        sh_obs1 = gui_obs1.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=1),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n1",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+        sh_obs2 = gui_obs2.model_copy(
+            update={
+                "stamp": native.Stamp(game_instance_id="sh-1", observation_sequence=2),
+                "location": native.Location(
+                    game_instance_id="sh-1",
+                    run_id="run-s",
+                    node_id="s-n2",
+                    owner=native.DecisionOwner.RUN,
+                ),
+            }
+        )
+
+        gui_server = _OrderedModServer(
+            [gui_obs1, gui_obs2],
+            bootstrap=_make_bootstrap(instance_id="gui-1", run_id="run-g", floor=0),
+        )
+        gui_server.pause_on_next_action = True
+        sh_server = _OrderedModServer([sh_obs1, sh_obs2])
+        spawner = _FakeSpawner(
+            [_FakeShadowHandle(sh_server, sh_obs1, instance_id="sh-1", run_id="run-s")]
+        )
+
+        async def fast_wait(_seconds: float) -> None:
+            await asyncio.sleep(0.005)
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(
+                gui_client,
+                namespace="gui",
+                game_instance_id="gui-1",
+                run_id="run-g",
+                wait_for_start=False,
+                wait=fast_wait,
+            )
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui-1",
+                gui_run_id="run-g",
+                output_directory=tmp_path,
+                wait=fast_wait,
+            )
+            try:
+                assert isinstance((await game.admit()).outcome, Admitted)
+                route = native.RouteKey(
+                    game_instance_id="gui-1",
+                    run_id="run-g",
+                    node_id="g-n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                await game.present_pile_for_viewer(route, native.ShowcasePile.DECK, ("CARD.BASH",))
+                settled = unwrap(
+                    await game.settle(
+                        route, native.Interact(kind=native.StepKind.INTERACT, action="act:1")
+                    )
+                )
+                assert isinstance(settled.receipt, native.ReceiptCompleted)
+
+                # Wait until GUI hits pause on the first /action attempt and re-queues the step.
+                await asyncio.wait_for(gui_server.action_entered.wait(), timeout=2.0)
+                for _ in range(50):
+                    if gui_server.control_intent is native.ControlIntent.PAUSED:
+                        break
+                    await asyncio.sleep(0.01)
+                assert gui_server.control_intent is native.ControlIntent.PAUSED
+
+                # Resume GUI and let the re-queued step finish.
+                gui_server.control_intent = native.ControlIntent.RUNNING
+                for _ in range(100):
+                    if game.gui_idle:
+                        break
+                    await asyncio.sleep(0.01)
+
+                assert game.gui_idle
+                assert game.diverged_reason is None
+                # Showcase ran ONCE before pause and was NOT replayed after resume!
+                assert [path for path, _ in gui_server.viewer_events] == [
+                    "/pile/present",
+                    "/action",
                     "/action",
                 ]
             finally:
