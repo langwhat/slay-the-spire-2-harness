@@ -315,7 +315,7 @@ internal static class EndTurnPreviewReader
     private static readonly PropertyInfo? BurningSticksUsedProp =
         AccessTools.Property(typeof(BurningSticks), "WasUsedThisCombat");
 
-    private static readonly ImmutableHashSet<string> EnemyLightningReactionHooks =
+    private static readonly ImmutableHashSet<string> EnemyLightningDamageReactionHooks =
     [
         "BeforeDamageReceived",
         "AfterDamageReceived",
@@ -323,8 +323,6 @@ internal static class EndTurnPreviewReader
         "AfterBlockBroken",
         "AfterBlockCleared",
         "AfterCurrentHpChanged",
-        "ModifyDamageAdditive",
-        "ModifyDamageMultiplicative",
         "ModifyDamageCap",
         "ModifyHpLostBeforeOsty",
         "ModifyHpLostBeforeOstyLate",
@@ -332,6 +330,10 @@ internal static class EndTurnPreviewReader
         "ModifyHpLostAfterOstyLate",
         "ModifyPreBlockDamageTarget",
         "ModifyUnblockedDamageTarget",
+    ];
+
+    private static readonly ImmutableHashSet<string> EnemyLightningDeathReactionHooks =
+    [
         "BeforeDeath",
         "AfterDeath",
         "ShouldDie",
@@ -535,7 +537,11 @@ internal static class EndTurnPreviewReader
         var frostOrbTotalBlock = 0;
         var hasFrostOrb = false;
         var combatEndsInOrbStage = false;
-        var singleLightningTarget = TryFindProvableSingleLightningTarget(combat, actor, livingEnemies);
+        var singleLightningTarget = TryFindProvableSingleLightningTarget(
+            combat,
+            actor,
+            livingEnemies,
+            out var singleLightningTargetHasDeathReaction);
         var singleTargetBlock = singleLightningTarget is not null ? Math.Max(0, singleLightningTarget.Block) : 0;
         var singleTargetHp = singleLightningTarget is not null ? Math.Max(0, singleLightningTarget.CurrentHp) : 0;
         var lightningTargetUncertain = false;
@@ -575,7 +581,15 @@ internal static class EndTurnPreviewReader
                                     singleTargetHp = Math.Max(0, singleTargetHp - remaining);
                                     if (singleTargetHp <= 0)
                                     {
-                                        combatEndsInOrbStage = true;
+                                        if (singleLightningTargetHasDeathReaction)
+                                        {
+                                            lightningTargetUncertain = true;
+                                            uncertain.Add($"{FormatModel(orb)} random-target end-of-turn damage");
+                                        }
+                                        else
+                                        {
+                                            combatEndsInOrbStage = true;
+                                        }
                                         break;
                                     }
                                 }
@@ -610,6 +624,19 @@ internal static class EndTurnPreviewReader
                 break;
         }
 
+        if (!lightningTargetUncertain
+            && !combatEndsInOrbStage
+            && singleLightningTarget is not null
+            && singleTargetHp < singleLightningTarget.CurrentHp
+            && combat.IterateHookListeners().Any(model => model is UndyingSigil)
+            && singleLightningTarget.Powers.OfType<DoomPower>().FirstOrDefault(p => p.Amount > 0) is { } lightningDoom
+            && singleLightningTarget.CurrentHp > lightningDoom.Amount
+            && singleTargetHp <= lightningDoom.Amount)
+        {
+            lightningTargetUncertain = true;
+            uncertain.Add($"{FormatModelType(typeof(LightningOrb))} random-target end-of-turn damage");
+        }
+
         // Stage 3b: Hand ethereal exhaust & OnTurnEndInHand cards.
         // CombatManager.DoTurnEnd first exhausts Ethereal cards WITHOUT HasTurnEndInHandEffect,
         // then runs OnTurnEndInHand sequentially and exhausts Ethereal turn-end cards afterward.
@@ -622,6 +649,7 @@ internal static class EndTurnPreviewReader
             ? ModifyUnpoweredBlock(combat, actor, feelNoPainPerCard)
             : 0;
         var handDamages = ImmutableArray.CreateBuilder<HandTurnEndDamage>();
+        var hasUnmodeledTurnEndHandCard = false;
 
         if (paelsEyeArmed)
         {
@@ -695,7 +723,10 @@ internal static class EndTurnPreviewReader
                         if (hasTurnEndEffect
                             || (EndTurnHookRegistry.OverridesAnyAuditedHook(cardType)
                                 && !EndTurnHookRegistry.BenignModels.Contains(cardType)))
+                        {
+                            hasUnmodeledTurnEndHandCard = true;
                             uncertain.Add($"unmodeled turn-end hand card: {FormatModel(card)}");
+                        }
                         break;
                 }
             }
@@ -774,6 +805,8 @@ internal static class EndTurnPreviewReader
         var enemyAttacks = ImmutableArray.CreateBuilder<EnemyAttackHit>();
         var enemyHasAttack = new bool[livingEnemies.Count];
         var enemyHasCoupling = new bool[livingEnemies.Count];
+        var enemyAttackFirst = new bool[livingEnemies.Count];
+        var poisonOutcomes = new PoisonTurnStartOutcome[livingEnemies.Count];
         var anyAttackIntent = false;
         var anySummonIntent = false;
         var combatEndsBeforeEnemyTurn = false;
@@ -781,7 +814,6 @@ internal static class EndTurnPreviewReader
 
         if (!takesExtraTurn && !combatEndsInOrbStage)
         {
-            var poisonOutcomes = new PoisonTurnStartOutcome[livingEnemies.Count];
             var poisonDamages = new int[livingEnemies.Count];
             var effectiveHps = new int[livingEnemies.Count];
             var hasPrimaryEnemy = false;
@@ -826,6 +858,7 @@ internal static class EndTurnPreviewReader
                         continue;
                     }
 
+                    var enemyHasSummon = false;
                     foreach (var intent in nextMove.Intents)
                     {
                         if (intent.IntentType is IntentType.Hidden or IntentType.Unknown)
@@ -856,8 +889,19 @@ internal static class EndTurnPreviewReader
                         {
                             enemyHasCoupling[i] = true;
                             if (intent.IntentType == IntentType.Summon)
+                            {
                                 anySummonIntent = true;
+                                enemyHasSummon = true;
+                            }
                         }
+                    }
+
+                    if (enemyHasAttack[i]
+                        && enemyHasCoupling[i]
+                        && !enemyHasSummon
+                        && enemy.Monster is { } attackingMonster)
+                    {
+                        enemyAttackFirst[i] = EnemyMechanismReader.IsMoveProvablyAttackFirst(attackingMonster, nextMove);
                     }
                 }
 
@@ -892,29 +936,10 @@ internal static class EndTurnPreviewReader
             }
         }
 
-        if (!takesExtraTurn && !combatEndsInOrbStage && anyAttackIntent)
+        if (!takesExtraTurn && !combatEndsInOrbStage && anyAttackIntent
+            && ShouldEmitAttackCoupling(enemyHasAttack, enemyHasCoupling, enemyAttackFirst, anySummonIntent))
         {
-            var couplingDetected = anySummonIntent;
-            for (var i = 0; !couplingDetected && i < livingEnemies.Count; i++)
-            {
-                if (!enemyHasCoupling[i])
-                    continue;
-                if (enemyHasAttack[i])
-                {
-                    couplingDetected = true;
-                    break;
-                }
-                for (var j = i + 1; j < livingEnemies.Count; j++)
-                {
-                    if (enemyHasAttack[j])
-                    {
-                        couplingDetected = true;
-                        break;
-                    }
-                }
-            }
-            if (couplingDetected)
-                uncertain.Add("in-turn enemy buff/debuff/summon may alter attack damage");
+            uncertain.Add("in-turn enemy buff/debuff/summon may alter attack damage");
         }
 
         // Stage 7: Next-turn block retention via Hook.ShouldClearBlock.
@@ -962,7 +987,10 @@ internal static class EndTurnPreviewReader
         var provableSoloTargetEffectivePool = provableSoloTargetSurvivesParryDamage
             ? singleTargetHp + singleTargetBlock
             : 0;
+        var hasPreEnemyTurnEnemyRisk = lightningTargetUncertain || hasUnmodeledTurnEndHandCard;
+        var activeSandpits = new List<SandpitPower>();
         ScanActiveModels(
+            run,
             combat,
             actor,
             livingEnemies.Count > 0,
@@ -975,9 +1003,41 @@ internal static class EndTurnPreviewReader
             ostyActive,
             paelsEyeArmed,
             maxBlockBeforeAfterSideTurnEnd,
+            singleLightningTarget,
             provableSoloTargetSurvivesParryDamage,
             provableSoloTargetEffectivePool,
+            activeSandpits,
+            ref hasPreEnemyTurnEnemyRisk,
             uncertain);
+
+        var sandpitLethal = false;
+        if (!takesExtraTurn && !combatEndsInOrbStage && !combatEndsBeforeEnemyTurn && activeSandpits.Count > 0)
+        {
+            foreach (var sandpit in activeSandpits)
+            {
+                if (sandpit.Amount > 1)
+                    continue;
+
+                var ownerIndex = livingEnemies.FindIndex(enemy => ReferenceEquals(enemy, sandpit.Owner));
+                if (ownerIndex < 0)
+                    continue;
+
+                var ownerPoison = poisonOutcomes[ownerIndex];
+                if (ownerPoison == PoisonTurnStartOutcome.GuaranteedKill)
+                    continue;
+
+                if (ReferenceEquals(sandpit.Target, actor)
+                    && ownerPoison is PoisonTurnStartOutcome.NoPoison or PoisonTurnStartOutcome.GuaranteedSurvives
+                    && !hasPreEnemyTurnEnemyRisk)
+                {
+                    sandpitLethal = true;
+                }
+                else
+                {
+                    uncertain.Add($"{FormatModel(sandpit)} countdown triggers lethal swallow on enemy turn");
+                }
+            }
+        }
 
         var input = new EndTurnPreviewInput(actor.CurrentHp, actor.MaxHp, actor.Block)
         {
@@ -1000,6 +1060,7 @@ internal static class EndTurnPreviewReader
             TakesExtraTurn = takesExtraTurn,
             CombatEndsBeforeEnemyTurn = combatEndsBeforeEnemyTurn,
             CombatEndsAfterEnemyTurn = combatEndsAfterEnemyTurn,
+            SandpitLethal = sandpitLethal,
             EnemyAttacks = enemyAttacks.ToImmutable(),
             HasIntangible = intangibleStacks > 0,
             IntangibleStacks = intangibleStacks,
@@ -1055,6 +1116,7 @@ internal static class EndTurnPreviewReader
     }
 
     private static void ScanActiveModels(
+        RunState run,
         CombatState combat,
         Creature playerCreature,
         bool hasLivingEnemies,
@@ -1067,8 +1129,11 @@ internal static class EndTurnPreviewReader
         bool ostyActive,
         bool paelsEyeArmed,
         int maxBlockBeforeAfterSideTurnEnd,
+        Creature? singleLightningTarget,
         bool provableSoloTargetSurvivesParryDamage,
         int provableSoloTargetEffectivePool,
+        List<SandpitPower> activeSandpits,
+        ref bool hasPreEnemyTurnEnemyRisk,
         List<string> uncertain)
     {
         foreach (var model in combat.IterateHookListeners())
@@ -1083,6 +1148,7 @@ internal static class EndTurnPreviewReader
             {
                 AddContextualUncertainty(
                     model,
+                    run,
                     combat,
                     playerCreature,
                     hasLivingEnemies,
@@ -1095,18 +1161,23 @@ internal static class EndTurnPreviewReader
                     ostyActive,
                     paelsEyeArmed,
                     maxBlockBeforeAfterSideTurnEnd,
+                    singleLightningTarget,
                     provableSoloTargetSurvivesParryDamage,
                     provableSoloTargetEffectivePool,
+                    activeSandpits,
+                    ref hasPreEnemyTurnEnemyRisk,
                     uncertain);
                 continue;
             }
 
+            hasPreEnemyTurnEnemyRisk = true;
             uncertain.Add($"unmodeled end-of-turn/damage hook: {FormatModel(model)}");
         }
     }
 
     private static void AddContextualUncertainty(
         AbstractModel model,
+        RunState run,
         CombatState combat,
         Creature playerCreature,
         bool hasLivingEnemies,
@@ -1119,22 +1190,32 @@ internal static class EndTurnPreviewReader
         bool ostyActive,
         bool paelsEyeArmed,
         int maxBlockBeforeAfterSideTurnEnd,
+        Creature? singleLightningTarget,
         bool provableSoloTargetSurvivesParryDamage,
         int provableSoloTargetEffectivePool,
+        List<SandpitPower> activeSandpits,
+        ref bool hasPreEnemyTurnEnemyRisk,
         List<string> uncertain)
     {
         switch (model)
         {
             case HowlFromBeyond howl:
                 if (howl.Pile?.Type == PileType.Exhaust)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(howl)} auto-plays from exhaust pile at end of turn");
+                }
                 break;
             case IAmInvincible invincible:
                 // Membership check only; never inspect draw-pile order.
                 if (invincible.Pile?.Type == PileType.Draw)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(invincible)} in draw pile may auto-play at end of turn");
+                }
                 break;
             case SimpletonPower or StampedePower:
+                hasPreEnemyTurnEnemyRisk = true;
                 uncertain.Add($"{FormatModel(model)} auto-play at end of turn");
                 break;
             case WuppysLoyaltyPower:
@@ -1142,55 +1223,93 @@ internal static class EndTurnPreviewReader
                 break;
             case PaelsEye paelsEye:
                 if (paelsEyeArmed)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(paelsEye)} extra turn and hand exhaust at end of turn");
+                }
                 break;
             case HailstormPower:
                 if (hasFrostOrb && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(model)} end-of-turn AOE damage may kill an attacker");
+                }
                 break;
             case TheBombPower bomb:
                 if (bomb.Amount <= 1 && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(bomb)} detonates at end of turn");
+                }
                 break;
             case StoneCalendar calendar:
                 if (combat.RoundNumber == ReadDynamicVarInt(calendar, "DamageTurn", 7) && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(calendar)} deals end-of-turn AOE damage");
+                }
                 break;
             case ObsidianVice or ScreamingFlagon:
                 if (hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(model)} end-of-turn damage may kill an attacker");
+                }
                 break;
             case ParryingShield parryingShield:
                 if (hasLivingEnemies
                     && maxBlockBeforeAfterSideTurnEnd >= ReadDynamicVarInt(parryingShield, "Block", 10))
                 {
                     var parryDamage = ReadDynamicVarInt(parryingShield, "Damage", 6);
-                    if (!provableSoloTargetSurvivesParryDamage || provableSoloTargetEffectivePool <= parryDamage)
+                    var parryProvablySurvived = provableSoloTargetSurvivesParryDamage
+                        && singleLightningTarget is not null
+                        && provableSoloTargetEffectivePool > parryDamage
+                        && IsUnmodifiedSingleLightningHit(run, combat, playerCreature, singleLightningTarget, parryDamage);
+                    if (!parryProvablySurvived)
+                    {
+                        hasPreEnemyTurnEnemyRisk = true;
                         uncertain.Add($"{FormatModel(parryingShield)} random-target end-of-turn damage");
+                    }
                 }
                 break;
             case ConsumingShadowPower:
+                hasPreEnemyTurnEnemyRisk = true;
                 uncertain.Add($"{FormatModel(model)} evokes last orb at end of turn");
                 break;
             case DarkEmbracePower or JossPaper:
                 if (hasExhaustingCards)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(model)} draws cards on end-of-turn exhaust");
+                }
                 break;
             case CharonsAshes:
                 if (hasExhaustingCards && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(model)} end-of-turn exhaust AOE damage may kill an attacker");
+                }
                 break;
             case ForgottenSoul:
                 if (hasExhaustingCards && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(model)} random-target exhaust damage may kill an attacker");
+                }
                 break;
             case BurningSticks burningSticks:
                 if (!IsBurningSticksUsed(burningSticks) && hasExhaustingSkill)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(burningSticks)} clones exhausted Skill into hand");
+                }
                 break;
             case JuggernautPower juggernaut:
                 if (ReferenceEquals(juggernaut.Owner, playerCreature) && hasEndTurnBlockGain && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(juggernaut)} random-target damage on end-of-turn block gain may kill an attacker");
+                }
                 break;
             case NecroMasteryPower necroMastery:
                 if (ReferenceEquals(necroMastery.Owner, playerCreature) && ostyActive && enemiesAttacking)
@@ -1210,7 +1329,10 @@ internal static class EndTurnPreviewReader
                 break;
             case InfernoPower inferno:
                 if (ReferenceEquals(inferno.Owner, playerCreature) && hasPlayerSelfDamage && hasLivingEnemies)
+                {
+                    hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(inferno)} may damage or kill enemies on self-damage");
+                }
                 break;
             case TheGambitPower gambit:
                 if (ReferenceEquals(gambit.Owner, playerCreature) && enemiesAttacking)
@@ -1218,7 +1340,11 @@ internal static class EndTurnPreviewReader
                 break;
             case CentennialPuzzle puzzle:
                 if (!puzzle.UsedThisCombat && (hasPlayerSelfDamage || enemiesAttacking))
+                {
+                    if (hasPlayerSelfDamage)
+                        hasPreEnemyTurnEnemyRisk = true;
                     uncertain.Add($"{FormatModel(puzzle)} may draw cards on HP loss");
+                }
                 break;
             case DemonTongue:
                 if (hasPlayerSelfDamage)
@@ -1229,16 +1355,17 @@ internal static class EndTurnPreviewReader
                     uncertain.Add($"{FormatModel(tender)} restores enemy {FormatModelType(typeof(StrengthPower))} before enemy turn");
                 break;
             case SandpitPower sandpit:
-                if (sandpit.Amount <= 1)
-                    uncertain.Add($"{FormatModel(sandpit)} countdown triggers lethal swallow on enemy turn");
+                activeSandpits.Add(sandpit);
                 break;
             case DemisePower or MagicBombPower or InsatiableDominionPower or LagavulinMatriarchDominionPower:
+                hasPreEnemyTurnEnemyRisk = true;
                 uncertain.Add($"{FormatModel(model)} end-of-turn effect");
                 break;
             case LightningOrb or GlassOrb:
                 // Handled in orb queue pass above.
                 break;
             default:
+                hasPreEnemyTurnEnemyRisk = true;
                 uncertain.Add($"{FormatModel(model)} end-of-turn/damage effect");
                 break;
         }
@@ -1430,11 +1557,44 @@ internal static class EndTurnPreviewReader
     private static bool IsBurningSticksUsed(BurningSticks relic)
         => BurningSticksUsedProp?.GetValue(relic) is bool used && used;
 
+    internal static bool ShouldEmitAttackCoupling(
+        bool[] enemyHasAttack,
+        bool[] enemyHasCoupling,
+        bool[] enemyAttackFirst,
+        bool anySummonIntent)
+    {
+        if (anySummonIntent)
+            return true;
+
+        var count = Math.Min(enemyHasAttack.Length, Math.Min(enemyHasCoupling.Length, enemyAttackFirst.Length));
+        for (var i = 0; i < count; i++)
+        {
+            if (!enemyHasCoupling[i])
+                continue;
+            if (enemyHasAttack[i] && !enemyAttackFirst[i])
+                return true;
+            for (var j = i + 1; j < count; j++)
+            {
+                if (enemyHasAttack[j])
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    internal static bool HasEnemyLightningDamageReaction(Type modelType)
+        => OverridesAnyHook(modelType, EnemyLightningDamageReactionHooks);
+
+    internal static bool HasEnemyLightningDeathReaction(Type modelType)
+        => OverridesAnyHook(modelType, EnemyLightningDeathReactionHooks);
+
     private static Creature? TryFindProvableSingleLightningTarget(
         CombatState combat,
         Creature actor,
-        List<Creature> livingEnemies)
+        List<Creature> livingEnemies,
+        out bool targetHasDeathReaction)
     {
+        targetHasDeathReaction = false;
         if (combat.Enemies.Count != 1 || livingEnemies.Count != 1)
             return null;
 
@@ -1443,23 +1603,37 @@ internal static class EndTurnPreviewReader
         if (hittable.Count != 1 || !ReferenceEquals(hittable[0], target))
             return null;
 
-        if (target.Monster is { } monster && OverridesAnyHook(monster.GetType(), EnemyLightningReactionHooks))
-            return null;
+        if (target.Monster is { } monster)
+        {
+            if (HasEnemyLightningDamageReaction(monster.GetType()))
+                return null;
+            if (HasEnemyLightningDeathReaction(monster.GetType()))
+                targetHasDeathReaction = true;
+        }
 
         foreach (var power in target.Powers)
         {
-            if (OverridesAnyHook(power.GetType(), EnemyLightningReactionHooks))
+            var powerType = power.GetType();
+            if (HasEnemyLightningDamageReaction(powerType))
                 return null;
+            if (HasEnemyLightningDeathReaction(powerType))
+                targetHasDeathReaction = true;
         }
 
         foreach (var listener in combat.IterateHookListeners())
         {
             var listenerType = listener.GetType();
-            if (OverridesSingleHook(listenerType, "ShouldStopCombatFromEnding"))
-                return null;
             if (OverridesSingleHook(listenerType, "AfterDamageGiven")
                 && listenerType != typeof(SkillIronclad2Achievement))
                 return null;
+            if (OverridesSingleHook(listenerType, "AfterBlockBroken"))
+                return null;
+            if (listenerType != typeof(FairyInABottle)
+                && listenerType != typeof(LizardTail)
+                && OverridesAnyHook(listenerType, EnemyLightningDeathReactionHooks))
+            {
+                targetHasDeathReaction = true;
+            }
         }
 
         return target;

@@ -49,13 +49,13 @@ internal sealed partial class NativeRuleText
             return new Effect($"add 1 {ModelLabel(cardType)} to {Possessive(ngRecipient)} {pileLabel}{overflowNote}", AddedCard: cardType);
         }
 
-        // card.CreateClone() on recorded card instance (e.g. NightmarePower)
-        if (cardArg is Call { Method.Name: "CreateClone", Receiver: Field cloneSource }
-            && CardSlot(cloneSource) is { } cloneSlot
+        // card.CreateClone() on recorded card instance (e.g. NightmarePower) or resolvable card (e.g. MusicBox)
+        if (cardArg is Call { Method.Name: "CreateClone", Receiver: { } cloneSource }
+            && ((cloneSource is Field cloneField ? CardSlot(cloneField) : null) ?? ValueText(cloneSource)) is { } cloneLabel
             && Argument(call, "creator", "player") is { } clonePlayer
             && ValueText(clonePlayer) is { } cloneRecipient)
         {
-            return new Effect($"add 1 clone of {cloneSlot} to {Possessive(cloneRecipient)} {pileLabel}{overflowNote}");
+            return new Effect($"add 1 clone of {cloneLabel} to {Possessive(cloneRecipient)} {pileLabel}{overflowNote}");
         }
 
         // Static CardType.Create(player, count, combatState) (e.g. Soul.Create)

@@ -737,4 +737,70 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(0, lethalBlocked.PlayerHpAfter);
         Assert.Contains(factor, lethalBlocked.UncertainFactors);
     }
+
+    [Fact]
+    public void Stage5_SandpitLethal_IsDeterministicForceKillBypassingDeathPrevention()
+    {
+        const string fairyFactor = "Fairy in a Bottle (POTION.FAIRY_IN_A_BOTTLE) prevents lethal damage and revives player";
+
+        // Sandpit countdown at 1 with no attacks: deterministic lethal=true, hp_after=0, hp_loss=full HP.
+        var sandpitKill = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(7, 75, PlayerBlock: 20)
+        {
+            SandpitLethal = true,
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+            NextTurnStartSelfDamages = [2],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, sandpitKill.Certainty);
+        Assert.Equal(true, sandpitKill.Lethal);
+        Assert.Equal(0, sandpitKill.PlayerHpAfter);
+        Assert.Equal(7, sandpitKill.PlayerHpLoss);
+        Assert.Equal(0, sandpitKill.RetainedBlock);
+        Assert.Null(sandpitKill.NextTurnStartSelfDamage);
+        Assert.Empty(sandpitKill.UncertainFactors);
+
+        // force:true bypasses FairyInABottle / LizardTail: DeathPreventionFactor must NOT downgrade lethal to null.
+        var bypassesFairy = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(35, 75, PlayerBlock: 0)
+        {
+            SandpitLethal = true,
+            DeathPreventionFactor = fairyFactor,
+            OstyActive = true,
+            OstyHp = 15,
+            EnemyAttacks = [new EnemyAttackHit(18, 1)],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, bypassesFairy.Certainty);
+        Assert.Equal(true, bypassesFairy.Lethal);
+        Assert.Equal(0, bypassesFairy.PlayerHpAfter);
+        Assert.Equal(35, bypassesFairy.PlayerHpLoss);
+        Assert.Equal(15, bypassesFairy.OstyHpLoss);
+        Assert.Equal(0, bypassesFairy.IncomingAttackDamage);
+        Assert.Empty(bypassesFairy.UncertainFactors);
+
+        // Extra turn / pre-enemy-turn combat end / orb-stage combat end all prevent enemy AfterSideTurnStartLate.
+        var extraTurnSkips = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(7, 75, PlayerBlock: 0)
+        {
+            SandpitLethal = true,
+            TakesExtraTurn = true,
+        });
+        Assert.Equal(EndTurnCertainty.Exact, extraTurnSkips.Certainty);
+        Assert.Equal(false, extraTurnSkips.Lethal);
+        Assert.Equal(7, extraTurnSkips.PlayerHpAfter);
+
+        var poisonKillSkips = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(7, 75, PlayerBlock: 0)
+        {
+            SandpitLethal = true,
+            CombatEndsBeforeEnemyTurn = true,
+        });
+        Assert.Equal(EndTurnCertainty.Exact, poisonKillSkips.Certainty);
+        Assert.Equal(false, poisonKillSkips.Lethal);
+        Assert.Equal(7, poisonKillSkips.PlayerHpAfter);
+
+        var orbKillSkips = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(7, 75, PlayerBlock: 0)
+        {
+            SandpitLethal = true,
+            CombatEndsInOrbStage = true,
+        });
+        Assert.Equal(EndTurnCertainty.Exact, orbKillSkips.Certainty);
+        Assert.Equal(false, orbKillSkips.Lethal);
+        Assert.Equal(7, orbKillSkips.PlayerHpAfter);
+    }
 }

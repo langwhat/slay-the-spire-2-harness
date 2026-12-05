@@ -32,6 +32,7 @@ internal static class EnemyMechanismReader
         IReadOnlyList<SummonedMonsterRule> Summons,
         MechanismCompleteness Completeness);
     private static readonly ConditionalWeakTable<MonsterMoveStateMachine, Readout> Readouts = new();
+    private static readonly ConditionalWeakTable<MoveState, StrongBox<bool>> AttackFirstCache = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
     private static readonly IReadOnlySet<string> EmptyPowers = new HashSet<string>(StringComparer.Ordinal);
     private static readonly IReadOnlyList<Type> EmptyHoistedPowers = [];
@@ -80,6 +81,32 @@ internal static class EnemyMechanismReader
         => move.StateId != UnsetMoveId
             && move.Intents.Count > 0
             && !move.Intents.Any(intent => intent.IntentType is IntentType.Hidden or IntentType.Unknown);
+
+    internal static bool IsMoveProvablyAttackFirst(MonsterModel monster, MoveState move)
+    {
+        if (!IsPublicMove(move))
+            return false;
+
+        if (AttackFirstCache.TryGetValue(move, out var cached))
+            return cached.Value;
+
+        var result = false;
+        try
+        {
+            if (PerformMove?.GetValue(move) is Delegate handler)
+            {
+                var reader = new NativeRuleText(monster);
+                result = reader.IsMoveProvablyAttackFirst(handler.Method, move);
+            }
+        }
+        catch
+        {
+            result = false;
+        }
+
+        AttackFirstCache.AddOrUpdate(move, new StrongBox<bool>(result));
+        return result;
+    }
 
     public static string? Read(Creature creature, string language)
         => ReadWithPowers(creature, language).Text;

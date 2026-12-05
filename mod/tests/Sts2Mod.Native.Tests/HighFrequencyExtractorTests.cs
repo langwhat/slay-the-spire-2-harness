@@ -404,6 +404,61 @@ public sealed class HighFrequencyExtractorTests
         Assert.Contains("0–3", confusedText!, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ReusableNativeRelicExtractors_ResolveTargetRelicsWithoutGaps()
+    {
+        var bigMushroom = AssertRelicClean(typeof(BigMushroom));
+        Assert.Contains("Turn-start card draw", bigMushroom, StringComparison.Ordinal);
+        Assert.Contains("reduce by", bigMushroom, StringComparison.Ordinal);
+
+        var gamblingChip = AssertRelicClean(typeof(GamblingChip));
+        Assert.Contains("discard", gamblingChip, StringComparison.Ordinal);
+        Assert.Contains("chosen cards from hand", gamblingChip, StringComparison.Ordinal);
+        Assert.Contains("draw that many cards", gamblingChip, StringComparison.Ordinal);
+
+        var rainbowRing = AssertRelicClean(typeof(RainbowRing));
+        Assert.Contains("POWER.STRENGTH_POWER", rainbowRing, StringComparison.Ordinal);
+        Assert.Contains("POWER.DEXTERITY_POWER", rainbowRing, StringComparison.Ordinal);
+        Assert.Contains("increment", rainbowRing, StringComparison.Ordinal);
+
+        var razorTooth = AssertRelicClean(typeof(RazorTooth));
+        Assert.Contains("Attack or a Skill", razorTooth, StringComparison.Ordinal);
+        Assert.Contains("upgrade", razorTooth, StringComparison.Ordinal);
+
+        var vexingPuzzlebox = AssertRelicClean(typeof(VexingPuzzlebox));
+        Assert.Contains("0 for this turn", vexingPuzzlebox, StringComparison.Ordinal);
+        Assert.Contains("generate", vexingPuzzlebox, StringComparison.Ordinal);
+        Assert.DoesNotContain("random random", vexingPuzzlebox, StringComparison.OrdinalIgnoreCase);
+
+        var musicBox = AssertRelicClean(typeof(MusicBox));
+        Assert.Contains("Ethereal", musicBox, StringComparison.Ordinal);
+        Assert.Contains("clone of played card", musicBox, StringComparison.Ordinal);
+
+        var swordOfStone = AssertRelicClean(typeof(SwordOfStone));
+        Assert.Contains("RELIC.SWORD_OF_JADE", swordOfStone, StringComparison.Ordinal);
+        Assert.Contains("replace", swordOfStone, StringComparison.Ordinal);
+
+        var girya = AssertRelicClean(typeof(Girya));
+        Assert.Contains("Lift", girya, StringComparison.Ordinal);
+        Assert.Contains("POWER.STRENGTH_POWER", girya, StringComparison.Ordinal);
+
+        var wingedBoots = AssertRelicClean(typeof(WingedBoots));
+        Assert.Contains("Allows free map travel", wingedBoots, StringComparison.Ordinal);
+        Assert.Contains("times used", wingedBoots, StringComparison.Ordinal);
+
+        // Verify RestSite option extractor also works for other rest-site relics.
+        Assert.Contains("Dig", AssertRelicClean(typeof(Shovel)), StringComparison.Ordinal);
+        Assert.Contains("Cook", AssertRelicClean(typeof(MeatCleaver)), StringComparison.Ordinal);
+    }
+
+    private static string AssertRelicClean(Type relicType)
+    {
+        var (text, gaps) = RelicMechanismReader.Describe(relicType);
+        Assert.True(gaps.Count == 0, $"{relicType.Name} had unresolved gaps: {string.Join(", ", gaps)}");
+        Assert.False(string.IsNullOrWhiteSpace(text), $"{relicType.Name} produced empty rule text");
+        return text!;
+    }
+
     private sealed class SyntheticUnexpectedAfterGeneratedEvent : EventModel
     {
         protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];

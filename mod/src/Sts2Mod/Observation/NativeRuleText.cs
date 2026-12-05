@@ -32,6 +32,7 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
     private readonly Dictionary<FieldInfo, string?> _flagNames = [];
     private readonly HashSet<string> _gaps = [];
     private readonly HashSet<string> _initializedMonsterInts = [];
+    private MoveOrderTracker? _moveOrderTracker;
 
     private static readonly (string Method, string Timing)[] Hooks =
     [
@@ -220,6 +221,37 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         return (effects.Select(effect => effect.Text).ToList(), false, effects.Any(effect => effect.KillsSelf));
     }
 
+    internal bool IsMoveProvablyAttackFirst(MethodInfo method, MoveState move)
+    {
+        if (!move.Intents.Any(intent => intent is AttackIntent)
+            || move.Intents.Any(intent => intent.IntentType is IntentType.Summon or IntentType.Hidden or IntentType.Unknown))
+        {
+            return false;
+        }
+
+        var tracker = new MoveOrderTracker();
+        var previousTracker = _moveOrderTracker;
+        _moveOrderTracker = tracker;
+        try
+        {
+            var (effects, hasGap, _) = ReadMove(method, move);
+            return !hasGap
+                && _gaps.Count == 0
+                && _summons.Count == 0
+                && !tracker.UsedSpecialMove
+                && !tracker.HasSummon
+                && !tracker.HasUnsafeAttackCallback
+                && !tracker.HasMixedLoop
+                && tracker.SeenAttack
+                && !tracker.HasNonAttackBeforeAttack
+                && effects.Count > 0;
+        }
+        finally
+        {
+            _moveOrderTracker = previousTracker;
+        }
+    }
+
     internal void ReadHooks(Type type, List<string> lines, IEnumerable<MethodInfo>? dispatchedOverrides = null)
     {
         var power = typeof(PowerModel).IsAssignableFrom(type);
@@ -323,6 +355,16 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 Gap($"{type.Name}.{keywordHook.Name}");
             else if (rendered.Count != 0)
                 targetLines.Add($"{powerPrefix}Card keywords in combat: {string.Join("; ", rendered)}");
+        }
+
+        if (FindOverride(type, "TryModifyRestSiteOptions") is { } restOptionHook
+            && handledSlots.Add(restOptionHook.GetBaseDefinition()))
+        {
+            var rendered = ReadRestSiteOptionHook(restOptionHook);
+            if (rendered is null)
+                Gap($"{type.Name}.{restOptionHook.Name}");
+            else if (rendered.Count != 0)
+                targetLines.Add($"{powerPrefix}Rest site options: {string.Join("; ", rendered)}");
         }
 
         // Combat queries are asked outside the shared dispatchers too, so read every override.
@@ -444,6 +486,68 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 return null;
         }
         return RenderOutcomes(outcomes, body.Terminals.Where(terminal => !terminal.Returned).Select(terminal => terminal.Conditions));
+    }
+
+    private List<string>? ReadRestSiteOptionHook(MethodInfo hook)
+    {
+        var body = Body(hook);
+        if (body.Incomplete || body.Writes.Count > 0 || body.FieldSteps.Count > 0 || body.Loops.Count > 0)
+            return null;
+
+        var outcomes = new List<(string Text, Test[] Conditions)>();
+        var addSteps = new List<Step>();
+        foreach (var step in body.Calls)
+        {
+            if (step.Call.Method.Name == "Add"
+                && step.Call.Receiver is Input { Name: "options" }
+                && step.Call.Arguments is [Call { Method: ConstructorInfo ctor }]
+                && ctor.DeclaringType is { } optType
+                && typeof(MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption).IsAssignableFrom(optType))
+            {
+                addSteps.Add(step);
+                continue;
+            }
+            if (step.Call.Method is ConstructorInfo { DeclaringType: { } ctorType }
+                && typeof(MegaCrit.Sts2.Core.Entities.RestSite.RestSiteOption).IsAssignableFrom(ctorType))
+                continue;
+            if (IsBenignReadOrPlumbingCall(step.Call.Method))
+                continue;
+            return null;
+        }
+
+        if (addSteps.Count == 0)
+            return null;
+
+        foreach (var addStep in addSteps)
+        {
+            var optType = ((Call)addStep.Call.Arguments[0]).Method.DeclaringType!;
+            if (DescribeRestSiteOption(optType) is not { } desc)
+                return null;
+            outcomes.Add((desc, addStep.Conditions));
+        }
+
+        foreach (var ret in body.Returns)
+        {
+            if (TryTruth(ret.Value, out var added) && !added)
+                outcomes.Add(("", ret.Conditions));
+            else if (!TryTruth(ret.Value, out var yes) || !yes)
+                return null;
+        }
+
+        return RenderOutcomes(outcomes, body.Terminals.Where(terminal => !terminal.Returned).Select(terminal => terminal.Conditions));
+    }
+
+    private static string? DescribeRestSiteOption(Type optionType)
+    {
+        if (optionType == typeof(MegaCrit.Sts2.Core.Entities.RestSite.LiftRestSiteOption))
+            return "add Lift option (increments times lifted)";
+        if (optionType == typeof(MegaCrit.Sts2.Core.Entities.RestSite.DigRestSiteOption))
+            return "add Dig option (obtain a random relic)";
+        if (optionType == typeof(MegaCrit.Sts2.Core.Entities.RestSite.CookRestSiteOption))
+            return "add Cook option (remove 2 cards from deck to gain 5 Max HP)";
+        if (optionType == typeof(MegaCrit.Sts2.Core.Entities.RestSite.CloneRestSiteOption))
+            return "add Clone option (duplicates all Clone-enchanted cards in deck)";
+        return null;
     }
 
     // Each distinct outcome gets the minimal guard that separates it from the other outcomes.
@@ -575,6 +679,7 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         "ShouldPowerBeRemovedAfterOwnerDeath" => "Removed on owner death",
         "ShouldCreatureBeRemovedFromCombatAfterDeath" => "Removed from combat on death",
         "ShouldAllowHitting" => "Targetable by hits",
+        "ShouldAllowFreeTravel" => "Allows free map travel to any room on the next row",
         "ShouldPlay" => "Can play card",
         "ShouldDraw" => "Can draw cards",
         "ShouldFlush" => "End-of-turn hand discard",
@@ -697,6 +802,69 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
 
     private sealed record Effect(string Text, bool Attack = false, string? Trigger = null, bool ChangesGuard = false,
         Type? AddedPower = null, Type? AddedCard = null, Type? AddedSummon = null, string? ForcedMove = null, bool KillsSelf = false);
+
+    private sealed class MoveOrderTracker
+    {
+        public bool SeenAttack;
+        public bool SeenNonAttackEffect;
+        public bool HasNonAttackBeforeAttack;
+        public bool HasSummon;
+        public bool UsedSpecialMove;
+        public bool HasUnsafeAttackCallback;
+        public bool HasMixedLoop;
+        private readonly HashSet<object> _loopsWithAttack = new(ReferenceEqualityComparer.Instance);
+        private readonly HashSet<object> _loopsWithNonAttack = new(ReferenceEqualityComparer.Instance);
+
+        public void RecordEffect(Effect effect, Loop? enclosingLoop, ForeachLoop? enclosingForeach)
+        {
+            if (effect.AddedSummon is not null)
+                HasSummon = true;
+
+            if (effect.Attack)
+            {
+                if (SeenNonAttackEffect)
+                    HasNonAttackBeforeAttack = true;
+                SeenAttack = true;
+                MarkLoop(enclosingLoop, isAttack: true);
+                MarkLoop(enclosingForeach, isAttack: true);
+            }
+            else
+            {
+                SeenNonAttackEffect = true;
+                MarkLoop(enclosingLoop, isAttack: false);
+                MarkLoop(enclosingForeach, isAttack: false);
+            }
+        }
+
+        public void MarkOuterLoopEffects(IReadOnlyList<Effect> nestedEffects, Loop? enclosingLoop, ForeachLoop? enclosingForeach)
+        {
+            if (enclosingLoop is null && enclosingForeach is null)
+                return;
+            foreach (var item in nestedEffects)
+            {
+                MarkLoop(enclosingLoop, item.Attack);
+                MarkLoop(enclosingForeach, item.Attack);
+            }
+        }
+
+        private void MarkLoop(object? loopObj, bool isAttack)
+        {
+            if (loopObj is null)
+                return;
+            if (isAttack)
+            {
+                _loopsWithAttack.Add(loopObj);
+                if (_loopsWithNonAttack.Contains(loopObj))
+                    HasMixedLoop = true;
+            }
+            else
+            {
+                _loopsWithNonAttack.Add(loopObj);
+                if (_loopsWithAttack.Contains(loopObj))
+                    HasMixedLoop = true;
+            }
+        }
+    }
 
     private sealed record GuardedEffects(Test[] Path, string Guard, Effect[] Effects, string? Repetitions = null, Loop? Loop = null, ForeachLoop? ForeachLoop = null);
 
@@ -861,7 +1029,11 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             return ([], true);
         }
         if (power is null && depth == 0 && bindings is null && TryReadSpecialMove(method, body) is { } specialEffects)
+        {
+            if (_moveOrderTracker is not null)
+                _moveOrderTracker.UsedSpecialMove = true;
             return (specialEffects, false);
+        }
 
         foreach (var field in body.Writes)
             if (IsGameplayField(field))
@@ -1073,6 +1245,18 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 if (!rendered.Any(previous => previous.Guard == combinedGuardEffect.Guard && previous.Effects.SequenceEqual(extracted)))
                 {
                     rendered.Add(combinedGuardEffect);
+                    if (_moveOrderTracker is not null)
+                    {
+                        if (inlinedHelper is null)
+                        {
+                            foreach (var item in extracted)
+                                _moveOrderTracker.RecordEffect(item, loop, foreachLoop);
+                        }
+                        else
+                        {
+                            _moveOrderTracker.MarkOuterLoopEffects(extracted, loop, foreachLoop);
+                        }
+                    }
                     foreach (var item in extracted)
                     {
                         if (item.AddedPower is { } ap)
@@ -1840,6 +2024,19 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 if (_choiceCursors.Contains(intBacking)
                     && assignedValue is Operation { Operator: "add", Right: Constant { Data: 1 } })
                     return new Effect("increment choice rounds completed", ChangesGuard: true);
+                if (assignedValue is Operation { Operator: "add", Left: var addLeft, Right: var addRight })
+                {
+                    var getterName = $"get_{propName}";
+                    Operation? incCond = null;
+                    if (addLeft is Call { Method.Name: var lName, Receiver: Input { Name: "this" } } && lName == getterName
+                        && addRight is Operation { Operator: "ceq" or "cgt" or "clt" or "cgt.un" or "clt.un" } rCond)
+                        incCond = rCond;
+                    else if (addRight is Call { Method.Name: var rName, Receiver: Input { Name: "this" } } && rName == getterName
+                        && addLeft is Operation { Operator: "ceq" or "cgt" or "clt" or "cgt.un" or "clt.un" } lCond)
+                        incCond = lCond;
+                    if (incCond is not null && Condition(new Test(incCond, true)) is { Length: > 0 } incCondText && incCondText != Never)
+                        return new Effect($"if {incCondText}: increment {HumanizeLower(propName)} by 1", ChangesGuard: true);
+                }
                 if (ValueText(assignedValue) is { } intText)
                 {
                     if (power is null && !typeof(RelicModel).IsAssignableFrom(type))
@@ -2086,6 +2283,15 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 return new Effect($"upgrade {upgradedCards}");
             if (effect == "Discard" && args.Length >= 2 && ValueText(args[1]) is { } discardedCards)
                 return new Effect($"discard {discardedCards}");
+            if (effect == "DiscardAndDraw" && args.Length >= 3
+                && ValueText(args[1]) is { } discardAndDrawCards
+                && ValueText(args[2]) is { } discardAndDrawCount)
+            {
+                var drawClause = discardAndDrawCount == "chosen card count"
+                    ? "draw that many cards"
+                    : $"draw {discardAndDrawCount} {(discardAndDrawCount == "1" ? "card" : "cards")}";
+                return new Effect($"discard {discardAndDrawCards}, then {drawClause} (discard hooks trigger per card before drawing; Sly auto-plays trigger after drawing)");
+            }
             if (effect == "Exhaust" && args.Length >= 2 && ValueText(args[1]) is { } exhaustedCards)
                 return new Effect($"exhaust {exhaustedCards}");
             if (effect == "TransformToRandom" && args.Length >= 1 && ValueText(args[0]) is { } transformedCards)
@@ -2131,13 +2337,27 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             return null;
         }
 
+        if (type == typeof(RelicCmd) && effect == "Replace" && args.Length >= 2)
+        {
+            var oldRelic = args[0] == Self ? "this relic" : ValueText(args[0]);
+            var newRelic = DescribeRelicModelValue(args[1]);
+            if (oldRelic is not null && newRelic is not null)
+                return new Effect($"replace {oldRelic} with {newRelic}");
+        }
+
         if (type == typeof(AfflictionModel) && effect == "set_Amount" && call.Receiver is not null)
             return ValueText(call.Receiver) is { } cards && ValueText(args[0]) is { } amount
                 ? new Effect($"set the stacks of {cards} to {amount}")
                 : null;
 
         if (effect == "Execute" && type?.Name == "AttackCommand")
-            return call.Receiver is Call attack ? Attack(attack) : null;
+        {
+            if (call.Receiver is not Call attack)
+                return null;
+            if (_moveOrderTracker is not null && HasUnsafeAttackBuilderCallback(attack))
+                _moveOrderTracker.HasUnsafeAttackCallback = true;
+            return Attack(attack);
+        }
 
         if (power is null && ReadImmediateChoice(call, caller) is { } choice)
             return new Effect(choice);
@@ -2244,6 +2464,34 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             return null;
         var size = count == "1" ? damage : $"{damage}×{count}";
         return new Effect($"base attack {size}", Attack: true);
+    }
+
+    private bool HasUnsafeAttackBuilderCallback(Call receiver)
+    {
+        for (var call = receiver; ; call = (Call)call.Receiver)
+        {
+            if (call.Method.Name is "BeforeDamage" or "AfterAttackerAnim")
+            {
+                if (call.Arguments is not [Call { Method: ConstructorInfo, Arguments: [_, Constant { Data: MethodInfo callback }] }]
+                    || !IsPurePresentationCallback(callback))
+                {
+                    return true;
+                }
+            }
+            if (call.Receiver is not Call)
+                break;
+        }
+        return false;
+    }
+
+    private bool IsPurePresentationCallback(MethodInfo callback)
+    {
+        var body = Body(callback);
+        if (body.Incomplete || body.Writes.Count > 0 || body.FieldSteps.Any(s => IsGameplayField(s.Assignment.Target.Member)))
+            return false;
+        return body.Calls.All(s =>
+            IsBenignReadOrPlumbingCall(s.Call.Method)
+            || (s.Call.Method.DeclaringType?.Name == "Rng" && s.Call.Receiver is Call { Method.Name: "get_Chaotic" }));
     }
 
     private string? MoveIdFromStateId(Value value)
@@ -2396,11 +2644,34 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         => monster?.MoveStateMachine?.States.GetValueOrDefault(id) is MoveState move && EnemyMechanismReader.IsPublicMove(move);
 
     private string? BooleanGetter(Value value)
-        => value is Call { Method: MethodInfo getter, Receiver: Input { Name: "this" } }
-            && getter.ReturnType == typeof(bool) && getter.Name.StartsWith("get_", StringComparison.Ordinal)
-            && (monster is not null && getter.DeclaringType?.IsInstanceOfType(monster) == true || getter.DeclaringType is { } owner && owner == _hookOwner)
-            ? getter.Name[4..]
-            : null;
+    {
+        if (value is not Call { Method: MethodInfo getter, Receiver: Input { Name: "this" } }
+            || getter.ReturnType != typeof(bool)
+            || !getter.Name.StartsWith("get_", StringComparison.Ordinal))
+        {
+            return null;
+        }
+        if (monster is not null && getter.DeclaringType?.IsInstanceOfType(monster) == true)
+            return getter.Name[4..];
+        if (_hookOwner is not null && getter.DeclaringType is { } decl
+            && (decl == _hookOwner || (getter.IsVirtual && decl.IsAssignableFrom(_hookOwner))))
+            return getter.Name[4..];
+        return null;
+    }
+
+    private static string? DescribeRelicModelValue(Value? value)
+    {
+        while (value is Call { Method.Name: "ToMutable", Receiver: var inner })
+            value = inner;
+        if (value is Call { Method: { Name: "Relic", IsGenericMethod: true } dbRelic }
+            && dbRelic.DeclaringType == typeof(ModelDb)
+            && dbRelic.GetGenericArguments() is [var relicType]
+            && typeof(RelicModel).IsAssignableFrom(relicType))
+        {
+            return ModelLabel(relicType);
+        }
+        return null;
+    }
 
     private string? BooleanField(Value value)
     {
@@ -2692,16 +2963,22 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         if (value is Operation { Operator: "isinst", Left: var operand, Right: Constant { Data: Type target } }
             && IsModelDbType(target) && ValueText(operand) is { } entity)
             return $"{entity} {(expected ? "is" : "is not")} {ModelLabel(target)}";
+        if (value is Operation { Operator: "isinst", Left: Call { Method.Name: "get_RunState" }, Right: Constant { Data: Type runStateType } }
+            && runStateType == typeof(MegaCrit.Sts2.Core.Runs.RunState))
+            return expected ? "" : Never;
         if (value is Operation operation && operation.Right is { } right)
         {
+            if (TryDescribeUnsignedEnumRange(operation, right, expected) is { } enumRangeText)
+                return enumRangeText;
+
             var op = operation.Operator switch
             {
                 "beq" or "ceq" => expected ? "=" : "≠",
                 "bne.un" => expected ? "≠" : "=",
-                "bgt" or "cgt" or "cgt.un" => expected ? ">" : "≤",
-                "bge" => expected ? "≥" : "<",
-                "ble" => expected ? "≤" : ">",
-                "blt" or "clt" => expected ? "<" : "≥",
+                "bgt" or "bgt.un" or "cgt" or "cgt.un" => expected ? ">" : "≤",
+                "bge" or "bge.un" => expected ? "≥" : "<",
+                "ble" or "ble.un" => expected ? "≤" : ">",
+                "blt" or "blt.un" or "clt" or "clt.un" => expected ? "<" : "≥",
                 _ => null,
             };
             if (op is not null && Numeric(operation.Left) is { } leftNumber && Numeric(right) is { } rightNumber)
@@ -2820,6 +3097,14 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             if (name == "Contains" && call.Arguments is [Call { Method.Name: "get_Pets", Receiver: var petOwner }, var petCandidate]
                 && IsOwner(petOwner) && ValueText(petCandidate) is { } petWho)
                 return expected ? $"{petWho} is owner's pet" : $"{petWho} is not owner's pet";
+            if (name == "Contains"
+                && call.Receiver is Call { Method.Name: "get_Children", Receiver: var parentMapPoint }
+                && call.Arguments is [var childMapPoint]
+                && ValueText(parentMapPoint) is { } parentPointLabel
+                && ValueText(childMapPoint) is { } childPointLabel)
+                return expected
+                    ? $"{childPointLabel} is connected by a path from {parentPointLabel}"
+                    : $"{childPointLabel} is not connected by a path from {parentPointLabel}";
             if (name == nameof(Enum.HasFlag) && call.Method.DeclaringType == typeof(Enum)
                 && call.Receiver is Input { Name: "props" } && call.Arguments is [Constant { Data: int rawFlag }])
             {
@@ -2938,27 +3223,33 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 return expected ? $"{intCondText}≠0" : $"{intCondText}=0";
             if (BooleanGetter(call) is { } property && call.Method is MethodInfo boolGetter)
             {
-                if (boolGetter.DeclaringType is { } ownerType && BackingField(ownerType, boolGetter) is { } bField)
+                var effectiveGetter = _hookOwner is not null
+                    && boolGetter.IsVirtual
+                    && boolGetter.DeclaringType != _hookOwner
+                    && boolGetter.DeclaringType?.IsAssignableFrom(_hookOwner) == true
+                    ? FindOverride(_hookOwner, boolGetter.Name) ?? boolGetter
+                    : boolGetter;
+                if (effectiveGetter.DeclaringType is { } ownerType && BackingField(ownerType, effectiveGetter) is { } bField)
                 {
                     if (!IsGameplayField(bField))
                         return "";
                     return $"{property}={expected.ToString().ToLowerInvariant()}";
                 }
                 // For power/relic computed bool properties without a backing field (e.g., ShrinkPower.IsInfinite,
-                // VelvetChoker.ShouldPreventCardPlay), inline their single-return body or fail closed.
+                // VelvetChoker.ShouldPreventCardPlay, WingedBoots.IsUsedUp), inline their single-return body or fail closed.
                 if (monster is null)
                 {
-                    if (_expandingGetters.Count < MaxGetterDepth && _expandingGetters.Add(boolGetter))
+                    if (_expandingGetters.Count < MaxGetterDepth && _expandingGetters.Add(effectiveGetter))
                     {
                         try
                         {
-                            var gBody = Body(boolGetter);
+                            var gBody = Body(effectiveGetter);
                             if (!gBody.Incomplete && gBody.Returns is [{ Conditions.Length: 0, Value: var retVal }])
                                 return Condition(new Test(retVal, expected));
                         }
                         finally
                         {
-                            _expandingGetters.Remove(boolGetter);
+                            _expandingGetters.Remove(effectiveGetter);
                         }
                     }
                     return null;
@@ -2993,6 +3284,68 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
     }
 
     // Summoners look for an encounter slot that no enemy occupies.
+    private string? TryDescribeUnsignedEnumRange(Operation operation, Value right, bool expected)
+    {
+        if (operation.Operator is not ("bgt.un" or "ble.un" or "blt.un" or "bge.un" or "cgt.un" or "clt.un"))
+            return null;
+
+        var left = operation.Left;
+        while (left is Operation { Operator: "conv.u4" or "conv.i4" or "conv.u8" or "conv.i8", Left: var unwrapped })
+            left = unwrapped;
+        if (left is not Operation { Operator: "sub", Left: var enumExpr, Right: var offsetExpr })
+            return null;
+
+        if (Numeric(offsetExpr) is not { } offsetDec || offsetDec != decimal.Truncate(offsetDec)
+            || Numeric(right) is not { } spanDec || spanDec != decimal.Truncate(spanDec) || spanDec < 0)
+            return null;
+
+        var offset = (int)offsetDec;
+        var span = (int)spanDec;
+        var (inRange, maxVal) = operation.Operator switch
+        {
+            "bgt.un" or "cgt.un" => (!expected, offset + span),
+            "ble.un" => (expected, offset + span),
+            "blt.un" or "clt.un" => (expected, offset + span - 1),
+            "bge.un" => (!expected, offset + span - 1),
+            _ => (false, offset - 1),
+        };
+        if (maxVal < offset || maxVal - offset >= 8)
+            return null;
+
+        if (enumExpr is Call { Method.Name: "get_Type", Receiver: var typedCard }
+            && typedCard is not Call { Method.Name: "get_Pile" })
+        {
+            var members = new List<string>(maxVal - offset + 1);
+            for (var v = offset; v <= maxVal; v++)
+            {
+                if (!Enum.IsDefined(typeof(CardType), v))
+                    return null;
+                var kindName = ((CardType)v).ToString();
+                var article = kindName == "Attack" ? "an" : "a";
+                members.Add($"{article} {kindName}");
+            }
+            var subject = typedCard is Call { Method.Name: "get_Card" } ? "played card" : "that card";
+            var joined = string.Join(" or ", members);
+            return inRange ? $"{subject} is {joined}" : $"{subject} is not {joined}";
+        }
+
+        if (enumExpr is Call { Method: MethodInfo { ReturnType: { IsEnum: true } enumType } }
+            && ValueText(enumExpr) is { } exprLabel)
+        {
+            var names = new List<string>(maxVal - offset + 1);
+            for (var v = offset; v <= maxVal; v++)
+            {
+                if (!Enum.IsDefined(enumType, v))
+                    return null;
+                names.Add(Enum.GetName(enumType, v)!);
+            }
+            var joined = string.Join(" or ", names);
+            return inRange ? $"{exprLabel} is {joined}" : $"{exprLabel} is not {joined}";
+        }
+
+        return null;
+    }
+
     private bool IsFreeSlotSearch(Call call)
         => call is { Method.Name: "LastOrDefault" or "FirstOrDefault", Arguments: [Call { Method.Name: "get_Slots" },
                 Call { Method: ConstructorInfo, Arguments: [_, Constant { Data: MethodInfo predicate }] }, ..] }
@@ -3157,6 +3510,25 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 => "owner's turn number",
             Call { Method.Name: "get_Count", Receiver: Call { Method.Name: "get_Players", Receiver: Call { Method.Name: "get_RunState" } } }
                 => "number of players in the run",
+            Call { Method.Name: "get_CurrentRoomCount", Receiver: Call { Method.Name: "get_RunState" } }
+                => "stacked room count",
+            Call { Method.Name: "get_Count", Receiver: Call { Method.Name: "get_VisitedMapCoords" } }
+                => "visited map rooms count",
+            Call { Method.Name: "get_CurrentMapPoint", Receiver: Call { Method.Name: "get_RunState" } }
+                => "current map point",
+            Call { Method.Name: "GetPoint", Method.DeclaringType.Name: "ActMap",
+                Arguments: [Call { Method.Name: "get_Item", Receiver: Call { Method.Name: "get_VisitedMapCoords" },
+                    Arguments: [Operation { Operator: "sub", Left: Call { Method.Name: "get_Count", Receiver: Call { Method.Name: "get_VisitedMapCoords" } }, Right: Constant { Data: 2 } }] }] }
+                => "previous map point",
+            Call { Method.Name: "CreateClone", Receiver: { } cloneSource }
+                when ValueText(cloneSource) is { } cloneSourceLabel
+                => $"a clone of {cloneSourceLabel}",
+            Call factorySingle when UnwrapCardFactoryCall(factorySingle, out var takesSingle) is { Method.DeclaringType.Name: "CardFactory", Arguments.Length: >= 3 } singleFactory
+                && takesSingle
+                && DescribeCardFactoryPool(singleFactory.Arguments[1]) is { } singlePoolDesc
+                => singlePoolDesc.StartsWith("random ", StringComparison.OrdinalIgnoreCase)
+                    ? $"the generated {singlePoolDesc} card"
+                    : $"the generated random {singlePoolDesc} card",
             Call { Method.Name: "get_IsPlayer" } => "owner is a player",
             Call { Method.Name: "get_Card" } => "played card",
             Call { Method.Name: "get_Affliction", Receiver: Call { Method.Name: "get_Current",
@@ -3351,7 +3723,7 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         var selectKey = Key(selectCall);
         var body = Body(caller);
         return body.Calls.Any(s =>
-            ((s.Call.Method.DeclaringType == typeof(CardCmd) && s.Call.Method.Name is "Discard" or "Exhaust" or "TransformToRandom")
+            ((s.Call.Method.DeclaringType == typeof(CardCmd) && s.Call.Method.Name is "Discard" or "DiscardAndDraw" or "Exhaust" or "TransformToRandom")
                 || (s.Call.Method.DeclaringType == typeof(CardPileCmd) && s.Call.Method.Name == "Add"))
             && s.Call.Arguments.Any(a => ContainsCallKey(a, selectKey)));
     }
@@ -3395,15 +3767,19 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             {
                 countText = minText == maxText
                     ? minText
-                    : minText == "0"
-                        ? $"up to {maxText}"
-                        : $"{minText}–{maxText}";
+                    : minText == "0" && Numeric(prefArgs[2]) >= 999999m
+                        ? "any number of"
+                        : minText == "0"
+                            ? $"up to {maxText}"
+                            : $"{minText}–{maxText}";
             }
         }
         if (countText is null)
             return null;
-        var noun = countText == "1" ? "card" : "card(s)";
-        var fewerSuffix = countText.StartsWith("up to ", StringComparison.Ordinal) ? "" : " (or all available if fewer)";
+        var noun = countText == "1" ? "card" : (countText == "any number of" ? "cards" : "card(s)");
+        var fewerSuffix = countText.StartsWith("up to ", StringComparison.Ordinal) || countText == "any number of"
+            ? ""
+            : " (or all available if fewer)";
         if (name is "FromHand" or "FromHandForDiscard")
             return $"{countText} chosen {noun} from hand{fewerSuffix}";
         if (name == "FromCombatPile" && Argument(selectCall, "pile") is Call { Method.Name: "GetPile", Arguments: [Constant { Data: int rawPile }, var pileOwner] }

@@ -249,6 +249,69 @@ public sealed class EndTurnPreviewAuditTests
         Assert.DoesNotContain(typeof(Storyteller), EndTurnHookRegistry.UncertainModels);
     }
 
+    [Fact]
+    public void AttackFirstMoves_AreProvablyAttackFirstAndRespectMultiEnemyCouplingOrder()
+    {
+        NativeTestBootstrap.EnsureModelDb();
+
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.KnowledgeDemon), "PONDER_MOVE", expected: true);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.CeremonialBeast), "PLOW_MOVE", expected: true);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.CeremonialBeast), "CRUSH_MOVE", expected: true);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.TestSubject), "SKULL_BASH_MOVE", expected: true);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.OwlMagistrate), "VERDICT", expected: true);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.InfestedPrism), "PULSATE_MOVE", expected: true);
+
+        // Negative controls: non-attack moves, pre-attack special moves, and summon moves must NOT prove attack-first.
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.CeremonialBeast), "STAMP_MOVE", expected: false);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.ThievingHopper), "THIEVERY_MOVE", expected: false);
+        AssertMoveProvablyAttackFirst(typeof(MegaCrit.Sts2.Core.Models.Monsters.TwoTailedRat), "CALL_FOR_BACKUP_MOVE", expected: false);
+
+        // Solo attack-first move suppresses false-positive same-enemy coupling.
+        Assert.False(EndTurnPreviewReader.ShouldEmitAttackCoupling([true], [true], [true], anySummonIntent: false));
+        // Unproven same-enemy attack+coupling still emits coupling.
+        Assert.True(EndTurnPreviewReader.ShouldEmitAttackCoupling([true], [true], [false], anySummonIntent: false));
+        // Multi-enemy: enemy 0's post-attack buff/debuff still affects later attacker enemy 1.
+        Assert.True(EndTurnPreviewReader.ShouldEmitAttackCoupling([true, true], [true, false], [true, false], anySummonIntent: false));
+        // Multi-enemy: enemy 0 attack-first with enemy 1 non-attacking has no affected later attack.
+        Assert.False(EndTurnPreviewReader.ShouldEmitAttackCoupling([true, false], [true, false], [true, false], anySummonIntent: false));
+        // Multi-enemy: earlier pure buff/debuff before a later attacker still emits coupling.
+        Assert.True(EndTurnPreviewReader.ShouldEmitAttackCoupling([false, true], [true, false], [false, false], anySummonIntent: false));
+        // Any summon intent always preserves coupling.
+        Assert.True(EndTurnPreviewReader.ShouldEmitAttackCoupling([true], [true], [true], anySummonIntent: true));
+    }
+
+    [Fact]
+    public void SoloLightningTargetHooks_ExcludePoweredOnlyModifiersAndSeparateDeathReactions()
+    {
+        // Powered-attack-only modifiers (Vulnerable, Weak, Strength, Soar) do not alter Unpowered Lightning damage.
+        Assert.False(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(VulnerablePower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(WeakPower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(StrengthPower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(SoarPower)));
+
+        // Death/combat-end hooks (AdaptablePower, TestSubject) are separated from nonlethal damage reactions.
+        Assert.False(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(AdaptablePower)));
+        Assert.True(EndTurnPreviewReader.HasEnemyLightningDeathReaction(typeof(AdaptablePower)));
+        Assert.False(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(MegaCrit.Sts2.Core.Models.Monsters.TestSubject)));
+        Assert.True(EndTurnPreviewReader.HasEnemyLightningDeathReaction(typeof(MegaCrit.Sts2.Core.Models.Monsters.TestSubject)));
+
+        // Nonlethal damage/block-break reaction powers must remain rejected.
+        Assert.True(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(CurlUpPower)));
+        Assert.True(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(HardenedShellPower)));
+        Assert.True(EndTurnPreviewReader.HasEnemyLightningDamageReaction(typeof(BurrowedPower)));
+    }
+
+    private static void AssertMoveProvablyAttackFirst(Type monsterType, string moveId, bool expected)
+    {
+        var monster = (MonsterModel)ModelDb.GetById<MonsterModel>(ModelDb.GetId(monsterType)).ToMutable();
+        monster.SetUpForCombat();
+        var machine = monster.MoveStateMachine;
+        Assert.NotNull(machine);
+        Assert.True(machine!.States.TryGetValue(moveId, out var state), $"Missing move state {moveId} on {monsterType.Name}");
+        var move = Assert.IsType<MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState>(state);
+        Assert.Equal(expected, EnemyMechanismReader.IsMoveProvablyAttackFirst(monster, move));
+    }
+
     private class EmptyCombatProxy : DispatchProxy
     {
         public static ICombatState Create() => Create<ICombatState, EmptyCombatProxy>();

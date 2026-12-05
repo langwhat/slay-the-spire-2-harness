@@ -51,6 +51,7 @@ public sealed record EndTurnPreviewInput(
     public bool TakesExtraTurn { get; init; }
     public bool CombatEndsBeforeEnemyTurn { get; init; }
     public bool CombatEndsAfterEnemyTurn { get; init; }
+    public bool SandpitLethal { get; init; }
 
     // Stage 6: Visible enemy attacks & player HP-loss modifiers
     public ImmutableArray<EnemyAttackHit> EnemyAttacks { get; init; } = [];
@@ -151,6 +152,7 @@ public static class EndTurnPreviewCalculator
         var incomingAttackDamage = 0;
         var blockBeforeEnemies = shadow.PlayerBlock;
         var retainedBlock = 0;
+        var forceLethal = false;
 
         if (!input.CombatEndsInOrbStage)
         {
@@ -196,19 +198,38 @@ public static class EndTurnPreviewCalculator
 
             blockBeforeEnemies = shadow.PlayerBlock;
 
-            // Stage 5 & 6: Extra turn or enemy-turn-start combat end skips enemy attacks; otherwise resolve visible enemy AttackIntents in order.
-            if (!input.TakesExtraTurn && !input.CombatEndsBeforeEnemyTurn && !input.EnemyAttacks.IsDefaultOrEmpty)
+            // Stage 5 & 6: Extra turn or enemy-turn-start combat end skips enemy turn;
+            // otherwise SandpitPower (AfterSideTurnStartLate, force:true) resolves before enemy attacks
+            // and ends single-player combat (killing player and any active Osty) before enemies act.
+            if (!input.TakesExtraTurn && !input.CombatEndsBeforeEnemyTurn)
             {
-                foreach (var attack in input.EnemyAttacks)
+                if (input.SandpitLethal)
                 {
-                    var damagePerHit = Math.Max(0, attack.DamagePerHit);
-                    var repeats = Math.Max(0, attack.Repeats);
-                    if (damagePerHit == 0 || repeats == 0)
-                        continue;
+                    forceLethal = true;
+                    if (shadow.PlayerHp > 0)
+                    {
+                        shadow.PlayerHpLoss += shadow.PlayerHp;
+                        shadow.PlayerHp = 0;
+                    }
+                    if (shadow.OstyActive && shadow.OstyHp > 0)
+                    {
+                        shadow.OstyHpLoss += shadow.OstyHp;
+                        shadow.OstyHp = 0;
+                    }
+                }
+                else if (!input.EnemyAttacks.IsDefaultOrEmpty)
+                {
+                    foreach (var attack in input.EnemyAttacks)
+                    {
+                        var damagePerHit = Math.Max(0, attack.DamagePerHit);
+                        var repeats = Math.Max(0, attack.Repeats);
+                        if (damagePerHit == 0 || repeats == 0)
+                            continue;
 
-                    incomingAttackDamage += damagePerHit * repeats;
-                    for (var hit = 0; hit < repeats; hit++)
-                        ApplyDamage(ref shadow, damagePerHit, unblockable: false, isPoweredAttack: true, hasIntangibleThisTurn, input);
+                        incomingAttackDamage += damagePerHit * repeats;
+                        for (var hit = 0; hit < repeats; hit++)
+                            ApplyDamage(ref shadow, damagePerHit, unblockable: false, isPoweredAttack: true, hasIntangibleThisTurn, input);
+                    }
                 }
             }
 
@@ -296,7 +317,7 @@ public static class EndTurnPreviewCalculator
         }
 
         var baselineLethal = shadow.PlayerHp <= 0;
-        var deathPrevented = baselineLethal && !string.IsNullOrWhiteSpace(input.DeathPreventionFactor);
+        var deathPrevented = baselineLethal && !forceLethal && !string.IsNullOrWhiteSpace(input.DeathPreventionFactor);
         var combinedUncertain = deathPrevented
             ? input.UncertainFactors.Add(input.DeathPreventionFactor!)
             : input.UncertainFactors;

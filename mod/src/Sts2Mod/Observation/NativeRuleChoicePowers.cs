@@ -1184,11 +1184,15 @@ internal sealed partial class NativeRuleText
         if (body.Incomplete || body.Returns.Count == 0)
             return null;
 
+        var paramName = hook.GetParameters() is [_, var valueParam] && !string.IsNullOrEmpty(valueParam.Name)
+            ? valueParam.Name
+            : operand;
+
         var outcomes = new List<(string Text, Test[] Conditions)>();
         foreach (var result in body.Returns)
         {
             var value = result.Value;
-            if (value is Input pass && pass.Name == operand)
+            if (value is Input pass && pass.Name == paramName)
             {
                 outcomes.Add(("", result.Conditions));
                 continue;
@@ -1209,7 +1213,7 @@ internal sealed partial class NativeRuleText
                 }
             }
             if (value is Call { Method.DeclaringType: var number, Method.Name: "op_Addition" or "op_Subtraction", Arguments: [Input source, var delta] }
-                && number == typeof(decimal) && source.Name == operand && ValueText(delta) is { } deltaText)
+                && number == typeof(decimal) && source.Name == paramName && ValueText(delta) is { } deltaText)
             {
                 var verb = value is Call { Method.Name: "op_Addition" } ? "increase by" : "reduce by";
                 var suffix = floored ? " (minimum 0)" : "";
