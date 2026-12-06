@@ -52,7 +52,7 @@ async def live_session(
     present_card_rewards: bool = False,
     pile_showcase: bool = False,
     shadow_spawner: ShadowSpawner | None = None,
-    lookahead_policy: LookaheadPolicy = LookaheadPolicy.OVERLAP_1,
+    lookahead_policy: LookaheadPolicy = LookaheadPolicy.BUFFER_1,
 ) -> AsyncGenerator[RunSession]:
     if model is None and (
         run_factory is None

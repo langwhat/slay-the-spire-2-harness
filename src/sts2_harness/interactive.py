@@ -60,7 +60,7 @@ async def run_interactive(
     wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
     user_input: UserInputSource | None = None,
     shadow_spawner: ShadowSpawner | None = None,
-    lookahead_policy: LookaheadPolicy = LookaheadPolicy.OVERLAP_1,
+    lookahead_policy: LookaheadPolicy = LookaheadPolicy.BUFFER_1,
 ) -> None:
     if configuration.driver is not Driver.BUILTIN:
         raise ConfigurationError("Resident external driving is not implemented.")

@@ -1975,3 +1975,278 @@ def test_shadow_card_reward_preview_skips_cleanly_if_open_called_while_gui_still
             journal.close()
 
     asyncio.run(scenario())
+
+
+def test_ancient_event_random_greeting_matches_while_option_diff_diverges() -> None:
+    """Ancient NPC greeting flavor text is ignored, while options/effects stay strict."""
+    from sts2_harness.mirror_correspondence import canonical_digest
+
+    def make_event_obs(
+        *,
+        instance_id: str,
+        node_id: str,
+        epoch: int,
+        ancient: bool,
+        greeting: str,
+        option_desc: str = "Gain Pael's Tears.",
+        option_enabled: bool = True,
+    ) -> native.Observation:
+        base = _make_run_obs(
+            instance_id=instance_id,
+            run_id="run-1",
+            node_id=node_id,
+            seq=1,
+            floor=1,
+            screen="event",
+            action_ref=f"interaction:{epoch}:31",
+            relic_ref=f"relic:{epoch}:2",
+        )
+        assert isinstance(base.state, native.RunState)
+        ev_ref = f"event:{epoch}:26"
+        opt_ref = f"option:{epoch}:27"
+        return base.model_copy(
+            update={
+                "state": base.state.model_copy(
+                    update={
+                        "event": native.EventState(
+                            ref=ev_ref,
+                            name="Pael",
+                            ancient=ancient,
+                            definition_id="EVENT.PAEL",
+                        ),
+                        "actions": (
+                            native.Action(
+                                ref=f"interaction:{epoch}:31",
+                                label="Pael's Tears",
+                                enabled=option_enabled,
+                                subject=opt_ref,
+                            ),
+                        ),
+                    }
+                ),
+                "objects": {
+                    **base.objects,
+                    ev_ref: native.EventEntry(
+                        kind=native.ObjectKind.EVENT,
+                        name="Pael",
+                        ancient=ancient,
+                        definition_id="EVENT.PAEL",
+                    ),
+                    opt_ref: native.OptionEntry(
+                        kind=native.ObjectKind.OPTION,
+                        name="Pael's Tears",
+                        definition_id="RELIC.PAELS_TEARS",
+                    ),
+                },
+                "descriptions": {
+                    **base.descriptions,
+                    ev_ref: greeting,
+                    opt_ref: option_desc,
+                },
+            }
+        )
+
+    sh_pael = make_event_obs(
+        instance_id="sh", node_id="node-8", epoch=8, ancient=True, greeting="Welcome back, friend."
+    )
+    gui_pael = make_event_obs(
+        instance_id="gui",
+        node_id="node-20",
+        epoch=20,
+        ancient=True,
+        greeting="Do you remember what it feels like to dream?",
+    )
+    assert MirrorCorrespondence().compare(sh_pael, gui_pael).matched
+    assert canonical_digest(sh_pael) == canonical_digest(gui_pael)
+
+    # Changing option effect or enabled flag still strictly diverges.
+    gui_bad_option = make_event_obs(
+        instance_id="gui",
+        node_id="node-20",
+        epoch=20,
+        ancient=True,
+        greeting="Do you remember what it feels like to dream?",
+        option_desc="Different effect text.",
+    )
+    assert MirrorCorrespondence().compare(sh_pael, gui_bad_option).diverged
+
+    gui_disabled_option = make_event_obs(
+        instance_id="gui",
+        node_id="node-20",
+        epoch=20,
+        ancient=True,
+        greeting="Do you remember what it feels like to dream?",
+        option_enabled=False,
+    )
+    assert MirrorCorrespondence().compare(sh_pael, gui_disabled_option).diverged
+
+    # Non-ancient events still strictly compare event description text.
+    sh_non_ancient = make_event_obs(
+        instance_id="sh", node_id="node-8", epoch=8, ancient=False, greeting="Line A"
+    )
+    gui_non_ancient = make_event_obs(
+        instance_id="gui", node_id="node-20", epoch=20, ancient=False, greeting="Line B"
+    )
+    assert MirrorCorrespondence().compare(sh_non_ancient, gui_non_ancient).diverged
+
+
+def test_treasure_chest_post_state_ignores_delayed_proceed_enabled_until_proceed_clicked() -> None:
+    """After open_chest, delayed GUI Proceed enable does not diverge post-state or relic pickup."""
+
+    def make_treasure_obs(
+        *,
+        instance_id: str,
+        node_id: str,
+        epoch: int,
+        proceed_enabled: bool,
+        proceed_label: str,
+    ) -> native.Observation:
+        base = _make_run_obs(
+            instance_id=instance_id,
+            run_id="run-1",
+            node_id=node_id,
+            seq=2,
+            floor=9,
+            screen="treasure",
+            action_ref=f"interaction:{epoch}:319",
+            relic_ref=f"relic:{epoch}:320",
+        )
+        assert isinstance(base.state, native.RunState)
+        return base.model_copy(
+            update={
+                "state": base.state.model_copy(
+                    update={
+                        "actions": (
+                            native.Action(
+                                ref=f"interaction:{epoch}:319",
+                                label="Blood Vial",
+                                enabled=True,
+                                subject=f"relic:{epoch}:320",
+                            ),
+                            native.Action(
+                                ref=f"interaction:{epoch}:22",
+                                label="Open Chest",
+                                enabled=False,
+                                operation=native.ActionOperation.OPEN_CHEST,
+                            ),
+                            native.Action(
+                                ref=f"interaction:{epoch}:23",
+                                label=proceed_label,
+                                enabled=proceed_enabled,
+                                operation=native.ActionOperation.PROCEED,
+                            ),
+                        ),
+                    }
+                )
+            }
+        )
+
+    sh = make_treasure_obs(
+        instance_id="sh",
+        node_id="node-8",
+        epoch=8,
+        proceed_enabled=True,
+        proceed_label="Skip",
+    )
+    gui_animating = make_treasure_obs(
+        instance_id="gui",
+        node_id="node-11",
+        epoch=11,
+        proceed_enabled=False,
+        proceed_label="Proceed",
+    )
+    # Post-state verification (next_step=None) matches immediately despite delayed Proceed button.
+    assert MirrorCorrespondence().compare(sh, gui_animating, next_step=None).matched
+    # Claiming the relic matches immediately too.
+    claim = native.Interact(kind=native.StepKind.INTERACT, action="interaction:8:319")
+    assert MirrorCorrespondence().compare(sh, gui_animating, next_step=claim).matched
+    # Actually clicking Proceed still requires GUI Proceed to become enabled.
+    proceed = native.Interact(kind=native.StepKind.INTERACT, action="interaction:8:23")
+    mismatch = MirrorCorrespondence().compare(sh, gui_animating, next_step=proceed)
+    assert mismatch.diverged
+    assert mismatch.field_path == "state.actions[2].enabled"
+
+
+def test_settle_waits_briefly_for_nearly_ready_pending_spawn_and_attaches() -> None:
+    """When Shadow is nearly done booting at settle(), waiting briefly attaches on the spot."""
+
+    async def scenario() -> None:
+        sh_n1 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:1",
+        )
+        sh_n2 = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:1",
+        )
+        gui_n1 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            action_ref="interaction:1:44",
+        )
+        gui_n2 = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n2",
+            seq=2,
+            floor=1,
+            action_ref="interaction:2:44",
+        )
+
+        class _SlowBootSpawner(_FakeSpawner):
+            async def spawn_new_run(self, bootstrap: native.RunBootstrap) -> ShadowHandle | None:
+                await asyncio.sleep(0.08)
+                return await super().spawn_new_run(bootstrap)
+
+        gui_server = _FakeModServer(
+            [gui_n1, gui_n2],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+        sh_server = _FakeModServer([sh_n1, sh_n2])
+        spawner = _SlowBootSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        async with ModClient(
+            "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+        ) as gui_client:
+            gui_live = LiveGame(gui_client, namespace="gui", game_instance_id="gui", run_id="rg")
+            game = ShadowAheadGame(
+                gui_client,
+                gui_live,
+                spawner,
+                gui_instance_id="gui",
+                gui_run_id="rg",
+                attach_wait_seconds=0.01,
+                settle_attach_wait_seconds=0.5,
+                settle_attach_min_elapsed_seconds=0.0,
+            )
+            try:
+                assert unwrap(await game.admit()).allowed
+                # Not ready during initial 10ms admit window.
+                assert game.mode is MirrorMode.DIRECT_GUI
+                route = native.RouteKey(
+                    game_instance_id="gui",
+                    run_id="rg",
+                    node_id="n1",
+                    owner=native.DecisionOwner.RUN,
+                )
+                step = native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:44")
+                settled = unwrap(await game.settle(route, step))
+                # Settle waited ~70ms, harvested the worker, and ran the step on Shadow!
+                assert game.mode is MirrorMode.SHADOW_AHEAD
+                assert len(sh_server.actions) == 1
+                assert settled.request.step == step
+            finally:
+                await game.aclose()
+
+    asyncio.run(scenario())

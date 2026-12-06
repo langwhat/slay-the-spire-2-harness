@@ -119,6 +119,7 @@ class _PendingShadowSpawn:
     allow_unloaded_room: bool
     target_location: native.Location
     target_digest: str
+    started_at: float
 
 
 def _rejected_presentation_route_changed(
@@ -223,9 +224,11 @@ class ShadowAheadGame:
         sequence_provider: Callable[[], int] | None = None,
         wait: Callable[[float], Awaitable[None]] = asyncio.sleep,
         stop_requested: Callable[[], bool] | None = None,
-        transient_settle_seconds: float = 2.5,
+        transient_settle_seconds: float = 5.0,
         terminal_drain_timeout_seconds: float = _TERMINAL_DRAIN_TIMEOUT_SECONDS,
         attach_wait_seconds: float = 0.05,
+        settle_attach_wait_seconds: float = 5.0,
+        settle_attach_min_elapsed_seconds: float = 1.0,
     ) -> None:
         self._gui_client = gui_client
         # Foreground DIRECT_GUI LiveGame (may carry Journal audit); never used by _mirror_task.
@@ -258,6 +261,8 @@ class ShadowAheadGame:
         self._transient_settle_seconds = transient_settle_seconds
         self._terminal_drain_timeout_seconds = terminal_drain_timeout_seconds
         self._attach_wait_seconds = attach_wait_seconds
+        self._settle_attach_wait_seconds = settle_attach_wait_seconds
+        self._settle_attach_min_elapsed_seconds = settle_attach_min_elapsed_seconds
 
         self._mode: MirrorMode = MirrorMode.DIRECT_GUI
         self._shadow: ShadowHandle | None = None
@@ -1036,6 +1041,7 @@ class ShadowAheadGame:
                 self._synthetic_counter += 1
                 return _rejected_route_changed(route, caller_step, self._synthetic_counter)
             if self._pending_spawn is not None:
+                await self._wait_pending_spawn_for_settle()
                 if self._pending_spawn.task.done():
                     gui_obs = await self._read_gui_observation()
                     if gui_obs is not None:
@@ -1357,11 +1363,33 @@ class ShadowAheadGame:
             allow_unloaded_room=allow_unloaded_room,
             target_location=gui_obs.location,
             target_digest=canonical_digest(gui_obs),
+            started_at=asyncio.get_running_loop().time(),
         )
         if self._attach_wait_seconds > 0:
             await asyncio.wait((task,), timeout=self._attach_wait_seconds)
         if task.done():
             await self._harvest_pending_spawn(gui_obs)
+
+    async def _wait_pending_spawn_for_settle(self) -> None:
+        pending = self._pending_spawn
+        if (
+            pending is None
+            or pending.task.done()
+            or self._settle_attach_wait_seconds <= 0
+        ):
+            return
+        clock = asyncio.get_running_loop().time
+        elapsed = clock() - pending.started_at
+        if elapsed < self._settle_attach_min_elapsed_seconds:
+            return
+        deadline = clock() + self._settle_attach_wait_seconds
+        while not pending.task.done():
+            if self._stop_requested is not None and self._stop_requested():
+                return
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return
+            await asyncio.wait((pending.task,), timeout=min(0.2, remaining))
 
     @staticmethod
     async def _await_spawn(coro: Awaitable[ShadowHandle | None]) -> ShadowHandle | None:

@@ -187,18 +187,59 @@ def _comparable(value: JsonValue) -> JsonValue:
     descriptions, objects = value.get("descriptions"), value.get("objects")
     if not isinstance(descriptions, dict) or not isinstance(objects, dict):
         return value
-    unseeded = {
+    unseeded_numbers = {
         ref
         for ref, entry in objects.items()
         if isinstance(entry, dict) and entry.get("definition_id") in _UNSEEDED_NUMBER_EVENTS
     }
-    if not unseeded:
-        return value
-    masked: dict[str, JsonValue] = {
-        ref: _NUMBERS.sub("#", text) if ref in unseeded and isinstance(text, str) else text
-        for ref, text in descriptions.items()
+    ancient_events = {
+        ref
+        for ref, entry in objects.items()
+        if isinstance(entry, dict)
+        and entry.get("kind") == "event"
+        and entry.get("ancient") is True
     }
+    if not unseeded_numbers and not ancient_events:
+        return value
+    masked: dict[str, JsonValue] = {}
+    for ref, text in descriptions.items():
+        if ref in ancient_events and isinstance(text, str):
+            masked[ref] = ""
+        elif ref in unseeded_numbers and isinstance(text, str):
+            masked[ref] = _NUMBERS.sub("#", text)
+        else:
+            masked[ref] = text
     return {**value, "descriptions": masked}
+
+
+def _treasure_proceed_surface(value: JsonValue, control: str | None) -> JsonValue:
+    """Ignore delayed GUI proceed-button enable/label lag after a treasure chest is opened."""
+    if not isinstance(value, dict):
+        return value
+    state = value.get("state")
+    actions = state.get("actions") if isinstance(state, dict) else None
+    if not isinstance(state, dict) or not isinstance(actions, list):
+        return value
+    chest_resolved = state.get("screen") == native.RunScreen.TREASURE and any(
+        isinstance(action, dict)
+        and action.get("operation") == native.ActionOperation.OPEN_CHEST
+        and action.get("enabled") is False
+        for action in actions
+    )
+    if not chest_resolved:
+        return value
+    kept: list[JsonValue] = []
+    for action in actions:
+        if (
+            isinstance(action, dict)
+            and action.get("operation") == native.ActionOperation.PROCEED
+            and action.get("ref") != control
+        ):
+            action = dict(action)
+            action.pop("enabled", None)
+            action.pop("label", None)
+        kept.append(action)
+    return {**value, "state": {**state, "actions": kept}}
 
 
 def _action_surface(value: JsonValue, control: str | None) -> JsonValue:
@@ -526,8 +567,10 @@ class MirrorCorrespondence:
         used = translate_step(next_step, refs) if next_step is not None else None
         if next_step is not None and used is None:
             raise _Mismatch("step.refs", unsupported=True)
+        control = used.action if isinstance(used, native.Interact) else None
+        expected = _treasure_proceed_surface(expected, control)
+        observed = _treasure_proceed_surface(observed, control)
         if used is not None:
-            control = used.action if isinstance(used, native.Interact) else None
             expected = _action_surface(expected, control)
             observed = _action_surface(observed, control)
 
