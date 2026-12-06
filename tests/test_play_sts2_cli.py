@@ -40,6 +40,7 @@ _auto_advance = cast(
 _cmd_call = cast(Callable[..., int], _NS["cmd_call"])
 _cmd_tools = cast(Callable[..., int], _NS["cmd_tools"])
 _cli_main = cast(Callable[[], int], _NS["main"])
+_fmt_combat_constraints = cast(Callable[..., str], _NS["_fmt_combat_constraints"])
 
 
 def _base_run_payload(
@@ -1638,3 +1639,105 @@ def test_clip_notes_aborts_on_busy_preread_and_tiny_budget_preserves_completed_w
         assert [path for path, _ in reqs3] == ["/tools/run_inspect", "/tools/run_act"]
     finally:
         server3.shutdown()
+
+
+def test_combat_constraints_wither_reattach_focus_and_combat_card_guidance() -> None:
+    # 1. Wither=1 with exhausted Bombardment + Decaying Focus
+    state_wither: JsonObj = {
+        "piles": {"hand": [], "exhaust": ["card:bomb"]},
+        "enemies": [
+            {
+                "hp": 400,
+                "powers": [{"definition_id": "POWER.WITHERING_PRESENCE_POWER", "amount": 1}],
+            }
+        ],
+    }
+    objects_wither: JsonObj = {"card:bomb": {"definition_id": "CARD.BOMBARDMENT"}}
+    player_bias: JsonObj = {
+        "powers": [
+            {"definition_id": "POWER.FOCUS_POWER", "amount": 4},
+            {"definition_id": "POWER.BIASED_COGNITION_POWER", "amount": 1},
+        ]
+    }
+    line = _fmt_combat_constraints(state_wither, objects_wither, {}, player_bias)
+    assert "WITHER_NEXT_PLAY(BOMBARDMENT_AUTO_PLAY)" in line
+    assert "DECAYING_FOCUS(focus=4,-1/T)" in line
+
+    # Without Bombardment in exhaust, emit plain WITHER_NEXT_PLAY
+    line_plain = _fmt_combat_constraints(state_wither, {}, {}, {})
+    assert "WITHER_NEXT_PLAY" in line_plain
+    assert "BOMBARDMENT_AUTO_PLAY" not in line_plain
+
+    # 2. Reattach sync when 1 segment is downed or HP spread >= 20
+    state_reattach: JsonObj = {
+        "piles": {"hand": [], "exhaust": []},
+        "enemies": [
+            {"hp": 0, "powers": [{"definition_id": "POWER.REATTACH_POWER", "amount": 1}]},
+            {"hp": 31, "powers": [{"definition_id": "POWER.REATTACH_POWER", "amount": 1}]},
+            {"hp": 30, "powers": [{"definition_id": "POWER.REATTACH_POWER", "amount": 1}]},
+        ],
+    }
+    line_reattach = _fmt_combat_constraints(state_reattach, {}, {}, {})
+    assert "REATTACH_SYNC(downed=1/3,hp=0/31/30)" in line_reattach
+
+    # 3. Promoted combat card guide re-emits on combat entry even if seen in an earlier run segment
+    combat_payload: JsonObj = {
+        "outcome": {"status": "completed"},
+        "state": {
+            "phase": "combat",
+            "screen": "combat",
+            "turn": 1,
+            "progress": {
+                "act": 3,
+                "acts": 3,
+                "floor": 48,
+                "position": "map:16:0",
+                "room_type": "boss",
+                "bosses_left": 2,
+            },
+            "player": {"hp": 60, "max_hp": 80, "block": 0, "resources": {"energy": 3}},
+            "piles": {"hand": ["card:bc"], "draw": [], "discard": [], "exhaust": []},
+            "enemies": [
+                {
+                    "ref": "enemy:1",
+                    "name": "Queen",
+                    "definition_id": "MONSTER.QUEEN",
+                    "hp": 419,
+                    "max_hp": 419,
+                    "block": 0,
+                    "intents": [],
+                    "powers": [],
+                }
+            ],
+            "potions": [],
+            "relics": [],
+        },
+        "encounter": {"name": "Queen", "definition_id": "ENCOUNTER.QUEEN_BOSS"},
+        "objects": {
+            "card:bc": {"definition_id": "CARD.BIASED_COGNITION", "name": "Biased Cognition"}
+        },
+        "guidance": [
+            {
+                "id": "guides/card/biased-cognition",
+                "name": "CARD.BIASED_COGNITION",
+                "subjects": [{"category": "card", "id": "CARD.BIASED_COGNITION"}],
+                "body": "Hold Biased Cognition for the finishing window in long Boss fights.",
+            }
+        ],
+    }
+    prior_cache: JsonObj = {
+        "game_instance_id": "g1",
+        "run_id": "r1",
+        "last_node": "map:15:0",
+        "seen_guidance": {
+            "guides/card/biased-cognition": "stale-or-matching",
+        },
+    }
+    rendered = _render_reply(
+        combat_payload,
+        prior_cache,
+        tool_name="combat_inspect",
+        full=False,
+        segment_start=True,
+    )
+    assert "guides/card/biased-cognition" in rendered

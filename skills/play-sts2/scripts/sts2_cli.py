@@ -935,6 +935,52 @@ def _fmt_combat_constraints(
         aff_s = ",".join(f"{lbl}={cnt}" for lbl, cnt in aff_counts.items())
         parts.append(f"AFFLICTED_HAND({aff_s})")
 
+    enemies = [_as_dict(raw_en) for raw_en in _as_list(state.get("enemies"))]
+    exhaust_refs = [_str(r) for r in _as_list(_as_dict(state.get("piles")).get("exhaust"))]
+    has_exhausted_bombardment = any(
+        _str(_as_dict(objects.get(r)).get("definition_id")) == "CARD.BOMBARDMENT"
+        for r in exhaust_refs
+    )
+    wither_at_one = False
+    reattach_hps: list[int] = []
+    for en in enemies:
+        en_hp = _opt_int(en.get("hp"))
+        for raw_p in _as_list(en.get("powers")):
+            p = _as_dict(raw_p)
+            pdid = _str(p.get("definition_id"))
+            pamt = _opt_int(p.get("amount"))
+            if pdid == "POWER.WITHERING_PRESENCE_POWER" and pamt == 1:
+                wither_at_one = True
+            elif pdid == "POWER.REATTACH_POWER" and en_hp is not None:
+                reattach_hps.append(en_hp)
+    if wither_at_one:
+        tag = (
+            "WITHER_NEXT_PLAY(BOMBARDMENT_AUTO_PLAY)"
+            if has_exhausted_bombardment
+            else "WITHER_NEXT_PLAY"
+        )
+        parts.append(tag)
+    if len(reattach_hps) >= 2:
+        downed = sum(1 for h in reattach_hps if h <= 0)
+        live = [h for h in reattach_hps if h > 0]
+        spread = (max(live) - min(live)) if len(live) >= 2 else 0
+        if downed > 0 or spread >= 20:
+            hp_s = "/".join(str(h) for h in reattach_hps)
+            parts.append(f"REATTACH_SYNC(downed={downed}/{len(reattach_hps)},hp={hp_s})")
+
+    focus_amt: int | None = None
+    bias_decay: int | None = None
+    for raw_p in _as_list(player.get("powers")):
+        p = _as_dict(raw_p)
+        pdid = _str(p.get("definition_id"))
+        if pdid == "POWER.FOCUS_POWER":
+            focus_amt = _opt_int(p.get("amount"))
+        elif pdid == "POWER.BIASED_COGNITION_POWER":
+            bias_decay = _opt_int(p.get("amount"))
+    if bias_decay is not None and bias_decay > 0:
+        cur_f = focus_amt if focus_amt is not None else 0
+        parts.append(f"DECAYING_FOCUS(focus={cur_f},-{bias_decay}/T)")
+
     if not parts:
         return ""
     return "CONSTRAINTS: " + " | ".join(parts)
@@ -3740,7 +3786,11 @@ def render_reply(
             force_combat_guidance = (
                 phase == "combat"
                 and (entering_combat_node or segment_start or full)
-                and (any(s in active_combat_ids for s in gsubjs) or is_untagged_combat_guide)
+                and (
+                    any(s in active_combat_ids for s in gsubjs)
+                    or is_untagged_combat_guide
+                    or gid.startswith("guides/card/")
+                )
             )
             if (
                 full
@@ -3756,8 +3806,13 @@ def render_reply(
                 if gsubjs:
                     guidance_subjects[gid] = gsubjs
                 gname = _str(g.get("name")) or gid
-                if any(s in immediate_decision_ids for s in gsubjs) or (
-                    phase == "combat" and is_untagged_combat_guide
+                if (
+                    any(s in immediate_decision_ids for s in gsubjs)
+                    or (
+                        phase == "combat"
+                        and (is_untagged_combat_guide or gid.startswith("guides/card/"))
+                    )
+                    or (segment_start and gid.startswith("guides/character/"))
                 ):
                     gprio = 0
                 elif any(s in boss_ids for s in gsubjs) or (
