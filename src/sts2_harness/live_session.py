@@ -114,6 +114,7 @@ async def live_session(
                 on_divergence=lambda _reason, first_seq: journal.record_shadow_divergence(
                     first_sequence=first_seq
                 ),
+                on_viewer_reason=journal.record_viewer_reason,
                 sequence_provider=lambda: journal.current_sequence,
                 wait=wait,
                 stop_requested=stop_requested,
@@ -122,10 +123,12 @@ async def live_session(
             raw_game = shadow_game
             display_hook = shadow_game.display_for_viewer if display_reasons else None
             present_pile_hook = shadow_game.present_pile_for_viewer if pile_showcase else None
+            viewer_reason_hook = shadow_game.viewer_reason_for_viewer
         else:
             raw_game = gui_live
             display_hook = client.display if display_reasons else None
             present_pile_hook = client.present_pile if pile_showcase else None
+            viewer_reason_hook = journal.record_viewer_reason
         game = RecordedGame(raw_game, journal)
 
         def model_client(purpose: ModelPurpose, stream: str) -> ModelClient:
@@ -143,7 +146,7 @@ async def live_session(
             present_pile=present_pile_hook,
             read_status=client.status if pile_showcase else None,
             wait=wait,
-            viewer_reason=journal.record_viewer_reason,
+            viewer_reason=viewer_reason_hook,
         )
         async with RunSession(
             manifest,

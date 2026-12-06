@@ -82,6 +82,7 @@ class EventKind(StrEnum):
     SHADOW_ATTACHED = "shadow_attached"
     SHADOW_FALLBACK = "shadow_fallback"
     SHADOW_DIVERGED = "shadow_diverged"
+    SHADOW_TIMING = "shadow_timing"
 
 
 class Event(native.WireModel):
@@ -356,6 +357,32 @@ class BatchSettled(Event):
     outcome: BatchStatus
     reason: ReasonCode | None
     uncertain_step: int | None = None
+
+
+class ShadowTimingPhase(StrEnum):
+    ADMIT = "admit"
+    SETTLE = "settle"
+    PRESENT = "present"
+    MIRROR_STEP = "mirror_step"
+    MIRROR_PRESENT = "mirror_present"
+
+
+class ShadowTiming(Event):
+    event: EventKind = EventKind.SHADOW_TIMING
+    phase: ShadowTimingPhase
+    step_kind: native.StepKind | None = None
+    inflight_batches: int | None = None
+    cached_shadow_obs: bool | None = None
+    gui_status_seconds: float | None = None
+    queue_wait_seconds: float | None = None
+    shadow_before_seconds: float | None = None
+    shadow_exec_seconds: float | None = None
+    shadow_after_seconds: float | None = None
+    wait_ready_seconds: float | None = None
+    match_seconds: float | None = None
+    showcase_seconds: float | None = None
+    gui_exec_seconds: float | None = None
+    post_match_seconds: float | None = None
 
 
 class Level(StrEnum):

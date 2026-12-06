@@ -583,7 +583,7 @@ internal sealed class MapInkPresenter
         if (display.Progress < 1f)
         {
             var delta = (float)Math.Clamp(capture.Map.GetProcessDeltaTime(), 1d / 240d, 0.05d);
-            var step = Math.Clamp(920f * delta / Math.Max(1f, start.DistanceTo(end)), 0.02f, 0.25f);
+            var step = Math.Clamp(920f * delta / Math.Max(1f, start.DistanceTo(end)), 0.02f, 0.25f) * 2f;
             display.Progress = Math.Min(1f, display.Progress + step);
             return;
         }

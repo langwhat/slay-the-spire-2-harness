@@ -1153,13 +1153,26 @@ class LiveGame:
             and reply.operation_id == request.operation_id
             else None
         )
-        deadline = asyncio.get_running_loop().time() + 10.0
-        while asyncio.get_running_loop().time() < deadline:
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + 10.0
+        while True:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                break
             self._check_stop()
             try:
-                status = await self._status()
+                if self._long_poll_supported:
+                    timeout_ms = max(1, min(500, int(remaining * 1000)))
+                    status, elapsed = await self._status_timed(
+                        wait_ready_after=-1,
+                        timeout_ms=timeout_ms,
+                        deadline=deadline,
+                    )
+                else:
+                    status, elapsed = await self._status_timed(deadline=deadline)
             except (ClientUnavailable, GameReadError):
                 return None
+            self._check_stop()
             presentation = status.presentation
             if presentation is None or presentation.operation_id != request.operation_id:
                 return None
@@ -1179,5 +1192,9 @@ class LiveGame:
                 if terminal is not None and resolved != terminal:
                     return None
                 return resolved
-            await self._wait(0.1)
+            remaining_after = deadline - clock()
+            if remaining_after <= 0:
+                break
+            if not self._long_poll_supported or elapsed < _LONG_POLL_MIN_ELAPSED_SECONDS:
+                await self._wait(min(0.1, remaining_after))
         return None
