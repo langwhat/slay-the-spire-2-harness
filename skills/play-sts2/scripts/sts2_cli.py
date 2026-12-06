@@ -948,7 +948,8 @@ def _fmt_combat_constraints(
         for raw_p in _as_list(en.get("powers")):
             p = _as_dict(raw_p)
             pdid = _str(p.get("definition_id"))
-            pamt = _opt_int(p.get("amount"))
+            pdisp = _opt_int(p.get("display_amount"))
+            pamt = pdisp if pdisp is not None else _opt_int(p.get("amount"))
             if pdid == "POWER.WITHERING_PRESENCE_POWER" and pamt == 1:
                 wither_at_one = True
             elif pdid == "POWER.REATTACH_POWER" and en_hp is not None:
@@ -3812,7 +3813,7 @@ def render_reply(
                         phase == "combat"
                         and (is_untagged_combat_guide or gid.startswith("guides/card/"))
                     )
-                    or (segment_start and gid.startswith("guides/character/"))
+                    or ((segment_start or full) and gid.startswith("guides/character/"))
                 ):
                     gprio = 0
                 elif any(s in boss_ids for s in gsubjs) or (

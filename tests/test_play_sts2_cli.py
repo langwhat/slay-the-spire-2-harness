@@ -1642,13 +1642,19 @@ def test_clip_notes_aborts_on_busy_preread_and_tiny_budget_preserves_completed_w
 
 
 def test_combat_constraints_wither_reattach_focus_and_combat_card_guidance() -> None:
-    # 1. Wither=1 with exhausted Bombardment + Decaying Focus
+    # 1. Wither=1 via display_amount (while static amount stays 6) + Decaying Focus
     state_wither: JsonObj = {
         "piles": {"hand": [], "exhaust": ["card:bomb"]},
         "enemies": [
             {
                 "hp": 400,
-                "powers": [{"definition_id": "POWER.WITHERING_PRESENCE_POWER", "amount": 1}],
+                "powers": [
+                    {
+                        "definition_id": "POWER.WITHERING_PRESENCE_POWER",
+                        "amount": 6,
+                        "display_amount": 1,
+                    }
+                ],
             }
         ],
     }
@@ -1667,6 +1673,24 @@ def test_combat_constraints_wither_reattach_focus_and_combat_card_guidance() -> 
     line_plain = _fmt_combat_constraints(state_wither, {}, {}, {})
     assert "WITHER_NEXT_PLAY" in line_plain
     assert "BOMBARDMENT_AUTO_PLAY" not in line_plain
+
+    # When display_amount > 1, do not emit WITHER_NEXT_PLAY even if amount is present
+    state_wither_two: JsonObj = {
+        "piles": {"hand": [], "exhaust": []},
+        "enemies": [
+            {
+                "hp": 400,
+                "powers": [
+                    {
+                        "definition_id": "POWER.WITHERING_PRESENCE_POWER",
+                        "amount": 6,
+                        "display_amount": 2,
+                    }
+                ],
+            }
+        ],
+    }
+    assert "WITHER_NEXT_PLAY" not in _fmt_combat_constraints(state_wither_two, {}, {}, {})
 
     # 2. Reattach sync when 1 segment is downed or HP spread >= 20
     state_reattach: JsonObj = {
