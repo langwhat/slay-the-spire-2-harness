@@ -649,7 +649,7 @@
         },
         "show_pile": {
           "type": "object",
-          "description": "Optional viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Use sparingly—only when your reason directly discusses that pile or specific cards in it; omit cards to briefly show the whole pile. Never changes game state.",
+          "description": "Viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Actively include this whenever your decision depends on draw-pile odds, next-turn draws or reshuffles, fetching or returning cards from discard, or exhaust synergies—point out the key cards you are planning around (or omit cards to show the whole pile) and mention them in reason. Skip on routine turns that depend only on the current hand. Never changes game state.",
           "properties": {
             "pile": {
               "type": "string",
@@ -821,7 +821,7 @@
         },
         "show_pile": {
           "type": "object",
-          "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Use sparingly—only when your reason directly discusses your deck or specific cards in it; omit cards to briefly show the whole deck. Never changes game state.",
+          "description": "Viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Actively include this when a shop, rest-site, event, or reward decision weighs specific cards or synergies already in your deck—point out the key cards you are evaluating (or omit cards to show the whole deck) and mention them in reason. Skip on routine clicks that do not depend on deck contents. Never changes game state.",
           "properties": {
             "pile": {
               "type": "string",
