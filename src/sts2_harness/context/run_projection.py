@@ -393,17 +393,30 @@ class RunDelivery:
                 ]
             return row
 
-        def counts(refs: tuple[str, ...], *, text: bool = False) -> list[JsonValue]:
+        def counts(
+            refs: tuple[str, ...], *, text: bool = False, include_refs: bool = False
+        ) -> list[JsonValue]:
             groups: dict[str, dict[str, JsonValue]] = {}
+            group_refs: dict[str, list[str]] = {}
             for ref in refs:
                 row = object_row(ref, actionable=False, text=text)
                 key = json.dumps(row, ensure_ascii=False, sort_keys=True)
                 if key not in groups:
                     groups[key] = {**row, "n": 0}
+                    group_refs[key] = []
                 count = groups[key]["n"]
                 assert isinstance(count, int)
                 groups[key]["n"] = count + 1
-            return [groups[key] for key in sorted(groups)]
+                if include_refs:
+                    group_refs[key].append(ref)
+            result: list[JsonValue] = []
+            for key in sorted(groups):
+                entry: dict[str, JsonValue] = groups[key]
+                if include_refs:
+                    sorted_refs: list[JsonValue] = list(sorted(group_refs[key]))
+                    entry = {**entry, "refs": sorted_refs}
+                result.append(entry)
+            return result
 
         sections: dict[str, JsonValue] = {
             "location": _json(source.location),
@@ -483,7 +496,10 @@ class RunDelivery:
                 inactive_enemies=[_json(enemy) for enemy in state.inactive_enemies],
             )
             for name in ("draw", "discard", "exhaust", "other"):
-                sections[name] = counts(getattr(state.piles, name))
+                sections[name] = counts(
+                    getattr(state.piles, name),
+                    include_refs=name in ("draw", "discard", "exhaust"),
+                )
             if 0 < len(state.piles.draw) <= 12:
                 type_counts: dict[str, int] = {}
                 for ref in state.piles.draw:

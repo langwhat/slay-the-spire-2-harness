@@ -53,7 +53,7 @@ def test_changed_hand_is_complete_and_original_history_stays_unchanged() -> None
     assert context.model_input()[0].text == original
 
 
-def test_pile_membership_aggregates_without_order_or_instance_refs() -> None:
+def test_pile_membership_aggregates_with_sorted_refs_and_no_pile_order() -> None:
     observation = Observation.model_validate_json(COMBAT)
     state = observation.state
     assert isinstance(state, CombatState)
@@ -65,7 +65,9 @@ def test_pile_membership_aggregates_without_order_or_instance_refs() -> None:
                     "piles": state.piles.model_copy(
                         update={
                             "hand": (),
-                            "draw": ("c1", "c2"),
+                            "draw": ("c2", "c1"),
+                            "discard": ("c2",),
+                            "other": ("c1",),
                         }
                     )
                 }
@@ -77,11 +79,14 @@ def test_pile_membership_aggregates_without_order_or_instance_refs() -> None:
     )
     context = Context(DecisionOwner.COMBAT)
     context.append_task(CombatActInput(), observation)
-    state = json.loads(context.model_input()[0].text)["observation"]
-    assert len(state["draw"]) == 1
-    assert state["draw"][0]["id"] == "CARD.ONE"
-    assert state["draw"][0]["n"] == 2
-    assert "ref" not in state["draw"][0]
+    projected = json.loads(context.model_input()[0].text)["observation"]
+    assert len(projected["draw"]) == 1
+    assert projected["draw"][0]["id"] == "CARD.ONE"
+    assert projected["draw"][0]["n"] == 2
+    assert "ref" not in projected["draw"][0]
+    assert projected["draw"][0]["refs"] == ["c1", "c2"]
+    assert projected["discard"][0]["refs"] == ["c2"]
+    assert "refs" not in projected["other"][0]
 
 
 def test_compaction_restores_defs_sections_and_opening_notes() -> None:

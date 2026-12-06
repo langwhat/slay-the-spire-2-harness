@@ -154,7 +154,7 @@
       },
       "show_pile": {
         "type": "object",
-        "description": "Viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Actively include this when a shop, rest-site, event, or reward decision weighs specific cards or synergies already in your deck—point out the key cards you are evaluating (or omit cards to show the whole deck) and mention them in reason. Skip on routine clicks that do not depend on deck contents. Never changes game state.",
+        "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes; prefer 1-2 key cards) alongside your reason. Use selectively when a shop, rest-site, event, or reward decision hinges on specific existing deck cards or synergies, and mention them in reason; skip on routine clicks or repeated steps on the same screen. Never changes game state.",
         "properties": {
           "pile": {
             "type": "string",

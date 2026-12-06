@@ -516,7 +516,7 @@
   },
   {
     "name": "combat_act",
-    "description": "Play the battle. Steps run in order: play_card (with target when the card needs one), use_potion, discard_potion, end_turn, select (the complete final choice for an open selection), interact (a listed special operation). Each step is checked when it is reached, so an earlier step can make a later one legal; execution stops at the first step that cannot run and the result says which steps ran. Queue the whole line when no later step depends on something still unrevealed; otherwise end at the revealing step and decide again. A forced single-candidate selection resolves itself. Omit target only when exactly one legal target exists.",
+    "description": "Play the battle. Steps run in order: play_card (with target when the card needs one), use_potion, discard_potion, end_turn, select (the complete final choice for an open selection), interact (a listed special operation). Each step is checked when it is reached, so an earlier step can make a later one legal; execution stops at the first step that cannot run and the result says which steps ran. Queue the whole line—including select right after a card or potion that picks from a known fixed pile (hand, discard, draw, exhaust, such as Headbutt, Hologram, Seek, Exhume, or Liquid Memories) using existing refs from hand[].ref or draw/discard/exhaust[].refs—whenever no later step depends on something still unrevealed; otherwise end at the revealing step and decide again. A forced single-candidate selection resolves itself. Omit target only when exactly one legal target exists.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -630,7 +630,7 @@
                     },
                     "minItems": 0,
                     "uniqueItems": true,
-                    "description": "Refs of every chosen candidate; empty declines when min is 0."
+                    "description": "Refs of every chosen candidate (including known card refs from hand[].ref or draw/discard/exhaust[].refs when queuing select right after a card or potion that chooses from a fixed pile); empty declines when min is 0."
                   }
                 },
                 "required": [
@@ -649,7 +649,7 @@
         },
         "show_pile": {
           "type": "object",
-          "description": "Viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Actively include this whenever your decision depends on draw-pile odds, next-turn draws or reshuffles, fetching or returning cards from discard, or exhaust synergies—point out the key cards you are planning around (or omit cards to show the whole pile) and mention them in reason. Skip on routine turns that depend only on the current hand. Never changes game state.",
+          "description": "Optional viewer-only showcase before running steps: briefly opens the chosen pile and highlights up to 4 cards (native definition IDs without upgrade suffixes; prefer 1-2 key cards) alongside your reason. For the draw pile, use mainly when 9 or fewer cards remain and the remaining draws or an imminent reshuffle directly decide the line; skip when the draw pile is still large (10+ cards). Discard or exhaust may also be shown when a specific fetch, return, or synergy target drives the play. Use at most once per turn unless the relevant pile changed meaningfully; never trigger on every card play. Never changes game state.",
           "properties": {
             "pile": {
               "type": "string",
@@ -762,7 +762,7 @@
                     },
                     "minItems": 0,
                     "uniqueItems": true,
-                    "description": "Refs of every chosen candidate; empty declines when min is 0."
+                    "description": "Refs of every chosen candidate (including known card refs from hand[].ref or draw/discard/exhaust[].refs when queuing select right after a card or potion that chooses from a fixed pile); empty declines when min is 0."
                   }
                 },
                 "required": [
@@ -821,7 +821,7 @@
         },
         "show_pile": {
           "type": "object",
-          "description": "Viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes) in order alongside your reason. Actively include this when a shop, rest-site, event, or reward decision weighs specific cards or synergies already in your deck—point out the key cards you are evaluating (or omit cards to show the whole deck) and mention them in reason. Skip on routine clicks that do not depend on deck contents. Never changes game state.",
+          "description": "Optional viewer-only showcase before running steps: briefly opens your deck and highlights up to 4 cards (native definition IDs without upgrade suffixes; prefer 1-2 key cards) alongside your reason. Use selectively when a shop, rest-site, event, or reward decision hinges on specific existing deck cards or synergies, and mention them in reason; skip on routine clicks or repeated steps on the same screen. Never changes game state.",
           "properties": {
             "pile": {
               "type": "string",
