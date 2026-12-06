@@ -33,17 +33,29 @@ namespace Sts2Mod.Execution;
 internal sealed class PileShowcasePresenter
 {
     private const int MinInitFrames = 2;
-    private const double OpenSettleSeconds = 0.25;
-    private const double ScrollTweenSeconds = 0.22;
-    private const double HoverHoldSeconds = 0.90;
-    private const double InterCardGapSeconds = 0.12;
-    private const double BrowseScrollSeconds = 0.60;
-    private const double BrowseTotalSeconds = 1.80;
-    private const double CloseSettleSeconds = 0.25;
+    private const double OpenSettleSeconds = 0.18;
+    private const double ScrollTweenSeconds = 0.16;
+    private const double SingleCardHoverHoldSeconds = 0.70;
+    private const double TwoCardHoverHoldSeconds = 0.50;
+    private const double MultiCardHoverHoldSeconds = 0.38;
+    private const double InterCardGapSeconds = 0.05;
+    private const double BrowseScrollSeconds = 0.55;
+    private const double BrowseTotalSeconds = 1.50;
+    private const double CloseSettleSeconds = 0.18;
     private const double OverlayRestoreMaxWaitSeconds = 1.0;
     private const double HardTimeoutSeconds = 8.0;
-    private const int LaserDurationMs = PetBridgeLaserClient.DefaultPointDurationMs;
+    private const int LaserTtlPaddingMs = 350;
     private const float ScrollSnapEpsilon = 2.0f;
+
+    private static double HoverHoldSecondsFor(int cardCount) => cardCount switch
+    {
+        <= 1 => SingleCardHoverHoldSeconds,
+        2 => TwoCardHoverHoldSeconds,
+        _ => MultiCardHoverHoldSeconds,
+    };
+
+    private static int LaserDurationMsFor(int cardCount) =>
+        (int)Math.Ceiling(HoverHoldSecondsFor(cardCount) * 1000.0) + LaserTtlPaddingMs;
 
     private enum ShowcasePhase
     {
@@ -608,6 +620,8 @@ internal sealed class PileShowcasePresenter
 
         if (MathF.Abs(currentY - destination) > ScrollSnapEpsilon)
         {
+            // Clear any active laser before scrolling so it never lingers on stale coordinates.
+            _laserClient.SendClear();
             active.Phase = ShowcasePhase.ScrollToCard;
             active.PhaseStartedAtSec = now;
         }
@@ -704,7 +718,7 @@ internal sealed class PileShowcasePresenter
         }
 
         if (TryComputeCardViewportRect(holder) is { } viewportRect)
-            _laserClient.SendPoint(viewportRect, LaserDurationMs);
+            _laserClient.SendPoint(viewportRect, LaserDurationMsFor(active.TargetCards.Count));
 
         active.ShownCards++;
         active.Phase = ShowcasePhase.HoverHold;
@@ -735,21 +749,47 @@ internal sealed class PileShowcasePresenter
             return;
         }
 
-        if (now - active.PhaseStartedAtSec < HoverHoldSeconds)
+        if (now - active.PhaseStartedAtSec < HoverHoldSecondsFor(active.TargetCards.Count))
             return;
 
         ClearHoverSafely(active);
-        _laserClient.SendClear();
         active.CurrentCardCursor++;
 
         if (active.CurrentCardCursor < active.TargetCards.Count)
         {
-            active.Phase = ShowcasePhase.InterCardGap;
-            active.PhaseStartedAtSec = now;
+            if (NextTargetNeedsScroll(active))
+            {
+                _laserClient.SendClear();
+                active.Phase = ShowcasePhase.InterCardGap;
+                active.PhaseStartedAtSec = now;
+            }
+            else
+            {
+                // Same-screen switch: skip clear/gap so gpt-pet sweeps the beam directly to the next card.
+                StartNextCardTarget(active, now);
+            }
             return;
         }
 
+        _laserClient.SendClear();
         BeginClose(active, PileShowcaseStatus.Shown, now);
+    }
+
+    private static bool NextTargetNeedsScroll(ActiveShowcase active)
+    {
+        var grid = active.Grid;
+        if (grid is null || !GodotObject.IsInstanceValid(grid) || active.CurrentCardCursor >= active.TargetCards.Count)
+            return true;
+
+        var targetCard = active.TargetCards[active.CurrentCardCursor];
+        var gridIndex = FindCurrentGridIndex(grid, targetCard, active.TargetIndices[active.CurrentCardCursor]);
+        if (gridIndex < 0)
+            return true;
+
+        var destination = ComputeCenteredScrollY(grid, gridIndex);
+        var (top, _) = ReadScrollLimits(grid);
+        var currentY = ReadCurrentScrollY(grid, top);
+        return MathF.Abs(currentY - destination) > ScrollSnapEpsilon;
     }
 
     private void AdvanceInterCardGap(ActiveShowcase active, double now)
