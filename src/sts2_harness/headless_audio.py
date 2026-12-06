@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 from contextlib import suppress
 from pathlib import Path
 from uuid import uuid4
@@ -50,7 +51,15 @@ def audio_overlay_cache_dir(game_version: str, assembly_sha256: str, game_pck: P
             hasher.update(b"\0")
             hasher.update(path.read_bytes())
     raw_root = os.environ.get("XDG_CACHE_HOME", "").strip()
-    cache_root = Path(raw_root) if raw_root else Path.home() / "Library/Caches"
+    if raw_root:
+        cache_root = Path(raw_root)
+    elif sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        cache_root = Path(local_appdata) if local_appdata else Path.home() / "AppData/Local"
+    elif sys.platform.startswith("linux"):
+        cache_root = Path.home() / ".cache"
+    else:
+        cache_root = Path.home() / "Library/Caches"
     return cache_root / "sts2-harness/audio-overlay" / hasher.hexdigest()[:32]
 
 

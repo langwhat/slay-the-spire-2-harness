@@ -1211,6 +1211,42 @@ def test_shadow_ahead_config_cli_and_spawner_graceful_fallback(
     asyncio.run(check_spawner())
 
 
+def test_local_shadow_spawner_supports_win32_and_linux_platforms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+
+    from sts2_harness import shadow_spawner
+
+    exe = tmp_path / "SlayTheSpire2.exe"
+    exe.write_bytes(b"exe")
+    entered_platforms: list[str] = []
+
+    class _RecordingInstance:
+        def __init__(self, options: object, **kwargs: object) -> None:
+            del options, kwargs
+
+        async def __aenter__(self) -> object:
+            entered_platforms.append(sys.platform)
+            raise shadow_spawner.HeadlessError("fake failure after platform gate")
+
+        async def aclose(self) -> None:
+            pass
+
+    monkeypatch.setattr(shadow_spawner, "OwnedHeadlessInstance", _RecordingInstance)
+
+    async def scenario() -> None:
+        spawner = LocalShadowSpawner(output_directory=tmp_path)
+        bootstrap = _make_bootstrap().model_copy(update={"executable_path": str(exe)})
+        for target_os in ("win32", "linux", "darwin", "freebsd14"):
+            monkeypatch.setattr(sys, "platform", target_os)
+            result = await spawner.spawn_new_run(bootstrap)
+            assert result is None
+
+    asyncio.run(scenario())
+    assert entered_platforms == ["win32", "linux", "darwin"]
+
+
 # ---- 8. Regression Tests for Review Findings (P1 Preview, P2 Drain, P2 Replay Step) ----
 
 

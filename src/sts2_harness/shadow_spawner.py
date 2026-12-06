@@ -1,8 +1,6 @@
-"""Local macOS headless Shadow worker spawner backed by OwnedHeadlessInstance."""
+"""Local headless Shadow worker spawner backed by OwnedHeadlessInstance."""
 
 import asyncio
-import shutil
-import sys
 import tempfile
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -20,6 +18,8 @@ from sts2_harness.headless import (
     OwnedHeadlessInstance,
     PresentationMode,
     StandardRunRecipe,
+    resolve_headless_platform,
+    rmtree_safe,
 )
 from sts2_harness.journal import StandardCharacter
 from sts2_harness.shadow_ahead import ShadowHandle
@@ -65,7 +65,7 @@ class OwnedShadowHandle:
             finally:
                 if self._cleanup_directory is not None:
                     with suppress(OSError):
-                        shutil.rmtree(self._cleanup_directory, ignore_errors=True)
+                        rmtree_safe(self._cleanup_directory, ignore_errors=True)
 
     async def aclose(self) -> None:
         if self._close_task is None:
@@ -82,7 +82,7 @@ class OwnedShadowHandle:
 
 
 class LocalShadowSpawner:
-    """Spawns an isolated macOS headless instant Shadow worker from read-only GUI profile files."""
+    """Spawns an isolated headless instant Shadow worker from read-only GUI profile files."""
 
     def __init__(
         self,
@@ -113,7 +113,7 @@ class LocalShadowSpawner:
         *,
         mode: HeadlessLaunchMode,
     ) -> ShadowHandle | None:
-        if sys.platform != "darwin":
+        if resolve_headless_platform() is None:
             return None
         if bootstrap.game_mode != "standard" or bootstrap.is_custom_game:
             return None
@@ -202,14 +202,14 @@ class LocalShadowSpawner:
                 stop_bridge.cancel()
                 await asyncio.gather(stop_bridge, return_exceptions=True)
             with suppress(OSError):
-                shutil.rmtree(instance_dir, ignore_errors=True)
+                rmtree_safe(instance_dir, ignore_errors=True)
             return None
         except BaseException:
             if stop_bridge is not None:
                 stop_bridge.cancel()
                 await asyncio.gather(stop_bridge, return_exceptions=True)
             with suppress(OSError):
-                shutil.rmtree(instance_dir, ignore_errors=True)
+                rmtree_safe(instance_dir, ignore_errors=True)
             raise
 
         client = ModClient(f"http://127.0.0.1:{instance.port}")

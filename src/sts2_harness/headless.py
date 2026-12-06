@@ -5,12 +5,15 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import socket
+import stat
+import subprocess
 import sys
 import tempfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, suppress
 from dataclasses import dataclass
 from enum import StrEnum
@@ -19,7 +22,7 @@ from types import TracebackType
 from typing import Annotated, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from sts2_harness.capacity import CapacityPolicy
 from sts2_harness.child_output import BoundedChildOutput, ChildStream, capture_probe
@@ -120,6 +123,412 @@ class _Version(BaseModel):
     version: native.Nonempty
 
 
+class _ModManifestId(BaseModel):
+    model_config = ConfigDict(strict=True, extra="ignore")
+    id: native.Nonempty
+
+
+class HeadlessPlatform(StrEnum):
+    MACOS = "macos"
+    WINDOWS = "windows"
+    LINUX = "linux"
+
+
+@dataclass(frozen=True)
+class NativeGameLayout:
+    platform: HeadlessPlatform
+    executable: Path
+    resources: Path
+    pack: Path
+    assembly: Path
+    release_info: Path
+    mods_directory: Path
+    mod_directory: Path
+
+
+_JSON_OBJECT: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
+_REQUIRED_MOD_ID = "sts2agent"
+_MODS_DIRECTORY_SOURCE = "mods_directory"
+_DIRECT_USER_DIR_NAME = "SlayTheSpire2"
+_WINDOWS_CREATE_NEW_PROCESS_GROUP = 0x00000200
+_WINDOWS_CREATE_NO_WINDOW = 0x08000000
+# .NET HttpListener registers its listening socket with Windows kernel HTTP.SYS (PID 4).
+_WINDOWS_HTTP_SYS_PID = 4
+_WINDOWS_PASSTHROUGH_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "DOTNET_ROOT",
+        "COMSPEC",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    }
+)
+_LINUX_PASSTHROUGH_ENV_VARS: frozenset[str] = frozenset(
+    {
+        "DOTNET_ROOT",
+        "LD_LIBRARY_PATH",
+    }
+)
+_LOCAL_LISTEN_HOSTS: frozenset[str] = frozenset(
+    {
+        "127.0.0.1",
+        "0.0.0.0",
+        "[::1]",
+        "[::]",
+        "*",
+    }
+)
+_SS_PID_PATTERN = re.compile(r"pid=(\d+)")
+
+
+def resolve_headless_platform(target_platform: str | None = None) -> HeadlessPlatform | None:
+    raw = sys.platform if target_platform is None else target_platform
+    if raw == "darwin":
+        return HeadlessPlatform.MACOS
+    if raw == "win32":
+        return HeadlessPlatform.WINDOWS
+    if raw.startswith("linux"):
+        return HeadlessPlatform.LINUX
+    return None
+
+
+def normalize_native_arch(machine: str) -> str:
+    lower = machine.strip().lower()
+    if lower in ("amd64", "x86_64", "x64"):
+        return "x86_64"
+    if lower in ("arm64", "aarch64"):
+        return "arm64"
+    return lower
+
+
+def resolve_native_game_layout(
+    game: Path,
+    *,
+    target_platform: str | None = None,
+    machine: str | None = None,
+) -> NativeGameLayout:
+    host_platform = resolve_headless_platform(target_platform)
+    if host_platform is None:
+        raise HeadlessError(
+            "Isolated native launch is currently verified only on macOS, Windows, and Linux."
+        )
+    resolved = game.resolve(strict=True)
+    raw_machine = platform.machine() if machine is None else machine
+    arch = normalize_native_arch(raw_machine)
+    if host_platform is HeadlessPlatform.MACOS:
+        if resolved.parent.name != "MacOS" or not os.access(resolved, os.X_OK):
+            raise HeadlessError("--game must identify the installed macOS game executable.")
+        resources = resolved.parent.parent / "Resources"
+        assembly = resources / f"data_sts2_macos_{raw_machine}" / "sts2.dll"
+    elif host_platform is HeadlessPlatform.WINDOWS:
+        if not resolved.is_file() or resolved.suffix.lower() != ".exe":
+            raise HeadlessError(
+                "--game must identify the installed Windows game executable (.exe)."
+            )
+        resources = resolved.parent
+        assembly = resources / f"data_sts2_windows_{arch}" / "sts2.dll"
+    else:
+        if not resolved.is_file() or not os.access(resolved, os.X_OK):
+            raise HeadlessError("--game must identify the installed Linux game executable.")
+        resources = resolved.parent
+        assembly = resources / f"data_sts2_linux_{arch}" / "sts2.dll"
+    packs = list(resources.glob("*.pck"))
+    if len(packs) != 1:
+        raise HeadlessError("The game installation must contain one native resource pack.")
+    mods_directory = resolved.parent / "mods"
+    return NativeGameLayout(
+        platform=host_platform,
+        executable=resolved,
+        resources=resources,
+        pack=packs[0],
+        assembly=assembly,
+        release_info=resources / "release_info.json",
+        mods_directory=mods_directory,
+        mod_directory=mods_directory / _REQUIRED_MOD_ID,
+    )
+
+
+def build_headless_environment(
+    directory: Path,
+    *,
+    target_platform: str | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    host_platform = resolve_headless_platform(target_platform)
+    if host_platform is None:
+        raise HeadlessError(
+            "Isolated native launch is currently verified only on macOS, Windows, and Linux."
+        )
+    source_env = os.environ if base_env is None else base_env
+    # Deliberately exclude model configuration and credentials from the game environment.
+    if host_platform is HeadlessPlatform.WINDOWS:
+        environment: dict[str, str] = {}
+        for key, value in source_env.items():
+            upper = key.upper()
+            if upper in _WINDOWS_PASSTHROUGH_ENV_VARS:
+                environment[upper] = value
+        environment["APPDATA"] = str(directory / "appdata")
+        environment["LOCALAPPDATA"] = str(directory / "localappdata")
+        environment["PET_BRIDGE_URL"] = "off"
+        return environment
+    if host_platform is HeadlessPlatform.LINUX:
+        environment = {
+            "PATH": source_env.get("PATH") or os.defpath,
+            "LANG": "en_US.UTF-8",
+            "HOME": str(directory / "home"),
+            "XDG_DATA_HOME": str(directory / "appdata"),
+            "XDG_CONFIG_HOME": str(directory / "config"),
+            "XDG_CACHE_HOME": str(directory / "cache"),
+            "PET_BRIDGE_URL": "off",
+        }
+        for key in _LINUX_PASSTHROUGH_ENV_VARS:
+            value = source_env.get(key)
+            if value:
+                environment[key] = value
+        return environment
+    return {
+        "PATH": os.defpath,
+        "LANG": "en_US.UTF-8",
+        "HOME": str(directory / "home"),
+        "XDG_DATA_HOME": str(directory / "appdata"),
+        "XDG_CONFIG_HOME": str(directory / "config"),
+        "XDG_CACHE_HOME": str(directory / "cache"),
+        "PET_BRIDGE_URL": "off",
+    }
+
+
+def parse_windows_netstat_listening_pids(stdout: str, port: int) -> set[int]:
+    owners: set[int] = set()
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        if parts[0].upper() != "TCP" or parts[3].upper() != "LISTENING":
+            continue
+        host, sep, raw_port = parts[1].rpartition(":")
+        if sep != ":" or not raw_port.isdigit() or int(raw_port) != port:
+            continue
+        if host not in ("127.0.0.1", "0.0.0.0", "[::1]", "[::]"):
+            continue
+        if parts[4].isdigit():
+            owners.add(int(parts[4]))
+    return owners
+
+
+def parse_linux_ss_listening_pids(stdout: str, port: int) -> set[int]:
+    owners: set[int] = set()
+    for line in stdout.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0].upper() != "LISTEN":
+            continue
+        host, sep, raw_port = parts[3].rpartition(":")
+        if sep != ":" or not raw_port.isdigit() or int(raw_port) != port:
+            continue
+        if host not in _LOCAL_LISTEN_HOSTS:
+            continue
+        for match in _SS_PID_PATTERN.finditer(line):
+            owners.add(int(match.group(1)))
+    return owners
+
+
+def port_owners_match_child(
+    owners: set[int],
+    child_pid: int,
+    host_platform: HeadlessPlatform,
+) -> bool:
+    if owners == {child_pid}:
+        return True
+    return host_platform is HeadlessPlatform.WINDOWS and owners == {_WINDOWS_HTTP_SYS_PID}
+
+
+def rmtree_safe(path: Path, *, ignore_errors: bool = False) -> None:
+    if ignore_errors and not path.exists():
+        return
+
+    def _handle_exc(
+        func: Callable[..., object],
+        target: str,
+        exc: BaseException,
+    ) -> None:
+        if isinstance(exc, PermissionError):
+            parent = os.path.dirname(target)
+            if parent and os.path.isdir(parent):
+                with suppress(OSError):
+                    os.chmod(parent, stat.S_IRWXU)
+            mode = stat.S_IRWXU if os.path.isdir(target) else (stat.S_IRUSR | stat.S_IWUSR)
+            with suppress(OSError):
+                os.chmod(target, mode)
+            try:
+                func(target)
+                return
+            except OSError:
+                if ignore_errors:
+                    return
+                raise
+        if ignore_errors:
+            return
+        raise exc
+
+    try:
+        shutil.rmtree(path, onexc=_handle_exc)
+    except FileNotFoundError:
+        if not ignore_errors:
+            raise
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
+def stage_main_pack(
+    pack: Path,
+    engine: Path,
+    *,
+    host_platform: HeadlessPlatform,
+) -> Path:
+    """Stage game.pck beside engine/override.cfg so Godot loads the instance override config."""
+    staged = engine / "game.pck"
+    if host_platform is HeadlessPlatform.WINDOWS:
+        # NTFS hardlinks require no elevated privileges and avoid copying the multi-GB pack.
+        try:
+            os.link(pack, staged)
+            return staged
+        except OSError:
+            pass
+        try:
+            staged.symlink_to(pack)
+            return staged
+        except OSError as error:
+            raise HeadlessError(
+                "Could not hardlink or symlink the game pack into the instance engine directory. "
+                "Place the output directory on the same drive as the game or enable Windows "
+                "Developer Mode."
+            ) from error
+    staged.symlink_to(pack)
+    return staged
+
+
+def _windows_no_window_flag() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", _WINDOWS_CREATE_NO_WINDOW))
+
+
+def _windows_creation_flags() -> int:
+    create_new_group = int(
+        getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", _WINDOWS_CREATE_NEW_PROCESS_GROUP)
+    )
+    return _windows_no_window_flag() | create_new_group
+
+
+async def _spawn_headless_process(
+    arguments: Sequence[str],
+    *,
+    env: Mapping[str, str],
+    cwd: Path,
+    host_platform: HeadlessPlatform,
+) -> asyncio.subprocess.Process:
+    if host_platform is HeadlessPlatform.WINDOWS:
+        return await asyncio.create_subprocess_exec(
+            *arguments,
+            env=dict(env),
+            cwd=cwd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=_windows_creation_flags(),
+        )
+    return await asyncio.create_subprocess_exec(
+        *arguments,
+        env=dict(env),
+        cwd=cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+
+
+def _discover_installed_mod_ids(mods_directory: Path) -> set[str]:
+    if not mods_directory.is_dir():
+        return set()
+    discovered: set[str] = set()
+    for candidate in mods_directory.rglob("*.json"):
+        if not candidate.is_file():
+            continue
+        try:
+            manifest = _ModManifestId.model_validate_json(candidate.read_bytes())
+        except (OSError, ValidationError):
+            continue
+        discovered.add(manifest.id)
+    return discovered
+
+
+def _sanitize_settings_save(
+    settings_path: Path,
+    *,
+    mods_directory: Path | None = None,
+) -> None:
+    if not settings_path.is_file():
+        return
+    try:
+        payload = _JSON_OBJECT.validate_json(settings_path.read_bytes())
+    except (OSError, ValidationError):
+        return
+    # ModManager treats any mod absent from mod_list as enabled by default, so non-agent mods
+    # must be explicitly listed with is_enabled=false to stay disabled in headless workers.
+    disabled_mods: dict[tuple[str, str], dict[str, JsonValue]] = {}
+    existing_mod_settings = payload.get("mod_settings")
+    if isinstance(existing_mod_settings, dict):
+        raw_mod_list = existing_mod_settings.get("mod_list")
+        if isinstance(raw_mod_list, list):
+            for entry in raw_mod_list:
+                if not isinstance(entry, dict):
+                    continue
+                mod_id = entry.get("id")
+                if not isinstance(mod_id, str) or not mod_id.strip():
+                    continue
+                normalized_id = mod_id.strip()
+                if normalized_id == _REQUIRED_MOD_ID:
+                    continue
+                raw_source = entry.get("source")
+                source = (
+                    raw_source
+                    if isinstance(raw_source, str) and raw_source.strip()
+                    else _MODS_DIRECTORY_SOURCE
+                )
+                disabled_mods[(normalized_id, source)] = {
+                    "id": normalized_id,
+                    "source": source,
+                    "is_enabled": False,
+                }
+    if mods_directory is not None:
+        for mod_id in sorted(_discover_installed_mod_ids(mods_directory)):
+            if mod_id == _REQUIRED_MOD_ID:
+                continue
+            disabled_mods.setdefault(
+                (mod_id, _MODS_DIRECTORY_SOURCE),
+                {
+                    "id": mod_id,
+                    "source": _MODS_DIRECTORY_SOURCE,
+                    "is_enabled": False,
+                },
+            )
+    sanitized_mod_list: list[JsonValue] = [
+        {
+            "id": _REQUIRED_MOD_ID,
+            "source": _MODS_DIRECTORY_SOURCE,
+            "is_enabled": True,
+        },
+        *disabled_mods.values(),
+    ]
+    payload["mod_settings"] = {
+        "mods_enabled": True,
+        "mod_list": sanitized_mod_list,
+    }
+    settings_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 _PROBE = """extends SceneTree
 func _initialize():
     print("HARNESS_USER_DATA=" + OS.get_user_data_dir())
@@ -181,7 +590,8 @@ def snapshot_profile_files(
         destination = snapshot_directory / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, destination)
-        destination.chmod(0o444)
+        if sys.platform != "win32":
+            destination.chmod(0o444)
     if include_run_save:
         copied_run_save = snapshot_directory / f"{profile_saves}/current_run.save"
         if not is_fresh_room_entry_run_save(copied_run_save):
@@ -190,7 +600,12 @@ def snapshot_profile_files(
             )
 
 
-def restore_profile_snapshot(snapshot_directory: Path, user_directory: Path) -> None:
+def restore_profile_snapshot(
+    snapshot_directory: Path,
+    user_directory: Path,
+    *,
+    mods_directory: Path | None = None,
+) -> None:
     user_directory.mkdir(parents=True)
     for source in snapshot_directory.rglob("*"):
         if not source.is_file():
@@ -200,6 +615,10 @@ def restore_profile_snapshot(snapshot_directory: Path, user_directory: Path) -> 
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
         destination.chmod(0o600)
+    _sanitize_settings_save(
+        user_directory / "default/1/settings.save",
+        mods_directory=mods_directory,
+    )
 
 
 class OwnedHeadlessInstance:
@@ -242,8 +661,12 @@ class OwnedHeadlessInstance:
 
     async def __aenter__(self) -> Self:
         try:
-            if sys.platform != "darwin":
-                raise HeadlessError("Isolated native launch is currently verified only on macOS.")
+            host_platform = resolve_headless_platform()
+            if host_platform is None:
+                raise HeadlessError(
+                    "Isolated native launch is currently verified only on "
+                    "macOS, Windows, and Linux."
+                )
             if self.options.port is not None and not 1 <= self.options.port <= 65535:
                 raise HeadlessError("The Mod port must be between 1 and 65535.")
             if self.options.startup_timeout_seconds <= 0:
@@ -251,23 +674,16 @@ class OwnedHeadlessInstance:
             effective_max_fps = self.options.effective_max_fps
             if effective_max_fps <= 0:
                 raise HeadlessError("The headless FPS limit must be positive.")
-            game = self.options.game.resolve(strict=True)
-            resources = game.parent.parent / "Resources"
-            if game.parent.name != "MacOS" or not os.access(game, os.X_OK):
-                raise HeadlessError("--game must identify the installed macOS game executable.")
-            packs = list(resources.glob("*.pck"))
-            if len(packs) != 1:
-                raise HeadlessError("The game installation must contain one native resource pack.")
-            assembly = resources / f"data_sts2_macos_{platform.machine()}" / "sts2.dll"
-            assembly_sha256 = digest(assembly)
+            layout = resolve_native_game_layout(self.options.game)
+            game = layout.executable
+            assembly_sha256 = digest(layout.assembly)
             self.game_version = _Version.model_validate_json(
-                (resources / "release_info.json").read_bytes()
+                layout.release_info.read_bytes()
             ).version
-            mod = game.parent / "mods/sts2agent"
             self.mod_version = _Version.model_validate_json(
-                (mod / "mod_manifest.json").read_bytes()
+                (layout.mod_directory / "mod_manifest.json").read_bytes()
             ).version
-            self.mod_sha256 = digest(mod / "sts2agent.dll")
+            self.mod_sha256 = digest(layout.mod_directory / "sts2agent.dll")
             template: NativeTemplate | None = None
             if self.options.copied_profile is not None:
                 if self.options.template_manifest is not None:
@@ -308,13 +724,25 @@ class OwnedHeadlessInstance:
                     profile_snapshot,
                     include_run_save=self._mode is HeadlessLaunchMode.CONTINUE_SAVE,
                 )
-                restore_profile_snapshot(profile_snapshot, self.user_directory)
+                restore_profile_snapshot(
+                    profile_snapshot,
+                    self.user_directory,
+                    mods_directory=layout.mods_directory,
+                )
             home = self.directory / "home"
-            home.mkdir()
+            if host_platform is HeadlessPlatform.WINDOWS:
+                (self.directory / "appdata").mkdir(parents=True, exist_ok=True)
+                (self.directory / "localappdata").mkdir(parents=True, exist_ok=True)
+            else:
+                home.mkdir()
             engine = self.directory / "engine"
             engine.mkdir()
-            name = "STS2-Harness-" + uuid4().hex
-            (engine / "game.pck").symlink_to(packs[0])
+            custom_user_dir_name = (
+                "STS2-Harness-" + uuid4().hex
+                if host_platform is HeadlessPlatform.MACOS
+                else _DIRECT_USER_DIR_NAME
+            )
+            main_pack = stage_main_pack(layout.pack, engine, host_platform=host_platform)
             max_fps_setting = (
                 "" if self._development_replay else f"run/max_fps={effective_max_fps}\n"
             )
@@ -322,19 +750,11 @@ class OwnedHeadlessInstance:
                 '[application]\nrun/main_scene="res://harness_audio/game.tscn"\n'
                 f"{max_fps_setting}"
                 "config/use_custom_user_dir=true\n"
-                f'config/custom_user_dir_name="{name}"\n'
+                f'config/custom_user_dir_name="{custom_user_dir_name}"\n'
                 '\n[sentry]\nconfig/dsn=""\noptions/auto_init=false\n' + configure_audio(engine),
                 encoding="utf-8",
             )
-            # Deliberately exclude model configuration and credentials from the game environment.
-            self.environment = {
-                "PATH": os.defpath,
-                "LANG": "en_US.UTF-8",
-                "HOME": str(home),
-                "XDG_DATA_HOME": str(self.directory / "appdata"),
-                "XDG_CONFIG_HOME": str(self.directory / "config"),
-                "XDG_CACHE_HOME": str(self.directory / "cache"),
-            }
+            self.environment = build_headless_environment(self.directory)
             arguments = (
                 str(game),
                 "--headless",
@@ -342,37 +762,52 @@ class OwnedHeadlessInstance:
                 "Dummy",
                 "--force-steam=off",
                 "--main-pack",
-                str(engine / "game.pck"),
+                str(main_pack),
                 "--path",
                 str(engine),
             )
             audio_pack = engine / "audio/overlay.pck"
-            overlay_cache = audio_overlay_cache_dir(self.game_version, assembly_sha256, packs[0])
+            overlay_cache = audio_overlay_cache_dir(self.game_version, assembly_sha256, layout.pack)
             cached_under_home = load_cached_audio_overlay(overlay_cache, audio_pack)
             if cached_under_home is not None:
-                alias_parent = (
-                    home if cached_under_home else Path.home()
-                ) / "Library/Application Support"
-                alias_parent.mkdir(parents=True, exist_ok=True)
-                alias = alias_parent / name
-                alias.symlink_to(self.user_directory, target_is_directory=True)
-                self._alias = alias
-                self.alias = alias
+                if host_platform is HeadlessPlatform.WINDOWS:
+                    self._alias = None
+                    self.alias = self.user_directory
+                elif host_platform is HeadlessPlatform.LINUX:
+                    if cached_under_home:
+                        self._alias = None
+                        self.alias = self.user_directory
+                    else:
+                        alias_parent = home / ".local/share"
+                        alias_parent.mkdir(parents=True, exist_ok=True)
+                        alias = alias_parent / custom_user_dir_name
+                        alias.symlink_to(self.user_directory, target_is_directory=True)
+                        self._alias = alias
+                        self.alias = alias
+                else:
+                    alias_parent = (
+                        home if cached_under_home else Path.home()
+                    ) / "Library/Application Support"
+                    alias_parent.mkdir(parents=True, exist_ok=True)
+                    alias = alias_parent / custom_user_dir_name
+                    alias.symlink_to(self.user_directory, target_is_directory=True)
+                    self._alias = alias
+                    self.alias = alias
             else:
                 probe = engine / "probe.gd"
                 probe.write_text(_PROBE, encoding="utf-8")
                 async with asyncio.timeout(self.options.startup_timeout_seconds):
-                    probe_process = await asyncio.create_subprocess_exec(
-                        *arguments,
-                        "--script",
-                        str(probe),
-                        "--",
-                        "--harness-prepare-audio",
+                    probe_process = await _spawn_headless_process(
+                        (
+                            *arguments,
+                            "--script",
+                            str(probe),
+                            "--",
+                            "--harness-prepare-audio",
+                        ),
                         env=self.environment,
                         cwd=game.parent,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        start_new_session=True,
+                        host_platform=host_platform,
                     )
                     self.process = probe_process
                     probe_out = await self._probe_output(probe_process)
@@ -385,22 +820,60 @@ class OwnedHeadlessInstance:
                 if len(paths) != 1:
                     raise HeadlessError("The native probe did not return one owned user-data path.")
                 alias = Path(paths[0])
-                parents = (
-                    home / "Library/Application Support",
-                    Path.home() / "Library/Application Support",
-                )
-                if alias.name != name or alias.parent not in parents:
-                    raise HeadlessError(
-                        "The native user-data path is outside the owned launch namespace."
+                user_data_under_home = True
+                if host_platform is HeadlessPlatform.WINDOWS:
+                    if (
+                        alias.resolve() != self.user_directory.resolve()
+                        or self.user_directory.is_symlink()
+                        or not self.user_directory.is_dir()
+                    ):
+                        raise HeadlessError(
+                            "The native user-data path is outside the owned launch namespace."
+                        )
+                    self._alias = None
+                    self.alias = self.user_directory
+                elif host_platform is HeadlessPlatform.LINUX:
+                    linux_home_alias = home / ".local/share" / custom_user_dir_name
+                    if alias.resolve() == self.user_directory.resolve():
+                        if self.user_directory.is_symlink() or not self.user_directory.is_dir():
+                            raise HeadlessError(
+                                "The native probe did not create an owned user-data directory."
+                            )
+                        self._alias = None
+                        self.alias = self.user_directory
+                        user_data_under_home = True
+                    elif alias.resolve() == linux_home_alias.resolve():
+                        if alias.is_symlink() or not alias.is_dir():
+                            raise HeadlessError(
+                                "The native probe did not create an owned user-data directory."
+                            )
+                        shutil.move(str(alias), self.directory / "probe-user-data")
+                        alias.symlink_to(self.user_directory, target_is_directory=True)
+                        self._alias = alias
+                        self.alias = alias
+                        user_data_under_home = False
+                    else:
+                        raise HeadlessError(
+                            "The native user-data path is outside the owned launch namespace."
+                        )
+                else:
+                    parents = (
+                        home / "Library/Application Support",
+                        Path.home() / "Library/Application Support",
                     )
-                if alias.is_symlink() or not alias.is_dir():
-                    raise HeadlessError(
-                        "The native probe did not create an owned user-data directory."
-                    )
-                shutil.move(str(alias), self.directory / "probe-user-data")
-                alias.symlink_to(self.user_directory, target_is_directory=True)
-                self._alias = alias
-                self.alias = alias
+                    if alias.name != custom_user_dir_name or alias.parent not in parents:
+                        raise HeadlessError(
+                            "The native user-data path is outside the owned launch namespace."
+                        )
+                    if alias.is_symlink() or not alias.is_dir():
+                        raise HeadlessError(
+                            "The native probe did not create an owned user-data directory."
+                        )
+                    shutil.move(str(alias), self.directory / "probe-user-data")
+                    alias.symlink_to(self.user_directory, target_is_directory=True)
+                    self._alias = alias
+                    self.alias = alias
+                    user_data_under_home = alias.parent == parents[0]
                 if (
                     probe_process.returncode != 0
                     or "HARNESS_SENTRY_PRELAUNCH_CONFIG_OK" not in lines
@@ -419,7 +892,7 @@ class OwnedHeadlessInstance:
                 store_cached_audio_overlay(
                     overlay_cache,
                     audio_pack,
-                    user_data_under_home=alias.parent == parents[0],
+                    user_data_under_home=user_data_under_home,
                 )
             start = self.directory / "start.json"
             if self._mode is HeadlessLaunchMode.CONTINUE_SAVE:
@@ -450,13 +923,11 @@ class OwnedHeadlessInstance:
             for attempt in range(3 if self.options.port is None else 1):
                 self.port = initial_port if attempt == 0 else _candidate_port(None)
                 self.environment["STS2AGENT_PORT"] = str(self.port)
-                self.process = await asyncio.create_subprocess_exec(
-                    *arguments,
+                self.process = await _spawn_headless_process(
+                    arguments,
                     env=self.environment,
                     cwd=game.parent,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    start_new_session=True,
+                    host_platform=host_platform,
                 )
                 assert self.process.stdout is not None and self.process.stderr is not None
                 self._drains = tuple(
@@ -470,7 +941,7 @@ class OwnedHeadlessInstance:
                 )
                 try:
                     async with asyncio.timeout(self.options.startup_timeout_seconds):
-                        await self._ready(start)
+                        await self._ready(start, host_platform)
                     return self
                 except _PortCollision:
                     await self._stop_child()
@@ -479,12 +950,16 @@ class OwnedHeadlessInstance:
                             "The owned child did not acquire its Mod port."
                         ) from None
                     start.with_name(start.name + ".result.json").unlink(missing_ok=True)
-                    shutil.rmtree(self.user_directory)
+                    rmtree_safe(self.user_directory)
                     if template is not None:
                         template.copy_to(self.user_directory, output / "templates")
                     else:
                         assert profile_snapshot is not None
-                        restore_profile_snapshot(profile_snapshot, self.user_directory)
+                        restore_profile_snapshot(
+                            profile_snapshot,
+                            self.user_directory,
+                            mods_directory=layout.mods_directory,
+                        )
             raise AssertionError("Native launch attempts exhausted.")
         except SessionStopped:
             if self.diagnostics is not None:
@@ -506,7 +981,70 @@ class OwnedHeadlessInstance:
             await self.aclose()
             raise
 
-    async def _ready(self, start: Path) -> None:
+    async def _listening_port_owners(self, host_platform: HeadlessPlatform) -> set[int]:
+        command: tuple[str, ...]
+        creationflags: int | None = None
+        if host_platform is HeadlessPlatform.WINDOWS:
+            command = ("netstat", "-ano", "-p", "TCP")
+            creationflags = _windows_no_window_flag()
+        elif host_platform is HeadlessPlatform.LINUX:
+            lsof_bin = shutil.which("lsof")
+            if lsof_bin is not None:
+                command = (lsof_bin, "-nP", f"-iTCP:{self.port}", "-sTCP:LISTEN", "-t")
+            else:
+                ss_bin = shutil.which("ss")
+                if ss_bin is None:
+                    raise HeadlessError(
+                        "Unable to verify listening port owner on Linux: "
+                        "neither lsof nor ss is installed."
+                    )
+                command = (ss_bin, "-H", "-l", "-n", "-t", "-p")
+        else:
+            lsof_bin = (
+                "/usr/sbin/lsof" if Path("/usr/sbin/lsof").is_file() else shutil.which("lsof")
+            )
+            if lsof_bin is None:
+                raise HeadlessError("Unable to verify listening port owner: lsof is not installed.")
+            command = (lsof_bin, "-nP", f"-iTCP:{self.port}", "-sTCP:LISTEN", "-t")
+
+        if creationflags is not None:
+            listener = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                creationflags=creationflags,
+            )
+        else:
+            listener = await asyncio.create_subprocess_exec(
+                *command,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        try:
+            stdout, _ = await self._await_with_stop(listener.communicate())
+        finally:
+            if listener.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    listener.terminate()
+                try:
+                    await asyncio.wait_for(listener.wait(), timeout=2.0)
+                except TimeoutError:
+                    with suppress(ProcessLookupError, OSError):
+                        listener.kill()
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(listener.wait(), timeout=2.0)
+                except asyncio.CancelledError:
+                    with suppress(ProcessLookupError, OSError):
+                        listener.kill()
+                    raise
+        text = stdout.decode("utf-8", errors="replace")
+        if host_platform is HeadlessPlatform.WINDOWS:
+            return parse_windows_netstat_listening_pids(text, self.port)
+        if host_platform is HeadlessPlatform.LINUX and Path(command[0]).name == "ss":
+            return parse_linux_ss_listening_pids(text, self.port)
+        return {int(value) for value in text.split() if value.isdigit()}
+
+    async def _ready(self, start: Path, host_platform: HeadlessPlatform) -> None:
         assert self.process is not None
         receipt = Path(str(start) + ".result.json")
         recipe = self.options.recipe
@@ -526,7 +1064,7 @@ class OwnedHeadlessInstance:
                 HeadlessLaunchMode.CONTINUE_SAVE,
             )
             loop = asyncio.get_running_loop()
-            last_lsof = -1.0
+            last_probe = -1.0
             while True:
                 if self._stop_requested is not None and self._stop_requested.is_set():
                     raise SessionStopped()
@@ -535,38 +1073,12 @@ class OwnedHeadlessInstance:
                 if not port_owner_verified:
                     now = loop.time()
                     receipt_ready = not needs_receipt or receipt.exists()
-                    if receipt_ready or now - last_lsof >= 1.0:
-                        last_lsof = now
-                        listener = await asyncio.create_subprocess_exec(
-                            "/usr/sbin/lsof",
-                            "-nP",
-                            f"-iTCP:{self.port}",
-                            "-sTCP:LISTEN",
-                            "-t",
-                            stdout=asyncio.subprocess.PIPE,
-                            stderr=asyncio.subprocess.PIPE,
-                        )
-                        try:
-                            stdout, _ = await self._await_with_stop(listener.communicate())
-                        finally:
-                            if listener.returncode is None:
-                                with suppress(ProcessLookupError):
-                                    listener.terminate()
-                                try:
-                                    await asyncio.wait_for(listener.wait(), timeout=2.0)
-                                except TimeoutError:
-                                    with suppress(ProcessLookupError):
-                                        listener.kill()
-                                    with suppress(TimeoutError):
-                                        await asyncio.wait_for(listener.wait(), timeout=2.0)
-                                except asyncio.CancelledError:
-                                    with suppress(ProcessLookupError):
-                                        listener.kill()
-                                    raise
-                        owners = {int(value) for value in stdout.split()}
-                        if owners and owners != {self.process.pid}:
-                            raise _PortCollision()
-                        if owners == {self.process.pid}:
+                    if receipt_ready or now - last_probe >= 1.0:
+                        last_probe = now
+                        owners = await self._listening_port_owners(host_platform)
+                        if owners:
+                            if not port_owners_match_child(owners, self.process.pid, host_platform):
+                                raise _PortCollision()
                             port_owner_verified = True
                     if not port_owner_verified or not receipt_ready:
                         previous = None
@@ -768,6 +1280,30 @@ class OwnedHeadlessInstance:
                 return False
             await asyncio.sleep(min(0.05, remaining))
 
+    async def _taskkill_windows_tree(self, pid: int) -> bool:
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/F",
+                "/T",
+                "/PID",
+                str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                creationflags=_windows_no_window_flag(),
+            )
+        except OSError:
+            return False
+        try:
+            await asyncio.wait_for(killer.wait(), timeout=_CLEANUP_TIMEOUT_SECONDS)
+        except TimeoutError:
+            with suppress(ProcessLookupError, OSError):
+                killer.kill()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(killer.wait(), timeout=2.0)
+            return False
+        return killer.returncode == 0
+
     async def _reap_child(self) -> None:
         if self._exit_unconfirmed:
             raise HeadlessError("The owned native process exit could not be confirmed.")
@@ -778,45 +1314,69 @@ class OwnedHeadlessInstance:
             return
         exited = asyncio.create_task(process.wait())
         loop = asyncio.get_running_loop()
-        killpg_supported = True
-        group_gone = False
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            group_gone = True
-        except OSError:
-            killpg_supported = False
+        if sys.platform == "win32":
             if process.returncode is None:
-                with suppress(ProcessLookupError):
+                with suppress(ProcessLookupError, OSError):
                     process.terminate()
-        if not group_gone:
-            terminate_deadline = loop.time() + _TERMINATE_TIMEOUT_SECONDS
+                await asyncio.wait((exited,), timeout=_TERMINATE_TIMEOUT_SECONDS)
             if not exited.done():
-                await asyncio.wait((exited,), timeout=max(0.0, terminate_deadline - loop.time()))
-            if killpg_supported and exited.done():
-                group_gone = await self._wait_process_group_gone(process.pid, terminate_deadline)
-        if not exited.done() or (killpg_supported and not group_gone):
-            if killpg_supported:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    group_gone = True
-                except OSError:
-                    if process.returncode is None:
-                        with suppress(ProcessLookupError):
-                            process.kill()
-            elif process.returncode is None:
-                with suppress(ProcessLookupError):
-                    process.kill()
-        if not exited.done():
-            await asyncio.wait((exited,), timeout=_CLEANUP_TIMEOUT_SECONDS)
-        if not exited.done():
-            exited.cancel()
-            self._exit_unconfirmed = True
-            raise HeadlessError("The owned native process exit could not be confirmed.")
-        exited.result()
-        if killpg_supported and not group_gone:
-            await self._wait_process_group_gone(process.pid, loop.time() + _CLEANUP_TIMEOUT_SECONDS)
+                killed_tree = await self._taskkill_windows_tree(process.pid)
+                if not killed_tree and process.returncode is None:
+                    with suppress(ProcessLookupError, OSError):
+                        process.kill()
+            if not exited.done():
+                await asyncio.wait((exited,), timeout=_CLEANUP_TIMEOUT_SECONDS)
+            if not exited.done():
+                exited.cancel()
+                self._exit_unconfirmed = True
+                raise HeadlessError("The owned native process exit could not be confirmed.")
+            exited.result()
+        else:
+            killpg_supported = True
+            group_gone = False
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                group_gone = True
+            except OSError:
+                killpg_supported = False
+                if process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.terminate()
+            if not group_gone:
+                terminate_deadline = loop.time() + _TERMINATE_TIMEOUT_SECONDS
+                if not exited.done():
+                    await asyncio.wait(
+                        (exited,), timeout=max(0.0, terminate_deadline - loop.time())
+                    )
+                if killpg_supported and exited.done():
+                    group_gone = await self._wait_process_group_gone(
+                        process.pid, terminate_deadline
+                    )
+            if not exited.done() or (killpg_supported and not group_gone):
+                if killpg_supported:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        group_gone = True
+                    except OSError:
+                        if process.returncode is None:
+                            with suppress(ProcessLookupError):
+                                process.kill()
+                elif process.returncode is None:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+            if not exited.done():
+                await asyncio.wait((exited,), timeout=_CLEANUP_TIMEOUT_SECONDS)
+            if not exited.done():
+                exited.cancel()
+                self._exit_unconfirmed = True
+                raise HeadlessError("The owned native process exit could not be confirmed.")
+            exited.result()
+            if killpg_supported and not group_gone:
+                await self._wait_process_group_gone(
+                    process.pid, loop.time() + _CLEANUP_TIMEOUT_SECONDS
+                )
         drains = self._drains
         captures = self._captures
         output_tasks = (*drains, *captures)

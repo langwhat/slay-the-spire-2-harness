@@ -43,7 +43,7 @@ All 72 runs used the default minimal mode and played from start to the game's ow
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 - **Slay the Spire 2 v0.114.0** on Steam's `public-beta` branch with the [`sts2agent` Mod](mod/README.md) installed. This repository ships no game assemblies; building the Mod from source requires the **.NET 9 SDK** and local game files on Windows, macOS, or Linux (on Windows, run `dotnet build mod/src/Sts2Mod/Sts2Mod.csproj -c Release`).
 - A model endpoint speaking **OpenAI Responses**, **Chat Completions**, or **Anthropic Messages** (official or compatible proxy). External driving needs no model credentials.
-- Concurrent developer headless runs are macOS only; ordinary GUI play works on Windows, macOS, and Linux.
+- Both ordinary GUI play and isolated headless runs work on macOS, Windows, and Linux.
 
 ### Setup and play
 
@@ -100,7 +100,7 @@ See the [Custom knowledge guide](docs/custom-knowledge.md) for what you can writ
   ```
 - **Live user input queue.** Set `STS2_USER_INPUT=true` to push live suggestions or viewer messages to `POST http://127.0.0.1:17879/inputs`, queued in order for the active role's next model request (see [docs/running.md](docs/running.md#live-user-input)).
 - **Custom strategies / library mode.** Implement the two-method `DecisionSource` protocol to replace Run, Deck, or Combat with fixed-code logic while keeping legality checks, settlement, pause handling, and recording (see [docs/library.md](docs/library.md)).
-- **Concurrent headless evaluation (macOS only).** Launch isolated game instances with dedicated profiles, ports, and archives, automatically bypassing GUI pacing delays:
+- **Concurrent headless evaluation (macOS, Windows, and Linux).** Launch isolated game instances with dedicated profiles, ports, and archives, automatically bypassing GUI pacing delays:
   ```console
   uv run sts2 headless --game /absolute/Game.app/Contents/MacOS/Game \
     --template /absolute/template.manifest.json --character IRONCLAD --ascension 0

@@ -40,7 +40,7 @@ internal sealed class HeadlessTerminationHandler
 
     public void RegisterIfRequested(SceneTree tree)
     {
-        if (!OperatingSystem.IsMacOS()
+        if ((!OperatingSystem.IsMacOS() && !OperatingSystem.IsLinux())
             || System.Environment.GetEnvironmentVariable("STS2AGENT_GRACEFUL_HEADLESS_EXIT") != "1")
         {
             return;

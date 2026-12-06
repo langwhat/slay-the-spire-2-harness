@@ -836,3 +836,500 @@ def test_serve_external_stops_on_terminal_and_bounds_stalled_http_shutdown(
             diag4.close()
 
     asyncio.run(scenario())
+
+
+def test_resolve_native_game_layout_windows_linux_and_unsupported(tmp_path: Path) -> None:
+    from sts2_harness.headless import (
+        HeadlessError,
+        HeadlessPlatform,
+        normalize_native_arch,
+        resolve_native_game_layout,
+    )
+
+    assert normalize_native_arch("AMD64") == "x86_64"
+    assert normalize_native_arch("x86_64") == "x86_64"
+    assert normalize_native_arch("x64") == "x86_64"
+    assert normalize_native_arch("ARM64") == "arm64"
+    assert normalize_native_arch("aarch64") == "arm64"
+
+    # Windows layout
+    win_dir = tmp_path / "win_game"
+    win_dir.mkdir()
+    win_exe = win_dir / "SlayTheSpire2.exe"
+    win_exe.write_bytes(b"exe")
+    (win_dir / "SlayTheSpire2.pck").write_bytes(b"pack")
+    (win_dir / "release_info.json").write_text('{"version":"0.114.0"}', encoding="utf-8")
+    win_layout_x64 = resolve_native_game_layout(
+        win_exe, target_platform="win32", machine="AMD64"
+    )
+    assert win_layout_x64.platform is HeadlessPlatform.WINDOWS
+    assert win_layout_x64.resources == win_dir.resolve()
+    assert win_layout_x64.pack == (win_dir / "SlayTheSpire2.pck").resolve()
+    assert win_layout_x64.assembly == (win_dir / "data_sts2_windows_x86_64/sts2.dll").resolve()
+    assert win_layout_x64.release_info == (win_dir / "release_info.json").resolve()
+    assert win_layout_x64.mod_directory == (win_dir / "mods/sts2agent").resolve()
+
+    win_layout_arm64 = resolve_native_game_layout(
+        win_exe, target_platform="win32", machine="ARM64"
+    )
+    assert win_layout_arm64.assembly == (win_dir / "data_sts2_windows_arm64/sts2.dll").resolve()
+
+    not_exe = win_dir / "SlayTheSpire2.bat"
+    not_exe.write_text("echo hi", encoding="utf-8")
+    with pytest.raises(HeadlessError, match="Windows game executable"):
+        resolve_native_game_layout(not_exe, target_platform="win32", machine="AMD64")
+
+    # Linux layout
+    linux_dir = tmp_path / "linux_game"
+    linux_dir.mkdir()
+    linux_exe = linux_dir / "SlayTheSpire2"
+    linux_exe.write_bytes(b"elf")
+    linux_exe.chmod(0o755)
+    (linux_dir / "SlayTheSpire2.pck").write_bytes(b"pack")
+    (linux_dir / "release_info.json").write_text('{"version":"0.114.0"}', encoding="utf-8")
+    linux_layout_x64 = resolve_native_game_layout(
+        linux_exe, target_platform="linux", machine="x86_64"
+    )
+    assert linux_layout_x64.platform is HeadlessPlatform.LINUX
+    assert linux_layout_x64.resources == linux_dir.resolve()
+    assert linux_layout_x64.assembly == (linux_dir / "data_sts2_linux_x86_64/sts2.dll").resolve()
+    assert linux_layout_x64.mod_directory == (linux_dir / "mods/sts2agent").resolve()
+
+    linux_layout_arm64 = resolve_native_game_layout(
+        linux_exe, target_platform="linux", machine="aarch64"
+    )
+    assert linux_layout_arm64.assembly == (linux_dir / "data_sts2_linux_arm64/sts2.dll").resolve()
+
+    non_exec = linux_dir / "not_executable"
+    non_exec.write_bytes(b"data")
+    non_exec.chmod(0o644)
+    with pytest.raises(HeadlessError, match="Linux game executable"):
+        resolve_native_game_layout(non_exec, target_platform="linux", machine="x86_64")
+
+    # Unsupported platform
+    with pytest.raises(HeadlessError, match="macOS, Windows, and Linux"):
+        resolve_native_game_layout(win_exe, target_platform="freebsd14", machine="x86_64")
+
+
+def test_stage_main_pack_windows_hardlink_symlink_fallback_and_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    from sts2_harness.headless import HeadlessError, HeadlessPlatform, stage_main_pack
+
+    pack = tmp_path / "SlayTheSpire2.pck"
+    pack.write_bytes(b"pack-data")
+
+    # Windows uses hardlink first (zero symlink privilege required).
+    win_engine = tmp_path / "win_engine"
+    win_engine.mkdir()
+    staged_win = stage_main_pack(pack, win_engine, host_platform=HeadlessPlatform.WINDOWS)
+    assert staged_win == win_engine / "game.pck"
+    assert not staged_win.is_symlink()
+    assert staged_win.stat().st_ino == pack.stat().st_ino
+
+    # Windows falls back to symlink when hardlink fails (e.g. cross-volume EXDEV).
+    win_cross = tmp_path / "win_cross"
+    win_cross.mkdir()
+
+    def fail_link(src: object, dst: object) -> None:
+        raise OSError("cross-device link")
+
+    monkeypatch.setattr(os, "link", fail_link)
+    staged_sym = stage_main_pack(pack, win_cross, host_platform=HeadlessPlatform.WINDOWS)
+    assert staged_sym.is_symlink()
+    assert staged_sym.readlink() == pack
+
+    # Windows raises actionable HeadlessError when both hardlink and symlink fail.
+    win_fail = tmp_path / "win_fail"
+    win_fail.mkdir()
+
+    def fail_symlink(self: Path, target: Path, target_is_directory: bool = False) -> None:
+        raise PermissionError("privilege not held")
+
+    monkeypatch.setattr(Path, "symlink_to", fail_symlink)
+    with pytest.raises(HeadlessError, match="Could not hardlink or symlink"):
+        stage_main_pack(pack, win_fail, host_platform=HeadlessPlatform.WINDOWS)
+
+    # Linux and macOS use symlinks directly.
+    monkeypatch.undo()
+    linux_engine = tmp_path / "linux_engine"
+    linux_engine.mkdir()
+    staged_linux = stage_main_pack(pack, linux_engine, host_platform=HeadlessPlatform.LINUX)
+    assert staged_linux.is_symlink() and staged_linux.readlink() == pack
+
+
+def test_build_headless_environment_isolates_credentials_across_platforms(tmp_path: Path) -> None:
+    from sts2_harness.headless import build_headless_environment
+
+    dirty_env = {
+        "PATH": r"C:\Windows\System32",
+        "SystemRoot": r"C:\Windows",
+        "WINDIR": r"C:\Windows",
+        "TEMP": r"C:\Temp",
+        "TMP": r"C:\Temp",
+        "USERPROFILE": r"C:\Users\player",
+        "DOTNET_ROOT": r"C:\Program Files\dotnet",
+        "COMSPEC": r"C:\Windows\System32\cmd.exe",
+        "NUMBER_OF_PROCESSORS": "16",
+        "PROCESSOR_ARCHITECTURE": "AMD64",
+        "APPDATA": r"C:\Users\player\AppData\Roaming",
+        "LOCALAPPDATA": r"C:\Users\player\AppData\Local",
+        "LD_LIBRARY_PATH": "/opt/lib",
+        "OPENAI_API_KEY": "sk-secret",
+        "ANTHROPIC_API_KEY": "sk-ant-secret",
+        "LLM_API_KEY": "secret-key",
+        "PET_BRIDGE_URL": "http://127.0.0.1:9999",
+    }
+
+    win_env = build_headless_environment(tmp_path, target_platform="win32", base_env=dirty_env)
+    assert win_env["APPDATA"] == str(tmp_path / "appdata")
+    assert win_env["LOCALAPPDATA"] == str(tmp_path / "localappdata")
+    assert win_env["PET_BRIDGE_URL"] == "off"
+    assert win_env["SYSTEMROOT"] == r"C:\Windows"
+    assert win_env["DOTNET_ROOT"] == r"C:\Program Files\dotnet"
+    assert win_env["PROCESSOR_ARCHITECTURE"] == "AMD64"
+    assert "OPENAI_API_KEY" not in win_env
+    assert "ANTHROPIC_API_KEY" not in win_env
+    assert "LLM_API_KEY" not in win_env
+
+    linux_env = build_headless_environment(tmp_path, target_platform="linux", base_env=dirty_env)
+    assert linux_env["HOME"] == str(tmp_path / "home")
+    assert linux_env["XDG_DATA_HOME"] == str(tmp_path / "appdata")
+    assert linux_env["XDG_CONFIG_HOME"] == str(tmp_path / "config")
+    assert linux_env["XDG_CACHE_HOME"] == str(tmp_path / "cache")
+    assert linux_env["PET_BRIDGE_URL"] == "off"
+    assert linux_env["DOTNET_ROOT"] == r"C:\Program Files\dotnet"
+    assert linux_env["LD_LIBRARY_PATH"] == "/opt/lib"
+    assert "OPENAI_API_KEY" not in linux_env
+    assert "LLM_API_KEY" not in linux_env
+
+    mac_env = build_headless_environment(tmp_path, target_platform="darwin", base_env=dirty_env)
+    assert mac_env["HOME"] == str(tmp_path / "home")
+    assert mac_env["PET_BRIDGE_URL"] == "off"
+    assert "OPENAI_API_KEY" not in mac_env
+
+
+def test_parse_windows_netstat_and_linux_ss_listening_pids() -> None:
+    from sts2_harness.headless import (
+        HeadlessPlatform,
+        parse_linux_ss_listening_pids,
+        parse_windows_netstat_listening_pids,
+        port_owners_match_child,
+    )
+
+    netstat_output = "\n".join(
+        [
+            "",
+            "活动连接",
+            "",
+            "  协议  本地地址          外部地址        状态           PID",
+            "  TCP    0.0.0.0:17878          0.0.0.0:0              LISTENING       1234",
+            "  TCP    127.0.0.1:17878        0.0.0.0:0              LISTENING       5678",
+            "  TCP    [::1]:17878            [::]:0                 LISTENING       9012",
+            "  TCP    [::]:17878             [::]:0                 LISTENING       3456",
+            "  TCP    127.0.0.1:17878        127.0.0.1:54321        ESTABLISHED     9999",
+            "  TCP    127.0.0.1:17879        0.0.0.0:0              LISTENING       8888",
+            "  TCP    192.168.1.5:17878      0.0.0.0:0              LISTENING       7777",
+            "  UDP    127.0.0.1:17878        *:*                                    6666",
+        ]
+    )
+    assert parse_windows_netstat_listening_pids(netstat_output, 17878) == {1234, 5678, 9012, 3456}
+    assert parse_windows_netstat_listening_pids(netstat_output, 17879) == {8888}
+    assert parse_windows_netstat_listening_pids(netstat_output, 19999) == set()
+
+    ss_output = "\n".join(
+        [
+            'LISTEN 0 511 127.0.0.1:17878 0.0.0.0:* users:(("SlayTheSpire2",pid=4100,fd=42))',
+            'LISTEN 0 511 [::1]:17878 [::]:* users:(("SlayTheSpire2",pid=4101,fd=43))',
+            'LISTEN 0 511 *:17878 *:* users:(("other",pid=4102,fd=12))',
+            'ESTAB  0 0   127.0.0.1:17878 127.0.0.1:50000 users:(("client",pid=4999,fd=9))',
+            'LISTEN 0 511 127.0.0.1:17879 0.0.0.0:* users:(("other2",pid=4200,fd=5))',
+        ]
+    )
+    assert parse_linux_ss_listening_pids(ss_output, 17878) == {4100, 4101, 4102}
+    assert parse_linux_ss_listening_pids(ss_output, 17879) == {4200}
+    assert parse_linux_ss_listening_pids(ss_output, 20000) == set()
+
+    # Windows .NET HttpListener binds via kernel HTTP.SYS (PID 4), while POSIX requires exact PID.
+    assert port_owners_match_child({4}, 24692, HeadlessPlatform.WINDOWS) is True
+    assert port_owners_match_child({24692}, 24692, HeadlessPlatform.WINDOWS) is True
+    assert port_owners_match_child({9999}, 24692, HeadlessPlatform.WINDOWS) is False
+    assert port_owners_match_child({4, 9999}, 24692, HeadlessPlatform.WINDOWS) is False
+    assert port_owners_match_child({4}, 24692, HeadlessPlatform.MACOS) is False
+    assert port_owners_match_child({4}, 24692, HeadlessPlatform.LINUX) is False
+    assert port_owners_match_child({24692}, 24692, HeadlessPlatform.LINUX) is True
+
+
+def test_restore_profile_snapshot_sanitizes_settings_mods_and_preserves_language(
+    tmp_path: Path,
+) -> None:
+    from sts2_harness.headless import (
+        CopiedProfileFiles,
+        restore_profile_snapshot,
+        snapshot_profile_files,
+    )
+
+    gui_settings = tmp_path / "gui_settings.save"
+    gui_settings.write_text(
+        json.dumps(
+            {
+                "language": "zhs",
+                "fullscreen": False,
+                "mod_settings": {
+                    "mods_enabled": True,
+                    "mod_list": [
+                        {"id": "sts2agent", "is_enabled": False, "source": "mods_directory"},
+                        {"id": "sts2petbridge", "is_enabled": True, "source": "mods_directory"},
+                        {"id": "SpeedX", "is_enabled": True, "source": "steam_workshop"},
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    mods_dir = tmp_path / "mods"
+    (mods_dir / "sts2agent").mkdir(parents=True)
+    (mods_dir / "sts2agent/mod_manifest.json").write_text('{"id":"sts2agent"}', encoding="utf-8")
+    (mods_dir / "sts2petbridge").mkdir(parents=True)
+    (mods_dir / "sts2petbridge/mod_manifest.json").write_text(
+        '{"id":"sts2petbridge"}', encoding="utf-8"
+    )
+    (mods_dir / "MintySpire2").mkdir(parents=True)
+    (mods_dir / "MintySpire2/MintySpire2.json").write_text(
+        '{"id":"MintySpire2"}', encoding="utf-8"
+    )
+
+    snapshot = tmp_path / "snapshot"
+    snapshot_profile_files(
+        CopiedProfileFiles(settings_path=gui_settings),
+        snapshot,
+        include_run_save=False,
+    )
+    restored_dir = tmp_path / "user"
+    restore_profile_snapshot(snapshot, restored_dir, mods_directory=mods_dir)
+
+    result = json.loads((restored_dir / "default/1/settings.save").read_text(encoding="utf-8"))
+    assert result["language"] == "zhs"
+    assert result["fullscreen"] is False
+    assert result["mod_settings"]["mods_enabled"] is True
+    by_id = {entry["id"]: entry for entry in result["mod_settings"]["mod_list"]}
+    assert by_id["sts2agent"] == {
+        "id": "sts2agent",
+        "source": "mods_directory",
+        "is_enabled": True,
+    }
+    # Non-agent mods from settings.save AND mods/ directory are explicitly disabled.
+    assert by_id["sts2petbridge"]["is_enabled"] is False
+    assert by_id["MintySpire2"]["is_enabled"] is False
+    assert by_id["SpeedX"]["is_enabled"] is False
+
+    # Invalid JSON settings.save is left untouched without raising.
+    bad_settings = tmp_path / "bad_settings.save"
+    bad_settings.write_text("not-json", encoding="utf-8")
+    bad_snapshot = tmp_path / "bad_snapshot"
+    snapshot_profile_files(
+        CopiedProfileFiles(settings_path=bad_settings),
+        bad_snapshot,
+        include_run_save=False,
+    )
+    bad_user = tmp_path / "bad_user"
+    restore_profile_snapshot(bad_snapshot, bad_user, mods_directory=mods_dir)
+    assert (bad_user / "default/1/settings.save").read_text(encoding="utf-8") == "not-json"
+
+
+def test_rmtree_safe_removes_readonly_tree(tmp_path: Path) -> None:
+    from sts2_harness.headless import rmtree_safe
+
+    target = tmp_path / "readonly_tree"
+    nested = target / "sub"
+    nested.mkdir(parents=True)
+    ro_file = nested / "settings.save"
+    ro_file.write_text("locked", encoding="utf-8")
+    ro_file.chmod(0o444)
+    nested.chmod(0o555)
+
+    rmtree_safe(target)
+    assert not target.exists()
+
+
+def test_audio_overlay_cache_dir_platform_defaults(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sts2_harness.headless_audio import audio_overlay_cache_dir
+
+    pack = tmp_path / "game.pck"
+    pack.write_bytes(b"pack")
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    local_appdata = tmp_path / "WinLocalAppData"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_appdata))
+    win_cache = audio_overlay_cache_dir("0.114.0", "a" * 64, pack)
+    assert win_cache.is_relative_to(local_appdata / "sts2-harness/audio-overlay")
+
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    win_fallback = audio_overlay_cache_dir("0.114.0", "a" * 64, pack)
+    assert win_fallback.is_relative_to(Path.home() / "AppData/Local/sts2-harness/audio-overlay")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux_cache = audio_overlay_cache_dir("0.114.0", "a" * 64, pack)
+    assert linux_cache.is_relative_to(Path.home() / ".cache/sts2-harness/audio-overlay")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    mac_cache = audio_overlay_cache_dir("0.114.0", "a" * 64, pack)
+    assert mac_cache.is_relative_to(Path.home() / "Library/Caches/sts2-harness/audio-overlay")
+
+
+def test_windows_subprocess_flags_reap_child_port_owners_and_zero_symlink_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    import os
+    import shutil
+
+    from sts2_harness import headless
+    from sts2_harness.headless import (
+        HeadlessOptions,
+        HeadlessPlatform,
+        OwnedHeadlessInstance,
+        _spawn_headless_process,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    class _FakeProc:
+        def __init__(
+            self,
+            pid: int,
+            *,
+            exit_on_terminate: bool = True,
+            stdout: bytes = b"",
+            returncode: int | None = None,
+        ) -> None:
+            self.pid = pid
+            self.returncode = returncode
+            self.terminated = False
+            self.killed = False
+            self._exit_on_terminate = exit_on_terminate
+            self._stdout = stdout
+            self._done = asyncio.Event()
+            if returncode is not None:
+                self._done.set()
+
+        def terminate(self) -> None:
+            self.terminated = True
+            if self._exit_on_terminate:
+                self.returncode = 0
+                self._done.set()
+
+        def kill(self) -> None:
+            self.killed = True
+            self.returncode = 1
+            self._done.set()
+
+        async def wait(self) -> int:
+            await self._done.wait()
+            assert self.returncode is not None
+            return self.returncode
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            self.returncode = 0
+            self._done.set()
+            return (self._stdout, b"")
+
+    async def scenario() -> None:
+        # 1. Subprocess spawn uses creationflags on Windows and start_new_session on POSIX.
+        captured: list[tuple[tuple[str, ...], dict[str, object]]] = []
+
+        async def fake_exec(*args: str, **kwargs: object) -> _FakeProc:
+            captured.append((args, kwargs))
+            return _FakeProc(101, returncode=0)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        await _spawn_headless_process(
+            ("SlayTheSpire2.exe", "--headless"),
+            env={"APPDATA": str(tmp_path)},
+            cwd=tmp_path,
+            host_platform=HeadlessPlatform.WINDOWS,
+        )
+        await _spawn_headless_process(
+            ("SlayTheSpire2", "--headless"),
+            env={"HOME": str(tmp_path)},
+            cwd=tmp_path,
+            host_platform=HeadlessPlatform.LINUX,
+        )
+        assert captured[0][1]["creationflags"] == (0x08000000 | 0x00000200)
+        assert "start_new_session" not in captured[0][1]
+        assert captured[1][1]["start_new_session"] is True
+        assert "creationflags" not in captured[1][1]
+
+        # 2. Windows port-owner verification invokes netstat; Linux falls back to ss.
+        netstat_calls: list[tuple[str, ...]] = []
+
+        async def fake_port_exec(*args: str, **kwargs: object) -> _FakeProc:
+            netstat_calls.append(args)
+            if args[0] == "netstat":
+                assert kwargs.get("creationflags") == 0x08000000
+                return _FakeProc(
+                    201,
+                    stdout=b"  TCP    127.0.0.1:18181    0.0.0.0:0    LISTENING    7777\r\n",
+                )
+            return _FakeProc(
+                202,
+                stdout=b'LISTEN 0 511 127.0.0.1:18181 0.0.0.0:* users:(("sts2",pid=8888,fd=7))\n',
+            )
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_port_exec)
+        port_inst = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        port_inst.port = 18181
+        assert await port_inst._listening_port_owners(HeadlessPlatform.WINDOWS) == {7777}  # pyright: ignore[reportPrivateUsage]
+        assert netstat_calls[0] == ("netstat", "-ano", "-p", "TCP")
+
+        def fake_which(name: str) -> str | None:
+            return "/usr/bin/ss" if name == "ss" else None
+
+        monkeypatch.setattr(shutil, "which", fake_which)
+        assert await port_inst._listening_port_owners(HeadlessPlatform.LINUX) == {8888}  # pyright: ignore[reportPrivateUsage]
+        assert netstat_calls[1] == ("/usr/bin/ss", "-H", "-l", "-n", "-t", "-p")
+
+        # 3. Windows _reap_child terminates gracefully without calling os.killpg,
+        # and escalates to taskkill /F /T /PID when terminate does not exit in time.
+        monkeypatch.setattr(sys, "platform", "win32")
+        monkeypatch.setattr(headless, "_TERMINATE_TIMEOUT_SECONDS", 0.02)
+        monkeypatch.setattr(headless, "_CLEANUP_TIMEOUT_SECONDS", 0.2)
+
+        def forbid_killpg(pgid: int, sig: int) -> None:
+            raise AssertionError("os.killpg must not be called on Windows")
+
+        monkeypatch.setattr(os, "killpg", forbid_killpg)
+
+        graceful = _FakeProc(301, exit_on_terminate=True)
+        inst_graceful = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        inst_graceful.process = graceful  # type: ignore[assignment]
+        await inst_graceful._reap_child()  # pyright: ignore[reportPrivateUsage]
+        assert graceful.terminated and not graceful.killed
+
+        stubborn = _FakeProc(302, exit_on_terminate=False)
+        taskkill_args: list[tuple[str, ...]] = []
+
+        async def fake_taskkill(*args: str, **kwargs: object) -> _FakeProc:
+            taskkill_args.append(args)
+            assert kwargs.get("creationflags") == 0x08000000
+            stubborn.returncode = 1
+            stubborn._done.set()  # pyright: ignore[reportPrivateUsage]
+            return _FakeProc(303, returncode=0)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_taskkill)
+        inst_stubborn = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        inst_stubborn.process = stubborn  # type: ignore[assignment]
+        await inst_stubborn._reap_child()  # pyright: ignore[reportPrivateUsage]
+        assert stubborn.terminated
+        assert taskkill_args == [("taskkill", "/F", "/T", "/PID", "302")]
+
+        # 4. Zero-symlink close (_alias is None) succeeds cleanly.
+        inst_close = OwnedHeadlessInstance(HeadlessOptions(tmp_path, tmp_path))
+        inst_close.user_directory = tmp_path / "appdata/SlayTheSpire2"
+        inst_close.alias = inst_close.user_directory
+        await inst_close.aclose()
+
+    asyncio.run(scenario())
