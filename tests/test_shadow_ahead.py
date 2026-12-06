@@ -1686,3 +1686,292 @@ def test_shadow_divergence_records_journal_gap_manifest_and_artifact_queue(tmp_p
         assert payload["unsynced_pending_steps"][0]["journal_sequence"] == diverged_seq
 
     asyncio.run(scenario())
+
+
+def test_shadow_card_reward_preview_waits_for_pending_auto_claim_then_opens(
+    tmp_path: Path,
+) -> None:
+    """Post-combat auto-claim leaves GUI busy briefly; card preview waits then opens during LLM."""
+    import sqlite3
+
+    from sts2_harness.journal import Journal, Manifest, RecordedGame, SessionMaterials
+
+    async def scenario() -> None:
+        sh_before = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:1",
+            offer_ref="offer:1:1",
+            card_refs=["card:1:1", "card:1:2"],
+        )
+        sh_after = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            gold=112,
+            screen="rewards",
+            action_ref="interaction:2:1",
+            offer_ref="offer:2:1",
+            card_refs=["card:2:1", "card:2:2"],
+        )
+        gui_before = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:5",
+            offer_ref="offer:1:3",
+            card_refs=["card:1:8", "card:1:9"],
+        )
+        gui_after = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            gold=112,
+            screen="rewards",
+            action_ref="interaction:2:5",
+            offer_ref="offer:2:9",
+            card_refs=["card:2:8", "card:2:9"],
+        )
+
+        gui_claim_gate = asyncio.Event()
+        opened_offers: list[str] = []
+
+        class _GatedPreviewServer(_FakeModServer):
+            async def handle(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/action":
+                    await gui_claim_gate.wait()
+                if request.url.path == "/rewards/open":
+                    payload = json.loads(request.content.decode("utf-8"))
+                    opened_offers.append(payload["offer"])
+                    return httpx.Response(200, json={"status": "opened"})
+                return await super().handle(request)
+
+        gui_server = _GatedPreviewServer(
+            [gui_before, gui_after],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+        sh_server = _FakeModServer([sh_before, sh_after])
+        spawner = _FakeSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        manifest = Manifest(
+            materials=SessionMaterials(
+                entry_documents_enabled=False, act_guidance={}, battle_guidance=()
+            ),
+            recording_id="rec-preview-wait",
+            core_version="test",
+            game_instance_id="gui",
+            run_id="rg",
+            run_context_policy="act_local_v1",
+            initial_notes="",
+        )
+        archive_path = tmp_path / "archive.sqlite"
+        journal = Journal.create(archive_path, manifest)
+        try:
+            async with ModClient(
+                "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+            ) as gui_client:
+                gui_live = LiveGame(
+                    gui_client,
+                    namespace="gui",
+                    audit=journal,
+                    game_instance_id="gui",
+                    run_id="rg",
+                    present_card_rewards=True,
+                )
+                shadow = ShadowAheadGame(
+                    gui_client,
+                    gui_live,
+                    spawner,
+                    gui_instance_id="gui",
+                    gui_run_id="rg",
+                )
+                recorded = RecordedGame(shadow, journal)
+                try:
+                    assert unwrap(await recorded.admit()).allowed
+                    assert shadow.mode is MirrorMode.SHADOW_AHEAD
+                    route = native.RouteKey(
+                        game_instance_id="gui",
+                        run_id="rg",
+                        node_id="n1",
+                        owner=native.DecisionOwner.RUN,
+                    )
+                    # Auto-claim gold settles on Shadow while foreground GUI is still animating it.
+                    step = native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    unwrap(await recorded.settle(route, step))
+                    assert not shadow.gui_idle
+
+                    # DeckRole immediately starts card-reward preview while GUI is still busy.
+                    recorded.start_open_card_reward(route, "offer:2:1")
+                    await asyncio.sleep(0.03)
+                    assert opened_offers == []
+                    assert recorded.pending_card_reward_open() is None
+
+                    # Once GUI finishes claiming gold, preview opens automatically during LLM think.
+                    gui_claim_gate.set()
+                    for _ in range(50):
+                        if opened_offers:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert opened_offers == ["offer:2:9"]
+                    assert recorded.pending_card_reward_open() == (route, "offer:2:1")
+
+                    opened = unwrap(await recorded.open_card_reward(route, "offer:2:1"))
+                    assert opened.result.status is native.RewardOpenStatus.OPENED
+                finally:
+                    gui_claim_gate.set()
+                    await shadow.aclose()
+        finally:
+            journal.close()
+        with sqlite3.connect(archive_path) as conn:
+            rows = conn.execute(
+                "SELECT count(*) FROM records WHERE kind = 'open_card_reward'"
+            ).fetchone()
+        assert rows == (1,)
+
+    asyncio.run(scenario())
+
+
+def test_shadow_card_reward_preview_skips_cleanly_if_open_called_while_gui_still_busy(
+    tmp_path: Path,
+) -> None:
+    """Fast LLM finishing before GUI drains pending auto-claims cancels waiter without blocking."""
+    from sts2_harness.journal import Journal, Manifest, RecordedGame, SessionMaterials
+
+    async def scenario() -> None:
+        sh_before = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:1",
+            offer_ref="offer:1:1",
+            card_refs=["card:1:1", "card:1:2"],
+        )
+        sh_after = _make_run_obs(
+            instance_id="sh",
+            run_id="rs",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            gold=112,
+            screen="rewards",
+            action_ref="interaction:2:1",
+            offer_ref="offer:2:1",
+            card_refs=["card:2:1", "card:2:2"],
+        )
+        gui_before = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=1,
+            floor=0,
+            screen="rewards",
+            action_ref="interaction:1:5",
+            offer_ref="offer:1:3",
+            card_refs=["card:1:8", "card:1:9"],
+        )
+        gui_after = _make_run_obs(
+            instance_id="gui",
+            run_id="rg",
+            node_id="n1",
+            seq=2,
+            floor=0,
+            gold=112,
+            screen="rewards",
+            action_ref="interaction:2:5",
+            offer_ref="offer:2:9",
+            card_refs=["card:2:8", "card:2:9"],
+        )
+
+        gui_claim_gate = asyncio.Event()
+        opened_offers: list[str] = []
+
+        class _GatedPreviewServer(_FakeModServer):
+            async def handle(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/action":
+                    await gui_claim_gate.wait()
+                if request.url.path == "/rewards/open":
+                    payload = json.loads(request.content.decode("utf-8"))
+                    opened_offers.append(payload["offer"])
+                    return httpx.Response(200, json={"status": "opened"})
+                return await super().handle(request)
+
+        gui_server = _GatedPreviewServer(
+            [gui_before, gui_after],
+            bootstrap=_make_bootstrap(instance_id="gui", run_id="rg", act=1, floor=0),
+        )
+        sh_server = _FakeModServer([sh_before, sh_after])
+        spawner = _FakeSpawner(new_run_handles=[_FakeShadowHandle(sh_server)])
+
+        manifest = Manifest(
+            materials=SessionMaterials(
+                entry_documents_enabled=False, act_guidance={}, battle_guidance=()
+            ),
+            recording_id="rec-preview-skip",
+            core_version="test",
+            game_instance_id="gui",
+            run_id="rg",
+            run_context_policy="act_local_v1",
+            initial_notes="",
+        )
+        archive_path = tmp_path / "archive.sqlite"
+        journal = Journal.create(archive_path, manifest)
+        try:
+            async with ModClient(
+                "http://gui.test", transport=httpx.MockTransport(gui_server.handle)
+            ) as gui_client:
+                gui_live = LiveGame(
+                    gui_client,
+                    namespace="gui",
+                    audit=journal,
+                    game_instance_id="gui",
+                    run_id="rg",
+                    present_card_rewards=True,
+                )
+                shadow = ShadowAheadGame(
+                    gui_client,
+                    gui_live,
+                    spawner,
+                    gui_instance_id="gui",
+                    gui_run_id="rg",
+                )
+                recorded = RecordedGame(shadow, journal)
+                try:
+                    assert unwrap(await recorded.admit()).allowed
+                    route = native.RouteKey(
+                        game_instance_id="gui",
+                        run_id="rg",
+                        node_id="n1",
+                        owner=native.DecisionOwner.RUN,
+                    )
+                    step = native.Interact(kind=native.StepKind.INTERACT, action="interaction:1:1")
+                    unwrap(await recorded.settle(route, step))
+                    recorded.start_open_card_reward(route, "offer:2:1")
+                    await asyncio.sleep(0.02)
+
+                    # Fast decision finishes while GUI is busy -> returns SKIPPED immediately.
+                    opened = await asyncio.wait_for(
+                        recorded.open_card_reward(route, "offer:2:1"), timeout=0.5
+                    )
+                    assert unwrap(opened).result.status is native.RewardOpenStatus.SKIPPED
+                    assert opened_offers == []
+                finally:
+                    gui_claim_gate.set()
+                    await shadow.aclose()
+        finally:
+            journal.close()
+
+    asyncio.run(scenario())

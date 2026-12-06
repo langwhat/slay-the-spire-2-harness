@@ -350,13 +350,19 @@ class ShadowAheadGame:
             if not self._last_admitted_in_shadow:
                 self._gui.start_open_card_reward(route, offer)
             return
-        if not self._gui.card_reward_preview_enabled or not self._can_preview_on_gui():
+        if (
+            not self._gui.card_reward_preview_enabled
+            or self._diverged_reason is not None
+            or self._gui_ended
+        ):
             return
         if self._shadow_preview_key == (route, offer) and self._shadow_preview_task is not None:
             return
         if self._shadow_preview_task is not None and not self._shadow_preview_task.done():
             self._shadow_preview_task.cancel()
-        task = asyncio.create_task(self._prefetch_locked_open_card_reward(route, offer))
+        task = asyncio.create_task(
+            self._prefetch_locked_open_card_reward(route, offer, wait_for_idle=True)
+        )
         task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         self._shadow_preview_key = (route, offer)
         self._shadow_preview_task = task
@@ -386,9 +392,46 @@ class ShadowAheadGame:
             if cancellation is not None:
                 raise cancellation
 
+    async def _wait_until_can_preview(self) -> bool:
+        """Wait without holding _gui_mutation_lock until GUI finishes draining pending items."""
+        while True:
+            if (
+                self._mode is not MirrorMode.SHADOW_AHEAD
+                or self._diverged_reason is not None
+                or self._gui_ended
+                or (self._stop_requested is not None and self._stop_requested())
+            ):
+                return False
+            if self._can_preview_on_gui() and self._mirror_resume_gate.is_set():
+                return True
+            async with self._mirror_cond:
+                if (
+                    self._mode is not MirrorMode.SHADOW_AHEAD
+                    or self._diverged_reason is not None
+                    or self._gui_ended
+                    or (self._stop_requested is not None and self._stop_requested())
+                ):
+                    return False
+                if self._can_preview_on_gui() and self._mirror_resume_gate.is_set():
+                    return True
+                observed = self._mirror_version
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(
+                        self._mirror_cond.wait_for(
+                            lambda expected=observed: self._mirror_version != expected
+                        ),
+                        timeout=0.2,
+                    )
+
     async def _prefetch_locked_open_card_reward(
-        self, route: native.RouteKey, offer: str
+        self,
+        route: native.RouteKey,
+        offer: str,
+        *,
+        wait_for_idle: bool = False,
     ) -> tuple[native.RouteKey, str] | None:
+        if wait_for_idle and not await self._wait_until_can_preview():
+            return None
         async with self._gui_mutation_lock:
             if not self._can_preview_on_gui() or not self._mirror_resume_gate.is_set():
                 return None
@@ -433,6 +476,17 @@ class ShadowAheadGame:
         translated: tuple[native.RouteKey, str] | None
         if self._shadow_preview_key == (route, offer) and self._shadow_preview_task is not None:
             active = self._shadow_preview_task
+            if (
+                not active.done()
+                and self._shadow_preview_dispatched_key != (route, offer)
+                and not self._can_preview_on_gui()
+            ):
+                await self._cancel_shadow_preview_task()
+                return GameReply[CardRewardOpened](
+                    outcome=CardRewardOpened(
+                        result=native.RewardOpenReply(status=native.RewardOpenStatus.SKIPPED)
+                    )
+                )
             try:
                 translated = await asyncio.shield(active)
             finally:
