@@ -16,6 +16,16 @@ public readonly record struct HandTurnEndDamage(
     bool ShouldEtherealTrigger = true,
     int PostEffectExhaustBlock = 0);
 
+public enum AfterTurnEndEffectKind
+{
+    Constrict,
+    Demise,
+    MagicBomb,
+    PlayerDoom,
+}
+
+public readonly record struct AfterTurnEndEffect(AfterTurnEndEffectKind Kind, int Amount);
+
 public readonly record struct EnemyAttackHit(int DamagePerHit, int Repeats);
 
 public sealed record EndTurnPreviewInput(
@@ -23,6 +33,8 @@ public sealed record EndTurnPreviewInput(
     int PlayerMaxHp,
     int PlayerBlock)
 {
+    public bool WuppyActive { get; init; }
+    public int WuppyHp { get; init; }
     public bool OstyActive { get; init; }
     public int OstyHp { get; init; }
 
@@ -43,6 +55,7 @@ public sealed record EndTurnPreviewInput(
     public ImmutableArray<HandTurnEndDamage> HandSelfDamages { get; init; } = [];
 
     // Stage 4: AfterSideTurnEnd & AfterSideTurnEndLate
+    public ImmutableArray<AfterTurnEndEffect> AfterTurnEndEffects { get; init; } = [];
     public int ConstrictDamage { get; init; }
     public int PlayerDoomAmount { get; init; }
     public int DisintegrationDamage { get; init; }
@@ -91,6 +104,8 @@ public static class EndTurnPreviewCalculator
         public int PlayerHp;
         public int PlayerMaxHp;
         public int PlayerBlock;
+        public bool WuppyActive;
+        public int WuppyHp;
         public bool OstyActive;
         public int OstyHp;
         public int SlipperyStacks;
@@ -109,6 +124,8 @@ public static class EndTurnPreviewCalculator
             PlayerHp = Math.Max(0, input.PlayerHp),
             PlayerMaxHp = Math.Max(0, input.PlayerMaxHp),
             PlayerBlock = Math.Max(0, input.PlayerBlock),
+            WuppyActive = input.WuppyActive && input.WuppyHp > 0,
+            WuppyHp = Math.Max(0, input.WuppyHp),
             OstyActive = input.OstyActive && input.OstyHp > 0,
             OstyHp = Math.Max(0, input.OstyHp),
             SlipperyStacks = Math.Max(0, input.SlipperyStacks),
@@ -176,18 +193,51 @@ public static class EndTurnPreviewCalculator
                 }
             }
 
-            // Stage 4: AfterSideTurnEnd (ConstrictPower, player DoomPower) & AfterSideTurnEndLate (DisintegrationPower).
-            if (input.ConstrictDamage > 0 && shadow.PlayerHp > 0)
+            // Stage 4: AfterSideTurnEnd (ConstrictPower, DemisePower, MagicBombPower, player DoomPower in actor.Powers order)
+            // & AfterSideTurnEndLate (DisintegrationPower).
+            if (!input.AfterTurnEndEffects.IsDefaultOrEmpty)
             {
-                shadow.OtherSelfDamage += input.ConstrictDamage;
-                ApplyDamage(ref shadow, input.ConstrictDamage, unblockable: false, isPoweredAttack: false, hasIntangibleThisTurn, input);
-            }
+                foreach (var effect in input.AfterTurnEndEffects)
+                {
+                    if (effect.Amount <= 0 || shadow.PlayerHp <= 0)
+                        continue;
 
-            if (input.PlayerDoomAmount > 0 && shadow.PlayerHp > 0 && input.PlayerDoomAmount >= shadow.PlayerHp)
+                    switch (effect.Kind)
+                    {
+                        case AfterTurnEndEffectKind.Constrict:
+                        case AfterTurnEndEffectKind.MagicBomb:
+                            shadow.OtherSelfDamage += effect.Amount;
+                            ApplyDamage(ref shadow, effect.Amount, unblockable: false, isPoweredAttack: false, hasIntangibleThisTurn, input);
+                            break;
+                        case AfterTurnEndEffectKind.Demise:
+                            shadow.OtherSelfDamage += effect.Amount;
+                            ApplyDamage(ref shadow, effect.Amount, unblockable: true, isPoweredAttack: false, hasIntangibleThisTurn, input);
+                            break;
+                        case AfterTurnEndEffectKind.PlayerDoom:
+                            if (effect.Amount >= shadow.PlayerHp)
+                            {
+                                shadow.OtherSelfDamage += shadow.PlayerHp;
+                                shadow.PlayerHpLoss += shadow.PlayerHp;
+                                shadow.PlayerHp = 0;
+                            }
+                            break;
+                    }
+                }
+            }
+            else
             {
-                shadow.OtherSelfDamage += shadow.PlayerHp;
-                shadow.PlayerHpLoss += shadow.PlayerHp;
-                shadow.PlayerHp = 0;
+                if (input.ConstrictDamage > 0 && shadow.PlayerHp > 0)
+                {
+                    shadow.OtherSelfDamage += input.ConstrictDamage;
+                    ApplyDamage(ref shadow, input.ConstrictDamage, unblockable: false, isPoweredAttack: false, hasIntangibleThisTurn, input);
+                }
+
+                if (input.PlayerDoomAmount > 0 && shadow.PlayerHp > 0 && input.PlayerDoomAmount >= shadow.PlayerHp)
+                {
+                    shadow.OtherSelfDamage += shadow.PlayerHp;
+                    shadow.PlayerHpLoss += shadow.PlayerHp;
+                    shadow.PlayerHp = 0;
+                }
             }
 
             if (input.DisintegrationDamage > 0 && shadow.PlayerHp > 0)
@@ -356,9 +406,23 @@ public static class EndTurnPreviewCalculator
         if (remaining <= 0 || shadow.PlayerHp <= 0)
             return;
 
-        // IntangiblePower.ModifyDamageCap caps blockable damage to 1 before Block absorption.
+        // IntangiblePower.ModifyDamageCap caps blockable damage to 1 before Wuppy & Block absorption.
         if (hasIntangible && remaining > 1)
             remaining = 1;
+
+        // WuppysLoyaltyPower.ModifyPreBlockDamageTarget redirects powered attack damage to Wuppy
+        // before player Block, with overkill flowing into player Block and then Osty/player HP.
+        if (isPoweredAttack && shadow.WuppyActive && shadow.WuppyHp > 0)
+        {
+            var wuppyAbsorbed = Math.Min(shadow.WuppyHp, remaining);
+            shadow.WuppyHp -= wuppyAbsorbed;
+            remaining -= wuppyAbsorbed;
+            if (shadow.WuppyHp <= 0)
+                shadow.WuppyActive = false;
+        }
+
+        if (remaining <= 0)
+            return;
 
         if (!unblockable && shadow.PlayerBlock > 0)
         {

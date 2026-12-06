@@ -803,4 +803,155 @@ public sealed class EndTurnPreviewCalculatorTests
         Assert.Equal(false, orbKillSkips.Lethal);
         Assert.Equal(7, orbKillSkips.PlayerHpAfter);
     }
+
+    [Fact]
+    public void Stage4_DemiseAndMagicBomb_ResolveDeterministicallyWithCorrectBlockAndOrder()
+    {
+        // DemisePower is unblockable (ValueProp.Unblockable | ValueProp.Unpowered) and kills through Block.
+        var demiseLethal = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(12, 80, PlayerBlock: 50)
+        {
+            AfterTurnEndEffects = [new AfterTurnEndEffect(AfterTurnEndEffectKind.Demise, 15)],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, demiseLethal.Certainty);
+        Assert.Equal(15, demiseLethal.OtherSelfDamage);
+        Assert.Equal(50, demiseLethal.BlockBeforeEnemies);
+        Assert.Equal(12, demiseLethal.PlayerHpLoss);
+        Assert.Equal(0, demiseLethal.PlayerHpAfter);
+        Assert.Equal(true, demiseLethal.Lethal);
+
+        // MagicBombPower is blockable (ValueProp.Unpowered); multiple instances resolve sequentially.
+        var magicBombs = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(30, 80, PlayerBlock: 12)
+        {
+            BufferStacks = 1,
+            AfterTurnEndEffects =
+            [
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.MagicBomb, 10), // fully blocked -> 2 block left
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.MagicBomb, 8),  // 2 blocked, 6 -> absorbed by Buffer
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.MagicBomb, 5),  // 0 block, 0 Buffer -> 5 HP loss
+            ],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, magicBombs.Certainty);
+        Assert.Equal(23, magicBombs.OtherSelfDamage);
+        Assert.Equal(0, magicBombs.BlockBeforeEnemies);
+        Assert.Equal(5, magicBombs.PlayerHpLoss);
+        Assert.Equal(25, magicBombs.PlayerHpAfter);
+        Assert.Equal(false, magicBombs.Lethal);
+    }
+
+    [Fact]
+    public void Stage4_ConstrictVsDoom_RespectsPowerApplicationOrder()
+    {
+        // Constrict applied BEFORE Doom: Constrict drops HP 15 -> 10, then Doom 10 kills player.
+        var constrictFirst = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            AfterTurnEndEffects =
+            [
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.Constrict, 5),
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.PlayerDoom, 10),
+            ],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, constrictFirst.Certainty);
+        Assert.Equal(15, constrictFirst.OtherSelfDamage);
+        Assert.Equal(15, constrictFirst.PlayerHpLoss);
+        Assert.Equal(0, constrictFirst.PlayerHpAfter);
+        Assert.Equal(true, constrictFirst.Lethal);
+
+        // Doom applied BEFORE Constrict: Doom 10 checks pre-Constrict HP (15 > 10 -> survives),
+        // then Constrict deals 5 -> survives at 10 HP.
+        var doomFirst = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(15, 80, PlayerBlock: 0)
+        {
+            AfterTurnEndEffects =
+            [
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.PlayerDoom, 10),
+                new AfterTurnEndEffect(AfterTurnEndEffectKind.Constrict, 5),
+            ],
+        });
+        Assert.Equal(EndTurnCertainty.Exact, doomFirst.Certainty);
+        Assert.Equal(5, doomFirst.OtherSelfDamage);
+        Assert.Equal(5, doomFirst.PlayerHpLoss);
+        Assert.Equal(10, doomFirst.PlayerHpAfter);
+        Assert.Equal(false, doomFirst.Lethal);
+    }
+
+    [Fact]
+    public void Stage6_WuppyAbsorbsPoweredAttacksBeforeBlockWithOverkillToBlockThenOstyThenPlayer()
+    {
+        // Wuppy (15 HP), Player Block (10), Osty (6 HP), Player HP (40).
+        // Unpowered hand damage (4) skips Wuppy -> hits Player Block (10 -> 6).
+        // Hit 1 (12 powered): Wuppy absorbs 12 (15 -> 3), Player Block stays 6.
+        // Hit 2 (12 powered): Wuppy absorbs 3 (3 -> 0, overkill 9) -> Player Block absorbs 6 (6 -> 0, remaining 3) -> Osty absorbs 3 (6 -> 3).
+        // Hit 3 (10 powered): Wuppy dead, Block 0 -> Osty absorbs 3 (3 -> 0, remaining 7) -> Player loses 7 HP (40 -> 33).
+        var preview = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(40, 80, PlayerBlock: 10)
+        {
+            WuppyActive = true,
+            WuppyHp = 15,
+            OstyActive = true,
+            OstyHp = 6,
+            HandSelfDamages = [new HandTurnEndDamage(Amount: 4, Unblockable: false)],
+            EnemyAttacks =
+            [
+                new EnemyAttackHit(12, 2),
+                new EnemyAttackHit(10, 1),
+            ],
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+        });
+
+        Assert.Equal(EndTurnCertainty.Exact, preview.Certainty);
+        Assert.Equal(4, preview.HandSelfDamage);
+        Assert.Equal(6, preview.BlockBeforeEnemies);
+        Assert.Equal(34, preview.IncomingAttackDamage);
+        Assert.Equal(6, preview.OstyHpLoss);
+        Assert.Equal(7, preview.PlayerHpLoss);
+        Assert.Equal(33, preview.PlayerHpAfter);
+        Assert.Equal(0, preview.RetainedBlock);
+        Assert.Equal(false, preview.Lethal);
+
+        // When Wuppy absorbs the entire attack, Player Block is preserved for retention.
+        var fullyAbsorbedByWuppy = EndTurnPreviewCalculator.Calculate(new EndTurnPreviewInput(40, 80, PlayerBlock: 12)
+        {
+            WuppyActive = true,
+            WuppyHp = 30,
+            EnemyAttacks = [new EnemyAttackHit(18, 1)],
+            BlockRetention = EndTurnBlockRetentionKind.KeepAll,
+        });
+        Assert.Equal(EndTurnCertainty.Exact, fullyAbsorbedByWuppy.Certainty);
+        Assert.Equal(0, fullyAbsorbedByWuppy.PlayerHpLoss);
+        Assert.Equal(40, fullyAbsorbedByWuppy.PlayerHpAfter);
+        Assert.Equal(12, fullyAbsorbedByWuppy.RetainedBlock);
+    }
+
+    [Fact]
+    public void AdditivePublicMacroFields_SerializeWithExpectedSnakeCaseKeysAndOmitWhenNull()
+    {
+        var runPlayer = new RunPlayer("Ironclad", "CHARACTER.IRONCLAD", 70, 80, 120, 3, 2, 5, 3, 0)
+        {
+            NextShopRemovalCost = 100,
+        };
+        var playerJson = JsonContract.Serialize(runPlayer);
+        Assert.Contains("\"next_shop_removal_cost\":100", playerJson);
+
+        var runPlayerOmitted = new RunPlayer("Ironclad", "CHARACTER.IRONCLAD", 70, 80, 120, 3, 2, 5, 3, 0);
+        Assert.DoesNotContain("next_shop_removal_cost", JsonContract.Serialize(runPlayerOmitted));
+
+        var map = new PublicMap(
+            [new NamedDefinition("The Guardian", "ENCOUNTER.GUARDIAN")],
+            [])
+        {
+            ElitesFoughtThisAct = ["ENCOUNTER.KNIGHTS_ELITE"],
+            NormalCombatsThisAct = 2,
+            WeakEncountersInAct = 3,
+        };
+        var mapJson = JsonContract.Serialize(map);
+        Assert.Contains("\"elites_fought_this_act\":[\"ENCOUNTER.KNIGHTS_ELITE\"]", mapJson);
+        Assert.Contains("\"normal_combats_this_act\":2", mapJson);
+        Assert.Contains("\"weak_encounters_in_act\":3", mapJson);
+
+        var enemy = new EnemyView("enemy_0", "Soul Nexus", "MONSTER.SOUL_NEXUS", 254, 254, 0, HpDisplay.Numeric, [], [])
+        {
+            NextMoveId = "MAELSTROM_MOVE",
+            RecentMoves = ["SOUL_BURN_MOVE", "DRAIN_LIFE_MOVE"],
+        };
+        var enemyJson = JsonContract.Serialize(enemy);
+        Assert.Contains("\"recent_moves\":[\"SOUL_BURN_MOVE\",\"DRAIN_LIFE_MOVE\"]", enemyJson);
+    }
 }

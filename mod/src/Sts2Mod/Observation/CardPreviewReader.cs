@@ -54,6 +54,26 @@ internal static class CardPreviewReader
             target: target,
             definition: false).Text ?? "";
 
+    public static ImmutableArray<TargetTextPreview>? BuildDifferentialTargetPreviews(
+        CardModel card,
+        PileType pile,
+        string? baseText,
+        IEnumerable<Creature> targets,
+        Func<Creature, string> getRef)
+    {
+        var normalizedBase = baseText ?? "";
+        var builder = ImmutableArray.CreateBuilder<TargetTextPreview>();
+        foreach (var target in targets)
+        {
+            if (!target.IsAlive || !target.IsHittable)
+                continue;
+            var targetText = ReadTargetText(card, pile, target);
+            if (!string.Equals(targetText, normalizedBase, StringComparison.Ordinal))
+                builder.Add(new TargetTextPreview(getRef(target), targetText));
+        }
+        return builder.Count > 0 ? builder.ToImmutable() : null;
+    }
+
     public static CardDefinitionPreview ReadDefinitionPreview(CardModel card, bool definition = false)
     {
         var rendered = ReadCore(

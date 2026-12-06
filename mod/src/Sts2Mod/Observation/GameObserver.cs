@@ -10,6 +10,7 @@ using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Entities.Ancients;
+using MegaCrit.Sts2.Core.Entities.Ascension;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.FoolArrows;
@@ -18,6 +19,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Map;
@@ -26,6 +28,7 @@ using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine;
 using MegaCrit.Sts2.Core.Nodes.Cards;
 using MegaCrit.Sts2.Core.Nodes.Cards.Holders;
 using MegaCrit.Sts2.Core.Nodes.Combat;
@@ -795,7 +798,10 @@ internal sealed class GameObserver(
                 player.PotionSlots.Count(potion => potion is null),
                 CombatManager.baseHandDrawCount,
                 player.MaxEnergy,
-                player.Character.BaseOrbSlotCount),
+                player.Character.BaseOrbSlotCount)
+            {
+                NextShopRemovalCost = ComputeNextShopRemovalCost(run, player),
+            },
             player.Relics.Select(registry.GetRef).ToImmutableArray(),
             player.Potions.Select(registry.GetRef).ToImmutableArray(),
             _interactions.ToImmutableArray(),
@@ -807,6 +813,7 @@ internal sealed class GameObserver(
         {
             Event = currentEvent,
             CardRarityOffset = player.PlayerOdds.CardRarity.CurrentValue,
+            PotionRewardOdds = player.PlayerOdds.PotionReward.CurrentValue,
             BattleTurns = resolvedBattleTurns,
             BattleCardsPlayed = battleCardsPlayed,
         };
@@ -1001,6 +1008,20 @@ internal sealed class GameObserver(
         }
 
         var rendered = CardPreviewReader.ReadLiveCard(card, pile, playable, previews, needsTarget, blockedByNoRetrievedArrow);
+        if (combat is not null
+            && previews is null
+            && pile == PileType.Hand
+            && card.TargetType is TargetType.AllEnemies or TargetType.RandomEnemy)
+        {
+            var diffPreviews = CardPreviewReader.BuildDifferentialTargetPreviews(
+                card,
+                pile,
+                rendered.Text,
+                combat.HittableEnemies,
+                registry.GetRef);
+            if (diffPreviews is not null)
+                rendered = rendered with { Entry = rendered.Entry with { Previews = diffPreviews } };
+        }
         _objects.Add(reference, rendered.Entry);
         _descriptions.Add(reference, rendered.Text);
         _modifiers.Add(reference, rendered.ModifierDescriptions);
@@ -1266,16 +1287,90 @@ internal sealed class GameObserver(
         var moveId = move is not null && EnemyMechanismReader.IsPublicMove(move)
             ? move.StateId
             : null;
+        var recentMoves = ReadRecentPerformedMoves(creature.Monster, combat);
+        ImmutableArray<string>? recentMovesField = recentMoves.IsEmpty ? null : recentMoves;
 
         _objects.Add(reference, new EnemyEntry(name, id, hp, maxHp, creature.Block, display, powers, intents)
         {
             NextMoveId = moveId,
+            RecentMoves = recentMovesField,
         });
         _descriptions.Add(reference, null);
         return new EnemyView(reference, name, id, hp, maxHp, creature.Block, display, powers, intents)
         {
             NextMoveId = moveId,
+            RecentMoves = recentMovesField,
         };
+    }
+
+    internal static int? ComputeNextShopRemovalCost(RunState run, Player player)
+    {
+        if (run.GameMode == GameMode.Blitz)
+            return null;
+        if (!Hook.ShouldAllowMerchantCardRemoval(run, player))
+            return null;
+
+        var hasInflation = new AscensionManager(run.GameMode, run.AscensionLevel).HasLevel(AscensionLevel.Inflation);
+        var baseCost = hasInflation ? 100 : 75;
+        var priceIncrease = hasInflation ? 50 : 25;
+        var rawCost = baseCost + priceIncrease * Math.Max(0, player.ExtraFields.CardShopRemovalsUsed);
+        var probe = new MerchantCardRemovalEntry(player);
+        var modified = Hook.ModifyMerchantPrice(run, player, probe, rawCost);
+        return Math.Max(0, (int)modified);
+    }
+
+    internal static ImmutableArray<string> ReadRecentPerformedMoves(
+        MonsterModel? monster,
+        CombatState? combat,
+        IEnumerable<MonsterPerformedMoveEntry>? performedHistory = null)
+    {
+        if (monster is null)
+            return [];
+
+        // In live combat, CombatHistory records MonsterPerformedMoveEntry strictly AFTER
+        // MoveState.PerformMove completes (accurately reflecting ForceCurrentState/Stun/Enrage
+        // replacements and never reporting canceled or in-progress moves).
+        IEnumerable<MonsterPerformedMoveEntry>? history = performedHistory;
+        if (history is null && CombatManager.Instance.IsInProgress && combat is not null && combat.IsLiveCombat())
+            history = CombatManager.Instance.History.Entries.OfType<MonsterPerformedMoveEntry>();
+
+        if (history is not null)
+        {
+            var fromHistory = new List<string>(3);
+            foreach (var entry in history)
+            {
+                if (!ReferenceEquals(entry.Monster, monster))
+                    continue;
+                if (!EnemyMechanismReader.IsPublicMove(entry.Move))
+                    continue;
+                if (fromHistory.Count == 3)
+                    fromHistory.RemoveAt(0);
+                fromHistory.Add(entry.Move.StateId);
+            }
+            return [.. fromHistory];
+        }
+
+        var stateLog = monster.MoveStateMachine?.StateLog;
+        if (stateLog is null || stateLog.Count == 0)
+            return [];
+
+        // Offline/non-live fallback: StateLog appends each rolled move BEFORE it is performed,
+        // so exclude the trailing queued move.
+        var performedCount = stateLog.Count - 1;
+        if (performedCount <= 0)
+            return [];
+
+        var recent = new List<string>(3);
+        for (var i = 0; i < performedCount; i++)
+        {
+            if (stateLog[i] is MoveState move && EnemyMechanismReader.IsPublicMove(move))
+            {
+                if (recent.Count == 3)
+                    recent.RemoveAt(0);
+                recent.Add(move.StateId);
+            }
+        }
+        return [.. recent];
     }
 
     private AllyView ObserveAlly(Creature creature)

@@ -357,6 +357,7 @@ class Player(WireModel):
     resources: Resources | MISSING = MISSING
     powers: tuple[Power, ...] | MISSING = MISSING
     facing: FacingDirection | MISSING = MISSING
+    next_shop_removal_cost: Annotated[int, Field(ge=0)] | None | MISSING = MISSING
 
 
 class CombatPlayer(WireModel):
@@ -385,6 +386,7 @@ class RunPlayer(WireModel):
     gold: Annotated[int, Field(ge=0)]
     potion_slot_count: Annotated[int, Field(ge=0)]
     empty_potion_slot_count: Annotated[int, Field(ge=0)]
+    next_shop_removal_cost: Annotated[int, Field(ge=0)] | None = None
 
 
 class Enemy(WireModel):
@@ -398,6 +400,7 @@ class Enemy(WireModel):
     intents: tuple[Intent, ...]
     hp_display: HpDisplay | MISSING = MISSING
     next_move_id: Nonempty | MISSING = MISSING
+    recent_moves: tuple[Nonempty, ...] = ()
 
 
 class Ally(WireModel):
@@ -528,6 +531,7 @@ class RunState(WireModel):
     battle_turns: int | None | MISSING = MISSING
     battle_cards_played: tuple[NamedDefinition, ...] | MISSING = MISSING
     card_rarity_offset: float
+    potion_reward_odds: Number | None = None
     control: StateControl
     progress: Progress
     player: RunPlayer
@@ -713,6 +717,7 @@ class EnemyEntry(WireModel):
     intents: tuple[Intent, ...]
     hp_display: HpDisplay | MISSING = MISSING
     next_move_id: Nonempty | MISSING = MISSING
+    recent_moves: tuple[Nonempty, ...] = ()
     kind: Literal[ObjectKind.ENEMY]
 
 
@@ -774,6 +779,9 @@ class PublicMap(WireModel):
     nodes: tuple[MapNode, ...]
     legal_destinations: tuple[Nonempty, ...] | None
     elite_pool: tuple[NamedDefinition, ...] | MISSING = MISSING
+    elites_fought_this_act: tuple[Nonempty, ...] = ()
+    normal_combats_this_act: Annotated[int, Field(ge=0)] | None = None
+    weak_encounters_in_act: Annotated[int, Field(ge=0)] | None = None
 
 
 class MapNode(WireModel):

@@ -76,8 +76,11 @@ internal static class EndTurnHookRegistry
         typeof(FeelNoPainPower),
         typeof(ShadowmeldPower),
         typeof(ConstrictPower),
+        typeof(DemisePower),
+        typeof(MagicBombPower),
         typeof(DisintegrationPower),
         typeof(DoomPower),
+        typeof(WuppysLoyaltyPower),
         typeof(DieForYouPower),
         typeof(IntangiblePower),
         typeof(SlipperyPower),
@@ -113,8 +116,6 @@ internal static class EndTurnHookRegistry
         typeof(IAmInvincible),
         typeof(SimpletonPower),
         typeof(StampedePower),
-        // Pre-block damage redirection
-        typeof(WuppysLoyaltyPower),
         // End-of-turn extra turn / hand exhaust
         typeof(PaelsEye),
         // End-of-turn enemy/player damage, orb evoke, or power application before enemy turn
@@ -126,8 +127,6 @@ internal static class EndTurnHookRegistry
         typeof(SandpitPower),
         typeof(ConsumingShadowPower),
         typeof(ParryingShield),
-        typeof(DemisePower),
-        typeof(MagicBombPower),
         typeof(InsatiableDominionPower),
         typeof(LagavulinMatriarchDominionPower),
         typeof(TenderPower),
@@ -458,8 +457,14 @@ internal static class EndTurnPreviewReader
         var feelNoPainPerCard = 0;
         var regenHeal = 0;
         var constrictDamage = 0;
+        var demiseDamage = 0;
+        var magicBombDamage = 0;
         var disintegrationDamage = 0;
         var playerDoomAmount = 0;
+        var afterTurnEndEffects = ImmutableArray.CreateBuilder<AfterTurnEndEffect>();
+        var thornsAmount = 0;
+        var flameBarrierAmount = 0;
+        var hasReflect = false;
         var intangibleStacks = 0;
         var slipperyStacks = 0;
         var bufferStacks = 0;
@@ -482,12 +487,34 @@ internal static class EndTurnPreviewReader
                     break;
                 case ConstrictPower when amount > 0:
                     constrictDamage += amount;
+                    afterTurnEndEffects.Add(new AfterTurnEndEffect(AfterTurnEndEffectKind.Constrict, amount));
+                    break;
+                case DemisePower when amount > 0:
+                    demiseDamage += amount;
+                    afterTurnEndEffects.Add(new AfterTurnEndEffect(AfterTurnEndEffectKind.Demise, amount));
+                    break;
+                case MagicBombPower magicBomb when amount > 0:
+                    if (magicBomb.Applier is { IsDead: false })
+                    {
+                        magicBombDamage += amount;
+                        afterTurnEndEffects.Add(new AfterTurnEndEffect(AfterTurnEndEffectKind.MagicBomb, amount));
+                    }
                     break;
                 case DisintegrationPower when amount > 0:
                     disintegrationDamage += amount;
                     break;
                 case DoomPower when amount > 0:
                     playerDoomAmount += amount;
+                    afterTurnEndEffects.Add(new AfterTurnEndEffect(AfterTurnEndEffectKind.PlayerDoom, amount));
+                    break;
+                case ThornsPower when amount > 0:
+                    thornsAmount += amount;
+                    break;
+                case FlameBarrierPower when amount > 0:
+                    flameBarrierAmount += amount;
+                    break;
+                case ReflectPower when amount > 0:
+                    hasReflect = true;
                     break;
                 case IntangiblePower when amount > 0:
                     intangibleStacks += amount;
@@ -737,10 +764,35 @@ internal static class EndTurnPreviewReader
             : 0;
         var etherealExhaustBlock = feelNoPainBlockPerCard * preHandEffectExhaustCount;
 
-        // Stage 6a: Pre-block & unblocked target redirection (Osty / Wuppy).
+        // Stage 6a: Pre-block & unblocked target redirection (Wuppy / Osty).
         var preBlockTarget = Hook.ModifyPreBlockDamageTarget(combat, actor, 1m, ValueProp.Move, dealer: null);
+        var wuppyActive = false;
+        var wuppyHp = 0;
         if (preBlockTarget is not null && !ReferenceEquals(preBlockTarget, actor))
-            uncertain.Add($"pre-block damage redirection to {FormatCreature(preBlockTarget)} is active");
+        {
+            if (preBlockTarget.Monster is MegaCrit.Sts2.Core.Models.Monsters.Wuppy && preBlockTarget.IsAlive)
+            {
+                wuppyActive = true;
+                wuppyHp = Math.Max(0, preBlockTarget.CurrentHp);
+
+                foreach (var wuppyPower in preBlockTarget.Powers)
+                {
+                    if (wuppyPower is WuppysLoyaltyPower)
+                        continue;
+                    var wuppyPowerType = wuppyPower.GetType();
+                    if (wuppyPower is HardToKillPower
+                        || (EndTurnHookRegistry.OverridesAnyAuditedHook(wuppyPowerType)
+                            && !EndTurnHookRegistry.BenignModels.Contains(wuppyPowerType)))
+                    {
+                        uncertain.Add($"{FormatModel(wuppyPower)} on {FormatCreature(preBlockTarget)} affects end-of-turn resolution");
+                    }
+                }
+            }
+            else
+            {
+                uncertain.Add($"pre-block damage redirection to {FormatCreature(preBlockTarget)} is active");
+            }
+        }
 
         var unblockedTarget = Hook.ModifyUnblockedDamageTarget(combat, actor, 1m, ValueProp.Move, dealer: null);
         var ostyActive = false;
@@ -803,6 +855,7 @@ internal static class EndTurnPreviewReader
 
         // Stage 6b: Visible enemy intents in combat.Enemies order (skipped when taking an extra turn).
         var enemyAttacks = ImmutableArray.CreateBuilder<EnemyAttackHit>();
+        var enemyRetaliationInfos = new List<EnemyRetaliationInfo>(livingEnemies.Count);
         var enemyHasAttack = new bool[livingEnemies.Count];
         var enemyHasCoupling = new bool[livingEnemies.Count];
         var enemyAttackFirst = new bool[livingEnemies.Count];
@@ -811,6 +864,7 @@ internal static class EndTurnPreviewReader
         var anySummonIntent = false;
         var combatEndsBeforeEnemyTurn = false;
         var combatEndsAfterEnemyTurn = false;
+        var hasUndyingSigil = combat.IterateHookListeners().Any(model => model is UndyingSigil);
 
         if (!takesExtraTurn && !combatEndsInOrbStage)
         {
@@ -859,6 +913,9 @@ internal static class EndTurnPreviewReader
                     }
 
                     var enemyHasSummon = false;
+                    var enemyHits = 0;
+                    var enemyTotalDamage = 0;
+                    var enemyLastHitDamage = 0;
                     foreach (var intent in nextMove.Intents)
                     {
                         if (intent.IntentType is IntentType.Hidden or IntentType.Unknown)
@@ -877,7 +934,14 @@ internal static class EndTurnPreviewReader
                             try
                             {
                                 var singleDamage = attack.GetSingleDamage(targets, enemy);
+                                var repeats = Math.Max(0, attack.Repeats);
                                 enemyAttacks.Add(new EnemyAttackHit(singleDamage, attack.Repeats));
+                                if (repeats > 0)
+                                {
+                                    enemyHits += repeats;
+                                    enemyTotalDamage += Math.Max(0, singleDamage) * repeats;
+                                    enemyLastHitDamage = Math.Max(0, singleDamage);
+                                }
                             }
                             catch (Exception)
                             {
@@ -894,6 +958,36 @@ internal static class EndTurnPreviewReader
                                 enemyHasSummon = true;
                             }
                         }
+                    }
+
+                    if (enemyHits > 0)
+                    {
+                        var hpBeforeRetaliation = poisonOutcomes[i] == PoisonTurnStartOutcome.GuaranteedSurvives
+                            ? Math.Max(1, effectiveHps[i] - poisonDamages[i])
+                            : effectiveHps[i];
+                        var retainedEnemyBlock = Hook.ShouldClearBlock(combat, enemy, out _)
+                            ? 0
+                            : Math.Max(0, enemy.Block);
+                        var enemyDamageReaction = (enemy.Monster is { } m && HasEnemyLightningDamageReaction(m.GetType()))
+                            || enemy.Powers.Any(p => HasEnemyLightningDamageReaction(p.GetType()));
+                        var unpoweredAmplified = IsUnpoweredDamageAmplified(run, combat, actor, enemy);
+                        int? doomAmount = null;
+                        if (enemy.Powers.OfType<DoomPower>().FirstOrDefault(p => p.Amount > 0) is { } enemyDoom
+                            && hpBeforeRetaliation > enemyDoom.Amount)
+                        {
+                            doomAmount = enemyDoom.Amount;
+                        }
+                        enemyRetaliationInfos.Add(new EnemyRetaliationInfo(
+                            Hits: enemyHits,
+                            TotalDamage: enemyTotalDamage,
+                            DamageBeforeLastHit: enemyHits > 1 ? Math.Max(0, enemyTotalDamage - enemyLastHitDamage) : 0,
+                            EffectiveHpBeforeRetaliation: hpBeforeRetaliation,
+                            RetainedBlock: retainedEnemyBlock,
+                            IsPrimaryEnemy: enemy.IsPrimaryEnemy,
+                            HasDamageReaction: enemyDamageReaction,
+                            PoisonUncertain: poisonOutcomes[i] == PoisonTurnStartOutcome.Uncertain,
+                            UnpoweredDamageAmplified: unpoweredAmplified,
+                            DoomAmount: doomAmount));
                     }
 
                     if (enemyHasAttack[i]
@@ -966,7 +1060,11 @@ internal static class EndTurnPreviewReader
 
         // Scan all active combat hook listeners for uncertain or unmodeled end-of-turn/damage hooks.
         var hasPlayerSelfDamage = !combatEndsInOrbStage
-            && (handDamages.Any(d => d.Amount > 0) || constrictDamage > 0 || disintegrationDamage > 0);
+            && (handDamages.Any(d => d.Amount > 0)
+                || constrictDamage > 0
+                || demiseDamage > 0
+                || magicBombDamage > 0
+                || disintegrationDamage > 0);
         var hasEndTurnBlockGain = (actor.Block == 0 && (orichalcumBlock > 0 || fakeOrichalcumBlock > 0))
             || platingBlock > 0
             || cloakClaspTotalBlock > 0
@@ -980,10 +1078,49 @@ internal static class EndTurnPreviewReader
             + rippleBasinBlock
             + frostOrbTotalBlock
             + (!combatEndsInOrbStage ? feelNoPainBlockPerCard * totalExhaustingCardCount : 0);
+        var allListeners = combat.IterateHookListeners().ToList();
+        var hasGlobalDamageGiven = HasGlobalDamageGivenListener(allListeners);
+        var hasGlobalDeathReaction = HasGlobalDeathReactionListener(allListeners);
+        var combatEndAffectsPreview = !combatEndsAfterEnemyTurn
+            && (blockRetention != EndTurnBlockRetentionKind.Clear || nextTurnStartSelfDamages.Count > 0);
+        if (!takesExtraTurn
+            && !combatEndsInOrbStage
+            && !combatEndsBeforeEnemyTurn
+            && (combatEndAffectsPreview || hasGlobalDeathReaction))
+        {
+            for (var i = 0; i < livingEnemies.Count; i++)
+            {
+                if (poisonOutcomes[i] == PoisonTurnStartOutcome.GuaranteedKill)
+                    continue;
+                var enemy = livingEnemies[i];
+                foreach (var enemyPower in enemy.Powers)
+                {
+                    if ((enemyPower is DemisePower && enemyPower.Amount > 0)
+                        || (enemyPower is MagicBombPower enemyBomb && enemyBomb.Amount > 0 && enemyBomb.Applier is { IsDead: false }))
+                    {
+                        uncertain.Add($"{FormatModel(enemyPower)} on {FormatCreature(enemy)} may kill enemy at end of enemy turn");
+                    }
+                }
+            }
+        }
+        var retaliationCanAffectPreview = (thornsAmount > 0 || flameBarrierAmount > 0 || (hasReflect && maxBlockBeforeAfterSideTurnEnd > 0))
+            && anyAttackIntent
+            && !takesExtraTurn
+            && !combatEndsInOrbStage
+            && !combatEndsBeforeEnemyTurn
+            && CanRetaliationAffectEndTurnPreview(
+                enemyRetaliationInfos,
+                fixedRetaliationPerHit: thornsAmount + flameBarrierAmount,
+                hasReflect: hasReflect,
+                maxBlockBeforeEnemies: maxBlockBeforeAfterSideTurnEnd,
+                hasUndyingSigil: hasUndyingSigil,
+                hasGlobalDeathReaction: hasGlobalDeathReaction,
+                hasGlobalDamageGiven: hasGlobalDamageGiven,
+                combatEndAffectsPreview: combatEndAffectsPreview);
         var provableSoloTargetSurvivesParryDamage = singleLightningTarget is not null
             && !lightningTargetUncertain
             && !singleLightningTarget.Powers.Any(power => power is PoisonPower { Amount: > 0 } or DoomPower { Amount: > 0 })
-            && !HasGlobalDamageGivenListener(combat.IterateHookListeners());
+            && !hasGlobalDamageGiven;
         var provableSoloTargetEffectivePool = provableSoloTargetSurvivesParryDamage
             ? singleTargetHp + singleTargetBlock
             : 0;
@@ -995,6 +1132,7 @@ internal static class EndTurnPreviewReader
             actor,
             livingEnemies.Count > 0,
             anyAttackIntent && !takesExtraTurn && !combatEndsInOrbStage,
+            retaliationCanAffectPreview,
             hasFrostOrb,
             !combatEndsInOrbStage && totalExhaustingCardCount > 0,
             !combatEndsInOrbStage && hasExhaustingSkill,
@@ -1041,6 +1179,8 @@ internal static class EndTurnPreviewReader
 
         var input = new EndTurnPreviewInput(actor.CurrentHp, actor.MaxHp, actor.Block)
         {
+            WuppyActive = wuppyActive,
+            WuppyHp = wuppyHp,
             OstyActive = ostyActive,
             OstyHp = ostyHp,
             OrichalcumBlock = orichalcumBlock,
@@ -1054,6 +1194,7 @@ internal static class EndTurnPreviewReader
             CombatEndsInOrbStage = combatEndsInOrbStage,
             EtherealExhaustBlock = etherealExhaustBlock,
             HandSelfDamages = handDamages.ToImmutable(),
+            AfterTurnEndEffects = afterTurnEndEffects.ToImmutable(),
             ConstrictDamage = constrictDamage,
             PlayerDoomAmount = playerDoomAmount,
             DisintegrationDamage = disintegrationDamage,
@@ -1121,6 +1262,7 @@ internal static class EndTurnPreviewReader
         Creature playerCreature,
         bool hasLivingEnemies,
         bool enemiesAttacking,
+        bool retaliationCanAffectPreview,
         bool hasFrostOrb,
         bool hasExhaustingCards,
         bool hasExhaustingSkill,
@@ -1153,6 +1295,7 @@ internal static class EndTurnPreviewReader
                     playerCreature,
                     hasLivingEnemies,
                     enemiesAttacking,
+                    retaliationCanAffectPreview,
                     hasFrostOrb,
                     hasExhaustingCards,
                     hasExhaustingSkill,
@@ -1182,6 +1325,7 @@ internal static class EndTurnPreviewReader
         Creature playerCreature,
         bool hasLivingEnemies,
         bool enemiesAttacking,
+        bool retaliationCanAffectPreview,
         bool hasFrostOrb,
         bool hasExhaustingCards,
         bool hasExhaustingSkill,
@@ -1217,9 +1361,6 @@ internal static class EndTurnPreviewReader
             case SimpletonPower or StampedePower:
                 hasPreEnemyTurnEnemyRisk = true;
                 uncertain.Add($"{FormatModel(model)} auto-play at end of turn");
-                break;
-            case WuppysLoyaltyPower:
-                uncertain.Add($"{FormatModel(model)} pre-block damage redirection");
                 break;
             case PaelsEye paelsEye:
                 if (paelsEyeArmed)
@@ -1316,15 +1457,15 @@ internal static class EndTurnPreviewReader
                     uncertain.Add($"{FormatModel(necroMastery)} AOE damage when {FormatModelType(typeof(Osty))} loses HP may kill an attacker");
                 break;
             case ThornsPower thorns:
-                if (ReferenceEquals(thorns.Owner, playerCreature) && enemiesAttacking)
+                if (ReferenceEquals(thorns.Owner, playerCreature) && thorns.Amount > 0 && enemiesAttacking && retaliationCanAffectPreview)
                     uncertain.Add($"{FormatModel(thorns)} retaliation may kill an attacker mid-turn");
                 break;
             case FlameBarrierPower flameBarrier:
-                if (ReferenceEquals(flameBarrier.Owner, playerCreature) && enemiesAttacking)
+                if (ReferenceEquals(flameBarrier.Owner, playerCreature) && flameBarrier.Amount > 0 && enemiesAttacking && retaliationCanAffectPreview)
                     uncertain.Add($"{FormatModel(flameBarrier)} retaliation may kill an attacker mid-turn");
                 break;
             case ReflectPower reflect:
-                if (ReferenceEquals(reflect.Owner, playerCreature) && enemiesAttacking)
+                if (ReferenceEquals(reflect.Owner, playerCreature) && reflect.Amount > 0 && maxBlockBeforeAfterSideTurnEnd > 0 && enemiesAttacking && retaliationCanAffectPreview)
                     uncertain.Add($"{FormatModel(reflect)} reflected damage may kill an attacker");
                 break;
             case InfernoPower inferno:
@@ -1357,7 +1498,7 @@ internal static class EndTurnPreviewReader
             case SandpitPower sandpit:
                 activeSandpits.Add(sandpit);
                 break;
-            case DemisePower or MagicBombPower or InsatiableDominionPower or LagavulinMatriarchDominionPower:
+            case InsatiableDominionPower or LagavulinMatriarchDominionPower:
                 hasPreEnemyTurnEnemyRisk = true;
                 uncertain.Add($"{FormatModel(model)} end-of-turn effect");
                 break;
@@ -1369,6 +1510,138 @@ internal static class EndTurnPreviewReader
                 uncertain.Add($"{FormatModel(model)} end-of-turn/damage effect");
                 break;
         }
+    }
+
+    internal readonly record struct EnemyRetaliationInfo(
+        int Hits,
+        int TotalDamage,
+        int DamageBeforeLastHit,
+        int EffectiveHpBeforeRetaliation,
+        int RetainedBlock,
+        bool IsPrimaryEnemy,
+        bool HasDamageReaction,
+        bool PoisonUncertain,
+        bool UnpoweredDamageAmplified,
+        int? DoomAmount);
+
+    /// <summary>
+    /// Per CreatureCmd.Damage, BeforeDamageReceived (Thorns) and AfterDamageReceived (FlameBarrier/Reflect)
+    /// execute AFTER GetDamageResults has already locked in the current hit's damage, so retaliation can NEVER
+    /// cancel a single-hit attack; it can only abort subsequent hits of a multi-hit attack (Hits &gt; 1) if the
+    /// attacker can die before its final hit, or trigger reactions/death effects (such as ExplosivePower) or
+    /// Doom threshold crossings that alter later attackers, player damage, or combat-end state.
+    /// </summary>
+    internal static bool CanRetaliationAffectEndTurnPreview(
+        IReadOnlyList<EnemyRetaliationInfo> enemies,
+        int fixedRetaliationPerHit,
+        bool hasReflect,
+        int maxBlockBeforeEnemies,
+        bool hasUndyingSigil,
+        bool hasGlobalDeathReaction,
+        bool hasGlobalDamageGiven,
+        bool combatEndAffectsPreview)
+    {
+        var clampedFixed = Math.Max(0, fixedRetaliationPerHit);
+        var clampedBlock = Math.Max(0, maxBlockBeforeEnemies);
+
+        for (var i = 0; i < enemies.Count; i++)
+        {
+            var enemy = enemies[i];
+            if (enemy.Hits <= 0)
+                continue;
+
+            var reflectBeforeLast = hasReflect ? Math.Min(clampedBlock, Math.Max(0, enemy.DamageBeforeLastHit)) : 0;
+            var maxBeforeLast = enemy.Hits > 1 ? (enemy.Hits - 1) * clampedFixed + reflectBeforeLast : 0;
+            var reflectAll = hasReflect ? Math.Min(clampedBlock, Math.Max(0, enemy.TotalDamage)) : 0;
+            var maxAll = enemy.Hits * clampedFixed + reflectAll;
+            if (maxAll <= 0)
+                continue;
+
+            var hasLaterAttacker = false;
+            for (var j = i + 1; j < enemies.Count; j++)
+            {
+                if (enemies[j].Hits > 0)
+                {
+                    hasLaterAttacker = true;
+                    break;
+                }
+            }
+
+            if (enemy.PoisonUncertain || enemy.UnpoweredDamageAmplified)
+            {
+                if (enemy.Hits > 1 || hasGlobalDeathReaction)
+                    return true;
+                if ((hasLaterAttacker && (enemy.IsPrimaryEnemy || enemy.HasDamageReaction || hasGlobalDamageGiven))
+                    || (combatEndAffectsPreview && enemy.IsPrimaryEnemy))
+                    return true;
+                continue;
+            }
+
+            var pool = Math.Max(0, enemy.EffectiveHpBeforeRetaliation) + Math.Max(0, enemy.RetainedBlock);
+            if (enemy.Hits > 1 && maxBeforeLast > 0)
+            {
+                if (pool <= maxBeforeLast)
+                    return true;
+                if (enemy.HasDamageReaction || hasGlobalDamageGiven)
+                    return true;
+                if (hasUndyingSigil && enemy.DoomAmount is { } doomMid && pool - maxBeforeLast <= doomMid)
+                    return true;
+            }
+
+            if (hasLaterAttacker && (enemy.HasDamageReaction || hasGlobalDamageGiven))
+                return true;
+
+            if (pool <= maxAll)
+            {
+                // Death-triggered listeners (e.g. ExplosivePower) can damage the player even on the sole/final attacker.
+                if (hasGlobalDeathReaction)
+                    return true;
+                if (hasLaterAttacker && enemy.IsPrimaryEnemy)
+                    return true;
+                if (combatEndAffectsPreview && enemy.IsPrimaryEnemy)
+                    return true;
+            }
+
+            // Even if retaliation does not kill the attacker directly, dropping its HP to or below DoomAmount
+            // can cause DoomPower to kill it at enemy turn end (ending combat or firing death listeners).
+            if (enemy.DoomAmount is { } doomEnd && pool - maxAll <= doomEnd)
+            {
+                if (hasGlobalDeathReaction || (combatEndAffectsPreview && enemy.IsPrimaryEnemy))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsUnpoweredDamageAmplified(RunState run, CombatState combat, Creature actor, Creature target)
+    {
+        var modifiedDamage = Hook.ModifyDamage(
+            run,
+            combat,
+            target,
+            actor,
+            100m,
+            ValueProp.Unpowered,
+            cardSource: null,
+            cardPlay: null,
+            ModifyDamageHookType.All,
+            CardPreviewMode.None,
+            out _);
+        if (modifiedDamage > 100m)
+            return true;
+
+        var modifiedHpLoss = Hook.ModifyHpLost(
+            run,
+            combat,
+            target,
+            100m,
+            ValueProp.Unpowered,
+            actor,
+            cardSource: null,
+            HpLossHookPhase.All,
+            out _);
+        return modifiedHpLoss > 100m;
     }
 
     private enum PoisonTurnStartOutcome

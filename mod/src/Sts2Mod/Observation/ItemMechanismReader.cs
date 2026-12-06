@@ -536,10 +536,11 @@ internal static class ItemMechanismReader
                     return null;
                 }
 
+                var isHandCappedSelection = string.Equals(conditionClause, "if hand is not full (up to open hand slots)", StringComparison.Ordinal);
                 var dstWhere = dstPile == PileType.Draw && dstPos == CardPilePosition.Top
                     ? "on top of draw pile"
                     : dstPile == PileType.Hand
-                        ? "into hand (overflows to discard pile if hand is full)"
+                        ? (isHandCappedSelection ? "into hand (0 up to min(card limit, open hand slots))" : "into hand (overflows to discard pile if hand is full)")
                         : $"into {dstPile.Value.ToString().ToLowerInvariant()} pile";
                 var cardDesc = filterClause is not null ? $"{filterClause} card(s)" : "card(s)";
                 return conditionClause is not null
@@ -615,6 +616,11 @@ internal static class ItemMechanismReader
                 if (!clauses.Contains("hand is not full", StringComparer.Ordinal))
                     clauses.Add("hand is not full");
             }
+            else if (IsPositiveOpenHandSlotsCondition(cond))
+            {
+                if (!clauses.Contains("hand is not full (up to open hand slots)", StringComparer.Ordinal))
+                    clauses.Add("hand is not full (up to open hand slots)");
+            }
             else
             {
                 valid = false;
@@ -622,6 +628,39 @@ internal static class ItemMechanismReader
             }
         }
         return clauses.Count > 0 ? $"if {string.Join(" and ", clauses)}" : null;
+    }
+
+    private static bool IsPositiveOpenHandSlotsCondition(Test cond)
+    {
+        var expr = cond.Value;
+        var expected = cond.Expected;
+        while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+        {
+            expr = inner;
+            expected = !expected;
+        }
+        if (expr is not Operation { Operator: "cgt" or "bgt" or "ble" } cmp)
+            return false;
+        var isPositive = (cmp.Operator == "ble" && !expected) || (cmp.Operator != "ble" && expected);
+        if (!isPositive || cmp.Right is not Constant { Data: 0 })
+            return false;
+        if (cmp.Left is not Call { Method.Name: nameof(Math.Min), Arguments.Length: 2 } minCall
+            || minCall.Method.DeclaringType != typeof(Math))
+            return false;
+        return minCall.Arguments.Any(static arg => arg is Operation
+        {
+            Operator: "sub",
+            Left: Constant { Data: int } or Call { Method.Name: "get_MaxCardsInHand" },
+            Right: Call
+            {
+                Method.Name: "get_Count",
+                Receiver: Call
+                {
+                    Method.Name: "get_Cards",
+                    Receiver: Call { Method.Name: "GetPile", Arguments: [Constant { Data: (int)PileType.Hand }, ..] },
+                },
+            },
+        });
     }
 
     private static string? DescribeCombatPileSelectionFilter(NativeRuleBody enclosingBody, Call selCall, out bool valid)
@@ -1016,7 +1055,70 @@ internal static class ItemMechanismReader
             notes.Add($"When entering a combat room, upgrades {crackerCards.BaseValue.ToString("0.########", CultureInfo.InvariantCulture)} random upgradable card(s) in owner's draw pile for the rest of combat.");
         }
 
+        // Periodic deck-addition heal (e.g., BookOfFiveRings).
+        if (type.GetMethod("AfterCardChangedPiles", DeclaredInstance) is { } changedPiles
+            && type.GetMethod("get_CardsAddedSinceLastTrigger", DeclaredInstance) is { } modGetter
+            && NativeRuleBody.Read(changedPiles) is { Incomplete: false } changedPilesBody
+            && NativeRuleBody.Read(modGetter) is { Incomplete: false } modGetterBody
+            && modGetterBody.Returns.Any(r => r.Value is Operation { Operator: "rem" })
+            && changedPilesBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CreatureCmd)
+                && s.Call.Method.Name == nameof(CreatureCmd.Heal)
+                && s.Conditions.Any(IsDeckPileCondition)
+                && s.Conditions.Any(c => ContainsMethodName(c.Value, "get_CardsAddedSinceLastTrigger")))
+            && changedPilesBody.Calls.Any(s => s.Call.Method.Name == "set_CardsAdded")
+            && relic.DynamicVars.TryGetValue("Cards", out var ringCards)
+            && relic.DynamicVars.TryGetValue("Heal", out var ringHeal))
+        {
+            var cardsCount = ringCards.BaseValue.ToString("0.########", CultureInfo.InvariantCulture);
+            var healAmt = ringHeal.BaseValue.ToString("0.########", CultureInfo.InvariantCulture);
+            notes.Add($"Triggers on every card added to owner's Deck pile (including Curses, quest cards, transforms, and clones): every {cardsCount} cards added, heals owner for {healAmt} HP.");
+        }
+
+        // Persistent pre-block pet relic with Rest Site restore option (e.g., Wuppy).
+        if (type.GetMethod("BeforeCombatStart", DeclaredInstance) is not null
+            && type.GetMethod("AfterCurrentHpChanged", DeclaredInstance) is { } hpChanged
+            && type.GetMethod("TryModifyRestSiteOptions", DeclaredInstance) is { } restOptHook
+            && type.GetMethod("SummonPet", DeclaredInstance) is { } summonPet
+            && NativeRuleBody.Read(hpChanged) is { Incomplete: false } hpChangedBody
+            && hpChangedBody.Calls.Any(s => s.Call.Method.Name == "set_CurrentHp")
+            && NativeRuleBody.Read(restOptHook) is { Incomplete: false } restOptBody
+            && restOptBody.Calls.Any(s => s.Call.Method.Name == "Add"
+                && s.Call.Arguments.Any(a => a is Call { Method: ConstructorInfo { DeclaringType.Name: "RestoreRestSiteOption" } }))
+            && NativeRuleBody.Read(summonPet) is { Incomplete: false } summonBody
+            && summonBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(ModelDb)
+                && s.Call.Method.Name == nameof(ModelDb.Monster)
+                && s.Call.Method.IsGenericMethod
+                && s.Call.Method.GetGenericArguments()[0] == typeof(MegaCrit.Sts2.Core.Models.Monsters.Wuppy))
+            && summonBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(PlayerCmd) && s.Call.Method.Name == nameof(PlayerCmd.AddPet))
+            && summonBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(PowerCmd)
+                && s.Call.Method.Name == nameof(PowerCmd.Apply)
+                && s.Call.Method.IsGenericMethod
+                && s.Call.Method.GetGenericArguments()[0] == typeof(MegaCrit.Sts2.Core.Models.Powers.WuppysLoyaltyPower)))
+        {
+            var wuppyLabel = NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Monsters.Wuppy));
+            var loyaltyLabel = NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Powers.WuppysLoyaltyPower));
+            notes.Add($"Summons {wuppyLabel} as a combat pet with {loyaltyLabel} (absorbs powered-attack damage before owner's Block; overkill continues to owner's Block, any post-Block redirection, and HP). Pet HP persists across combats (disabled at 0 HP) and adds a Rest Site option to restore pet HP.");
+        }
+
         return notes.Count > 0 ? string.Join(" ", notes) : null;
+    }
+
+    private static bool IsDeckPileCondition(Test cond)
+    {
+        var expr = cond.Value;
+        var expected = cond.Expected;
+        while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+        {
+            expr = inner;
+            expected = !expected;
+        }
+        if (expr is not Operation { Operator: "ceq" or "beq" or "bne.un" } op)
+            return false;
+        var isEqual = (op.Operator == "bne.un") ? !expected : expected;
+        if (!isEqual)
+            return false;
+        return (ContainsMethodName(op.Left, "get_Type") && op.Right is Constant { Data: (int)PileType.Deck })
+            || (ContainsMethodName(op.Right, "get_Type") && op.Left is Constant { Data: (int)PileType.Deck });
     }
 
     private static bool CallsOnlyRandomPotionFill(MethodInfo onUse)

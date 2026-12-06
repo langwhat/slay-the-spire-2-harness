@@ -69,7 +69,7 @@ internal static class NativeTestBootstrap
             {
                 "monsters", "powers", "afflictions", "cards", "relics", "potions",
                 "enchantments", "orbs", "events", "ancients", "encounters", "card_keywords",
-                "characters",
+                "characters", "acts",
             }.ToDictionary(key => key, key => new LocTable(key, key switch
             {
                 "cards" => new Dictionary<string, string>
@@ -83,6 +83,8 @@ internal static class NativeTestBootstrap
                     ["DINGY_DAGGER.title.dingy"] = "Dingy Dagger",
                     ["STRIKE_SILENT.title"] = "Strike",
                     ["STRIKE_SILENT.description"] = "Deal {Damage:diff()} damage.",
+                    ["DAGGER_SPRAY.title"] = "Dagger Spray",
+                    ["DAGGER_SPRAY.description"] = "Deal {Damage:diff()} damage to ALL enemies twice.",
                     ["REFLEX.title"] = "Reflex",
                     ["REFLEX.description"] = "Draw {Cards:diff()} cards.",
                     ["GAMMA_BLAST.title"] = "Gamma Blast",

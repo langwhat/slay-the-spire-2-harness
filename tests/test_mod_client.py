@@ -16,6 +16,7 @@ from sts2_harness.client.models import (
     CostSymbol,
     DecisionOwner,
     DetailData,
+    EnemyEntry,
     ErrorCode,
     InspectArea,
     InspectCompleted,
@@ -25,6 +26,7 @@ from sts2_harness.client.models import (
     LookupQuery,
     MapQuery,
     NativeCategory,
+    Observation,
     ReadError,
     RunState,
     StateCompleted,
@@ -523,3 +525,66 @@ def test_catalog_power_and_orb_mechanisms_decode_strictly() -> None:
         assert second.native.mechanisms[0].text == "Passive: 4, decays by 1."
 
     asyncio.run(read())
+
+
+def test_additive_public_macro_and_recent_moves_fields_decode_and_remain_backward_compatible() -> (
+    None
+):
+    # Legacy RUN and COMBAT JSON without new optional fields still decodes cleanly.
+    legacy_run = Observation.model_validate_json(RUN)
+    assert isinstance(legacy_run.state, RunState)
+    assert legacy_run.state.potion_reward_odds is None
+    assert legacy_run.state.player.next_shop_removal_cost is None
+
+    legacy_combat = Observation.model_validate_json(COMBAT)
+    assert isinstance(legacy_combat.state, CombatState)
+    assert legacy_combat.state.enemies[0].recent_moves == ()
+
+    # Forward path: new additive fields decode strictly and round-trip via to_json().
+    enriched_run_json = (
+        RUN.replace(
+            '"card_rarity_offset":-0.05',
+            '"card_rarity_offset":-0.05,"potion_reward_odds":0.4',
+        )
+        .replace(
+            '"base_orb_slots":0',
+            '"base_orb_slots":0,"next_shop_removal_cost":100',
+        )
+        .replace(
+            '"upgrades":{}',
+            '"upgrades":{},"map":{"bosses":[{"name":"Vantom","definition_id":"ENCOUNTER.VANTOM"}],'
+            '"nodes":[],"legal_destinations":["map:0:0"],'
+            '"elites_fought_this_act":["ENCOUNTER.KNIGHTS_ELITE"],'
+            '"normal_combats_this_act":2,"weak_encounters_in_act":3}',
+        )
+    )
+    enriched_run = Observation.model_validate_json(enriched_run_json)
+    assert isinstance(enriched_run.state, RunState)
+    assert enriched_run.state.potion_reward_odds == pytest.approx(0.4)
+    assert enriched_run.state.player.next_shop_removal_cost == 100
+    assert enriched_run.map is not MISSING
+    assert enriched_run.map.elites_fought_this_act == ("ENCOUNTER.KNIGHTS_ELITE",)
+    assert enriched_run.map.normal_combats_this_act == 2
+    assert enriched_run.map.weak_encounters_in_act == 3
+    assert _canonical_json(enriched_run.to_json()) == _canonical_json(enriched_run_json)
+
+    enriched_combat_json = COMBAT.replace(
+        '"intents":[{"type":"unknown"},{"type":"attack","damage_per_hit":null,"hits":2}]}]',
+        '"intents":[{"type":"unknown"},{"type":"attack","damage_per_hit":null,"hits":2}],'
+        '"recent_moves":["SOUL_BURN_MOVE","DRAIN_LIFE_MOVE"]}]',
+    ).replace(
+        '"objects":{"c1":',
+        '"objects":{"e1":{"kind":"enemy","name":"敌人","definition_id":"ENEMY.ONE",'
+        '"hp":100,"max_hp":100,"block":0,"powers":[],"intents":[],'
+        '"recent_moves":["SOUL_BURN_MOVE","DRAIN_LIFE_MOVE"]},"c1":',
+    )
+    enriched_combat = Observation.model_validate_json(enriched_combat_json)
+    assert isinstance(enriched_combat.state, CombatState)
+    assert enriched_combat.state.enemies[0].recent_moves == (
+        "SOUL_BURN_MOVE",
+        "DRAIN_LIFE_MOVE",
+    )
+    enemy_obj = enriched_combat.objects["e1"]
+    assert isinstance(enemy_obj, EnemyEntry)
+    assert enemy_obj.recent_moves == ("SOUL_BURN_MOVE", "DRAIN_LIFE_MOVE")
+    assert _canonical_json(enriched_combat.to_json()) == _canonical_json(enriched_combat_json)

@@ -539,6 +539,13 @@ internal sealed partial class NativeRuleText
             handled.Add("AfterAttack");
             lines.Add(vigorLine);
         }
+        if (ReadLatchedAttackMultiplierHooks(type, powerPrefix, out var latchedMultLine))
+        {
+            handled.Add("BeforeAttack");
+            handled.Add("ModifyDamageMultiplicative");
+            handled.Add("AfterAttack");
+            lines.Add(latchedMultLine);
+        }
         if (ReadDampenHooks(type, powerPrefix, out var dampenLines))
         {
             handled.Add("AfterApplied");
@@ -692,6 +699,104 @@ internal sealed partial class NativeRuleText
         var attackKind = fromArrow ? "powered arrow attack (ValueProp.FromArrow)" : "powered attack";
         var header = fromArrow ? "Next powered arrow attack bonus" : "Next powered attack bonus";
         line = $"{prefix}{header}: adds +stacks damage per hit (before multipliers and block){cardBonusNote} to owner's first {attackKind}, then subtracts the stacks present when that attack started after the entire attack resolves";
+        return true;
+    }
+
+    private bool ReadLatchedAttackMultiplierHooks(Type power, string prefix, out string line)
+    {
+        line = "";
+        if (FindOverride(power, "BeforeAttack") is not { } before
+            || FindOverride(power, "ModifyDamageMultiplicative") is not { } mult
+            || FindOverride(power, "AfterAttack") is not { } after
+            || Body(before) is not { Incomplete: false } beforeBody
+            || Body(mult) is not { Incomplete: false } multBody
+            || Body(after) is not { Incomplete: false } afterBody)
+            return false;
+
+        var cmdStep = beforeBody.FieldSteps.FirstOrDefault(step =>
+            InternalDataField(step.Assignment.Target)?.FieldType == typeof(AttackCommand)
+            && step.Assignment.Assigned is Input { Name: "command" });
+        if (cmdStep is null)
+            return false;
+
+        var cmdField = InternalDataField(cmdStep.Assignment.Target)!;
+        var beforeFlags = ExtractRequiredValuePropFlags(cmdStep.Conditions);
+        if (beforeFlags is null || beforeFlags.Count > 0)
+            return false;
+
+        var checksPoweredBefore = cmdStep.Conditions.Any(c =>
+            c.Expected && c.Value is Call { Method.Name: nameof(ValuePropExtensions.IsPoweredAttack) });
+        var checksAttackCardBefore = cmdStep.Conditions.Any(c =>
+            IsEquality(NormalizeCondition(c), true, out var l, out var r)
+            && ((l is Call { Method.Name: "get_Type" } && Numeric(r) == (int)CardType.Attack)
+                || (r is Call { Method.Name: "get_Type" } && Numeric(l) == (int)CardType.Attack)));
+        var checksOwnerBefore = cmdStep.Conditions.Any(c =>
+            IsEquality(NormalizeCondition(c), true, out var l, out var r)
+            && ((l is Call { Method.Name: "get_Creature", Receiver: Call { Method.Name: "get_Owner" } } && IsOwner(r))
+                || (r is Call { Method.Name: "get_Creature", Receiver: Call { Method.Name: "get_Owner" } } && IsOwner(l))));
+        if (!checksPoweredBefore || !checksAttackCardBefore || !checksOwnerBefore)
+            return false;
+
+        var nonOneReturns = multBody.Returns.Where(ret => Numeric(ret.Value) != 1m).ToArray();
+        if (nonOneReturns.Length == 0)
+            return false;
+
+        decimal? multiplier = null;
+        foreach (var ret in nonOneReturns)
+        {
+            if (Numeric(ret.Value) is not { } val || val <= 0m)
+                return false;
+            if (multiplier is not null && multiplier != val)
+                return false;
+            multiplier = val;
+
+            var multFlags = ExtractRequiredValuePropFlags(ret.Conditions);
+            if (multFlags is null || multFlags.Count > 0)
+                return false;
+            if (!ret.Conditions.Any(c => c.Expected && c.Value is Call { Method.Name: nameof(ValuePropExtensions.IsPoweredAttack) }))
+                return false;
+            var checksCardOwner = ret.Conditions.Any(c =>
+                IsEquality(NormalizeCondition(c), true, out var l, out var r)
+                && ((l is Call { Method.Name: "get_Creature", Receiver: Call { Method.Name: "get_Owner", Receiver: Input { Name: "cardSource" } } } && IsOwner(r))
+                    || (r is Call { Method.Name: "get_Creature", Receiver: Call { Method.Name: "get_Owner", Receiver: Input { Name: "cardSource" } } } && IsOwner(l))));
+            if (!checksCardOwner)
+                return false;
+            bool IsCmdField(Value? v) => v is Field f && InternalDataField(f) == cmdField;
+            var checksLatchedOrUnlatched = ret.Conditions.Any(c =>
+            {
+                var norm = NormalizeCondition(c);
+                if (!norm.Expected && IsCmdField(norm.Value))
+                    return true;
+                return IsEquality(norm, true, out var l, out var r)
+                    && ((IsCmdField(l) && r is Constant { Data: null })
+                        || (IsCmdField(r) && l is Constant { Data: null })
+                        || (l is Input { Name: "cardSource" } && r is Call { Method.Name: "get_ModelSource", Receiver: var recR } && IsCmdField(recR))
+                        || (r is Input { Name: "cardSource" } && l is Call { Method.Name: "get_ModelSource", Receiver: var recL } && IsCmdField(recL)));
+            });
+            if (!checksLatchedOrUnlatched)
+                return false;
+        }
+        if (multiplier is null)
+            return false;
+
+        bool MatchesLatchedCommandCondition(Test[] conditions) => conditions.Any(c =>
+            IsEquality(NormalizeCondition(c), true, out var l, out var r)
+            && ((l is Input { Name: "command" } && r is Field fr && InternalDataField(fr) == cmdField)
+                || (r is Input { Name: "command" } && l is Field fl && InternalDataField(fl) == cmdField)));
+
+        var clearsLatchedCommand = afterBody.FieldSteps.Any(step =>
+            InternalDataField(step.Assignment.Target) == cmdField
+            && step.Assignment.Assigned is Constant { Data: null }
+            && MatchesLatchedCommandCondition(step.Conditions));
+        var decrementsSelf = afterBody.Calls.Any(step =>
+            step.Call.Method.DeclaringType == typeof(PowerCmd)
+            && step.Call.Method.Name == nameof(PowerCmd.Decrement)
+            && step.Call.Arguments.Any(a => a is Input { Name: "this" })
+            && MatchesLatchedCommandCondition(step.Conditions));
+        if (!clearsLatchedCommand || !decrementsSelf)
+            return false;
+
+        line = $"{prefix}Next powered Attack card multiplier: multiplies damage by ×{Number(multiplier.Value)} across all hits of owner's next powered Attack card play (does not boost Skills, Orbs, or unpowered damage), then decrements stacks by 1 after that attack resolves";
         return true;
     }
 

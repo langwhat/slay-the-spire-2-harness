@@ -41,6 +41,7 @@ _cmd_call = cast(Callable[..., int], _NS["cmd_call"])
 _cmd_tools = cast(Callable[..., int], _NS["cmd_tools"])
 _cli_main = cast(Callable[[], int], _NS["main"])
 _fmt_combat_constraints = cast(Callable[..., str], _NS["_fmt_combat_constraints"])
+_fmt_enemy_line = cast(Callable[[JsonObj], str], _NS["_fmt_enemy_line"])
 
 
 def _base_run_payload(
@@ -1765,3 +1766,166 @@ def test_combat_constraints_wither_reattach_focus_and_combat_card_guidance() -> 
         segment_start=True,
     )
     assert "guides/card/biased-cognition" in rendered
+
+
+def test_sts2_cli_surfaces_macro_fields_per_node_odds_and_enemy_recent_moves() -> None:
+    # 1. Run header surfaces pot_odds & rem_cost; Map surfaces elites_left, weak/hard_pool,
+    # and compact modal unknown odds.
+    odds_no_shop: JsonObj = {
+        "monster": 0.1,
+        "elite": 0,
+        "event": 0.88,
+        "shop": 0,
+        "treasure": 0.02,
+    }
+    odds_normal: JsonObj = {
+        "monster": 0.1,
+        "elite": 0,
+        "event": 0.85,
+        "shop": 0.03,
+        "treasure": 0.02,
+    }
+    run_payload: JsonObj = {
+        "outcome": {"status": "completed"},
+        "location": {"game_instance_id": "g1", "run_id": "r1", "node_id": "n2", "owner": "run"},
+        "state": {
+            "phase": "run",
+            "control": "ready",
+            "screen": "map",
+            "card_rarity_offset": 0.05,
+            "potion_reward_odds": 0.6,
+            "progress": {
+                "act": 1,
+                "acts": 3,
+                "floor": 4,
+                "position": "map:3:0",
+                "room_type": "monster",
+                "name": "Overgrowth",
+                "definition_id": "ACT.OVERGROWTH",
+            },
+            "player": {
+                "name": "Ironclad",
+                "definition_id": "CHARACTER.IRONCLAD",
+                "hp": 68,
+                "max_hp": 80,
+                "gold": 140,
+                "potion_slot_count": 3,
+                "empty_potion_slot_count": 2,
+                "base_draw": 5,
+                "base_energy": 3,
+                "base_orb_slots": 0,
+                "next_shop_removal_cost": 100,
+            },
+            "relics": [],
+            "potions": [],
+            "actions": [],
+            "selection": None,
+            "deck": [],
+            "offers": [],
+            "event": None,
+        },
+        "map": {
+            "bosses": [{"name": "Vantom", "definition_id": "ENCOUNTER.VANTOM_BOSS"}],
+            "elite_pool": [
+                {"name": "Byrdonis", "definition_id": "ENCOUNTER.BYRDONIS_ELITE"},
+                {"name": "Phrog Parasite", "definition_id": "ENCOUNTER.PHROG_ELITE"},
+                {"name": "Skulking Colony", "definition_id": "ENCOUNTER.SKULKING_ELITE"},
+            ],
+            "elites_fought_this_act": ["ENCOUNTER.BYRDONIS_ELITE"],
+            "normal_combats_this_act": 2,
+            "weak_encounters_in_act": 3,
+            "legal_destinations": ["map:4:0", "map:4:1"],
+            "nodes": [
+                {
+                    "position": "map:4:0",
+                    "room_type": "unknown",
+                    "children": ["map:5:0"],
+                    "odds": odds_no_shop,
+                },
+                {
+                    "position": "map:4:1",
+                    "room_type": "unknown",
+                    "children": ["map:5:1"],
+                    "odds": odds_normal,
+                },
+                {
+                    "position": "map:6:1",
+                    "room_type": "unknown",
+                    "children": ["map:7:1"],
+                    "odds": odds_normal,
+                },
+                {"position": "map:5:0", "room_type": "shop", "children": []},
+                {"position": "map:5:1", "room_type": "monster", "children": ["map:6:1"]},
+                {"position": "map:7:1", "room_type": "boss", "children": []},
+            ],
+        },
+        "objects": {},
+        "descriptions": {},
+        "modifier_descriptions": {},
+        "generated": {},
+        "mechanisms": [],
+        "upgrades": {},
+        "run_rules": {"ascension": 9, "rules": []},
+    }
+    expected_elites_left = (
+        "elites_left=[Phrog Parasite(ENCOUNTER.PHROG_ELITE), "
+        "Skulking Colony(ENCOUNTER.SKULKING_ELITE)]"
+    )
+    cache: JsonObj = {}
+    rendered_run = _render_reply(run_payload, cache, tool_name="state", full=True)
+    assert "pot_odds=60%" in rendered_run
+    assert "rem_cost=100g" in rendered_run
+    assert expected_elites_left in rendered_run
+    assert "weak=2/3" in rendered_run
+    # Modal unknown odds appear once in Map header; only exception node map:4:0 gets inline odds.
+    assert "unknown_odds={mon:0.1,elite:0,event:0.85,shop:0.03,treas:0.02}" in rendered_run
+    assert (
+        "map:4:0:unknown{mon:0.1,elite:0,event:0.88,shop:0,treas:0.02}->[map:5:0]"
+        in rendered_run
+    )
+    assert "map:4:1:unknown->[map:5:1]" in rendered_run
+
+    # After 3rd normal combat (unchanged topology), MAP summary flips from weak=2/3 to hard_pool.
+    run_payload_hard = json.loads(json.dumps(run_payload))
+    run_payload_hard["map"]["normal_combats_this_act"] = 3
+    rendered_hard = _render_reply(run_payload_hard, cache, tool_name="state", full=False)
+    assert "MAP: unchanged topology;" in rendered_hard
+    assert "hard_pool" in rendered_hard
+    assert expected_elites_left in rendered_hard
+
+    # 2. Combat enemy line surfaces prev=[...] capped to last 3 IDs and omits it when empty.
+    enemy_with_prev = _fmt_enemy_line(
+        {
+            "ref": "enemy_0",
+            "name": "Soul Nexus",
+            "definition_id": "MONSTER.SOUL_NEXUS",
+            "hp": 254,
+            "max_hp": 254,
+            "block": 0,
+            "next_move_id": "MAELSTROM_MOVE",
+            "recent_moves": ["OLD_MOVE", "SOUL_BURN_MOVE", "DRAIN_LIFE_MOVE", "SOUL_BURN_MOVE"],
+            "intents": [{"type": "attack", "damage_per_hit": 7, "hits": 4}],
+            "powers": [],
+        }
+    )
+    assert (
+        "next_move=MAELSTROM_MOVE prev=[SOUL_BURN_MOVE,DRAIN_LIFE_MOVE,SOUL_BURN_MOVE]"
+        in enemy_with_prev
+    )
+    assert "OLD_MOVE" not in enemy_with_prev
+
+    enemy_no_prev = _fmt_enemy_line(
+        {
+            "ref": "enemy_0",
+            "name": "Soul Nexus",
+            "definition_id": "MONSTER.SOUL_NEXUS",
+            "hp": 254,
+            "max_hp": 254,
+            "block": 0,
+            "next_move_id": "SOUL_BURN_MOVE",
+            "recent_moves": [],
+            "intents": [{"type": "attack", "damage_per_hit": 31, "hits": 1}],
+            "powers": [],
+        }
+    )
+    assert "prev=" not in enemy_no_prev

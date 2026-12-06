@@ -258,7 +258,10 @@ public sealed record RunPlayer(
     int EmptyPotionSlotCount,
     int BaseDraw,
     int BaseEnergy,
-    int BaseOrbSlots) : IObservedPlayer;
+    int BaseOrbSlots) : IObservedPlayer
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? NextShopRemovalCost { get; init; }
+}
 
 public sealed record EnemyView(
     string Ref,
@@ -272,6 +275,7 @@ public sealed record EnemyView(
     ImmutableArray<PublicIntent> Intents)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? NextMoveId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<string>? RecentMoves { get; init; }
 }
 
 public sealed record AllyView(
@@ -392,6 +396,7 @@ public sealed record RunStateView(
 {
     public EventView? Event { get; init; }
     public required float CardRarityOffset { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public float? PotionRewardOdds { get; init; }
     public int? BattleTurns { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<NamedDefinition>? BattleCardsPlayed { get; init; }
 }
@@ -617,6 +622,7 @@ public sealed record EnemyEntry(
     ImmutableArray<PublicIntent> Intents) : ObservedObject
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? NextMoveId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<string>? RecentMoves { get; init; }
 }
 
 public sealed record AllyEntry(
@@ -686,6 +692,9 @@ public sealed record PublicMap(
 {
     public ImmutableArray<string>? LegalDestinations { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<NamedDefinition>? ElitePool { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<string>? ElitesFoughtThisAct { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? NormalCombatsThisAct { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? WeakEncountersInAct { get; init; }
 }
 
 public sealed record NativeObservation(

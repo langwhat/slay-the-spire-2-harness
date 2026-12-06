@@ -633,10 +633,13 @@ def _fmt_enemy_line(en: JsonObj) -> str:
     ep_s = f" powers=[{epow}]" if epow else ""
     nm = en.get("next_move_id")
     nm_s = f" next_move={nm}" if isinstance(nm, str) and nm else ""
+    recent = [m for m in _as_list(en.get("recent_moves")) if isinstance(m, str) and m][-3:]
+    prev_s = f" prev=[{','.join(recent)}]" if recent else ""
     hp_s = _fmt_hp(en)
     return (
         f"  {en.get('ref')} | {en.get('name')} ({en.get('definition_id')}) "
-        f"HP={hp_s} blk={en.get('block')}{nm_s} intent=[{_fmt_intents(en.get('intents'))}]{ep_s}"
+        f"HP={hp_s} blk={en.get('block')}{nm_s}{prev_s} "
+        f"intent=[{_fmt_intents(en.get('intents'))}]{ep_s}"
     )
 
 
@@ -1141,21 +1144,70 @@ def _map_nodes_without_odds(m: JsonObj) -> list[JsonObj]:
     return out
 
 
-def _map_odds_summary(m: JsonObj) -> str:
-    nodes = [_as_dict(raw) for raw in _as_list(m.get("nodes"))]
+def _split_modal_odds(nodes: list[JsonObj]) -> tuple[str, list[tuple[str, str]]]:
     per_node: list[tuple[str, str]] = []
-    unique_odds: set[str] = set()
+    counts: dict[str, int] = {}
     for n in nodes:
         odds = _as_dict(n.get("odds"))
         if odds:
             formatted = _fmt_odds(odds)
-            unique_odds.add(formatted)
+            counts[formatted] = counts.get(formatted, 0) + 1
             per_node.append((_str(n.get("position")), formatted))
-    if not unique_odds:
+    if not counts:
+        return "", []
+    if len(counts) == 1:
+        return next(iter(counts)), []
+    modal_odds, modal_count = max(counts.items(), key=lambda kv: kv[1])
+    if modal_count >= 2:
+        exceptions = [(pos, o) for pos, o in per_node if o != modal_odds]
+        return modal_odds, exceptions
+    return "", per_node
+
+
+def _map_odds_summary(m: JsonObj) -> str:
+    nodes = [_as_dict(raw) for raw in _as_list(m.get("nodes"))]
+    modal_odds, exceptions = _split_modal_odds(nodes)
+    if not modal_odds and not exceptions:
         return ""
-    if len(unique_odds) == 1:
-        return next(iter(unique_odds))
-    return ", ".join(f"{pos}:{odds}" for pos, odds in per_node)
+    if modal_odds and not exceptions:
+        return modal_odds
+    if modal_odds:
+        exc_s = ", ".join(f"{pos}:{odds}" for pos, odds in exceptions)
+        return f"{modal_odds} (except {exc_s})"
+    return ", ".join(f"{pos}:{odds}" for pos, odds in exceptions)
+
+
+def _fmt_map_pool_summary(m: JsonObj) -> str:
+    parts: list[str] = []
+    elites_fought_list = _as_list(m.get("elites_fought_this_act"))
+    elite_pool_raw = _as_list(m.get("elite_pool"))
+    if elites_fought_list and elite_pool_raw:
+        fought_ids = [_str(x) for x in elites_fought_list if x]
+        if fought_ids:
+            pool_dicts = [_as_dict(e) for e in elite_pool_raw]
+            cycle_start = (len(fought_ids) // len(pool_dicts)) * len(pool_dicts)
+            fought_in_cycle = set(fought_ids[cycle_start:])
+            remaining = [
+                e for e in pool_dicts if _str(e.get("definition_id")) not in fought_in_cycle
+            ]
+            if not remaining:
+                remaining = pool_dicts
+            rem_labels = [
+                f"{e.get('name')}({e.get('definition_id')})"
+                if e.get("name") and e.get("definition_id")
+                else _str(e.get("definition_id") or e.get("name"))
+                for e in remaining
+            ]
+            parts.append(f"elites_left=[{', '.join(rem_labels)}]")
+
+    normal_combats = _opt_int(m.get("normal_combats_this_act"))
+    weak_total = _opt_int(m.get("weak_encounters_in_act"))
+    if normal_combats is not None and weak_total is not None and weak_total > 0:
+        if normal_combats < weak_total:
+            parts.append(f"weak={normal_combats}/{weak_total}")
+        else:
+            parts.append("hard_pool")
+    return " ".join(parts)
 
 
 def _fmt_map(
@@ -1175,13 +1227,15 @@ def _fmt_map(
         for e in _as_list(m.get("elite_pool"))
     ]
     elite_s = f" elite_pool=[{', '.join(elites)}]" if elites else ""
+    pool_s = _fmt_map_pool_summary(m)
+    pool_hdr = f" {pool_s}" if pool_s else ""
     nodes = [_as_dict(raw) for raw in _as_list(m.get("nodes"))]
-    unique_odds = {_fmt_odds(_as_dict(n.get("odds"))) for n in nodes if _as_dict(n.get("odds"))}
-    shared_odds = next(iter(unique_odds)) if len(unique_odds) == 1 else ""
+    shared_odds, _ = _split_modal_odds(nodes)
     odds_hdr = f" unknown_odds={shared_odds}" if shared_odds else ""
     legal_s = json.dumps(m.get("legal_destinations"), ensure_ascii=False)
     lines.append(
-        f"Map: bosses=[{', '.join(bosses)}]{elite_s}{odds_hdr} legal_destinations={legal_s}"
+        f"Map: bosses=[{', '.join(bosses)}]{elite_s}{pool_hdr}{odds_hdr} "
+        f"legal_destinations={legal_s}"
     )
     lines.extend(_fmt_map_branches(m))
     if include_nodes and nodes:
@@ -1227,7 +1281,8 @@ def _fmt_map(
             rt = _str(n.get("room_type"))
             ch = ",".join(_str(c) for c in _as_list(n.get("children")))
             odds = _as_dict(n.get("odds"))
-            odds_s = _fmt_odds(odds) if odds and not shared_odds else ""
+            formatted_odds = _fmt_odds(odds) if odds else ""
+            odds_s = formatted_odds if formatted_odds and formatted_odds != shared_odds else ""
             node_strs.append(f"{pos}:{rt}{odds_s}->[{ch}]")
         lines.append("  nodes: " + " | ".join(node_strs))
     return lines
@@ -2938,6 +2993,12 @@ def render_reply(
         hdr.append(f"result={state.get('result')}")
     if state.get("card_rarity_offset") is not None:
         hdr.append(f"rarity_offset={state.get('card_rarity_offset')}")
+    pot_odds_raw = state.get("potion_reward_odds")
+    if isinstance(pot_odds_raw, (int, float)) and not isinstance(pot_odds_raw, bool):
+        hdr.append(f"pot_odds={round(pot_odds_raw * 100)}%")
+    rem_cost = _opt_int(_as_dict(state.get("player")).get("next_shop_removal_cost"))
+    if phase == "run" and rem_cost is not None:
+        hdr.append(f"rem_cost={rem_cost}g")
     if is_paused_rejection and control == "ready":
         hdr.append("paused=true")
     lines.append("STATE: " + " ".join(hdr))
@@ -3688,7 +3749,9 @@ def render_reply(
             last_map_odds = cur_map_odds
         else:
             legal_s = json.dumps(map_obj.get("legal_destinations"), ensure_ascii=False)
-            lines.append(f"MAP: unchanged topology; legal_destinations={legal_s}")
+            pool_s = _fmt_map_pool_summary(map_obj)
+            pool_hdr = f" {pool_s};" if pool_s else ""
+            lines.append(f"MAP: unchanged topology;{pool_hdr} legal_destinations={legal_s}")
             if cur_map_odds and cur_map_odds != last_map_odds:
                 lines.append(f"  unknown_odds={cur_map_odds}")
                 last_map_odds = cur_map_odds

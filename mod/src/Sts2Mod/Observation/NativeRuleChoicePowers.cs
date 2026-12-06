@@ -180,7 +180,16 @@ internal sealed partial class NativeRuleText
         var addsStacks = !setsZero && activeStores.All(s =>
             s!.Assigned is Call { Method.Name: "op_Addition", Arguments: [Input { Name: "originalCost" }, var delta] }
             && IsStackAmount(delta));
-        if (!setsZero && !addsStacks)
+        var subtractsStacksFloored = !setsZero && !addsStacks
+            && activeStores.Any(s => Numeric(s!.Assigned) == 0m)
+            && activeStores.Any(s =>
+                s!.Assigned is Call { Method.Name: "op_Subtraction", Arguments: [Input { Name: "originalCost" }, var delta] }
+                && IsStackAmount(delta))
+            && activeStores.All(s =>
+                Numeric(s!.Assigned) == 0m
+                || (s!.Assigned is Call { Method.Name: "op_Subtraction", Arguments: [Input { Name: "originalCost" }, var delta2] }
+                    && IsStackAmount(delta2)));
+        if (!setsZero && !addsStacks && !subtractsStacksFloored)
             return null;
 
         CardType? filteredType = null;
@@ -188,6 +197,9 @@ internal sealed partial class NativeRuleText
         Type? requiredAffliction = null;
         var allowedPiles = new List<PileType>();
         var excludedPilesPerPath = new List<(PileType? PositivePile, List<PileType> ExcludedPiles)>();
+        var requiresPositiveCost = false;
+        var sawClampedZeroPath = false;
+        var sawUnclampedSubtractPath = false;
         var firstPath = true;
 
         var reachablePaths = 0;
@@ -197,12 +209,19 @@ internal sealed partial class NativeRuleText
             if (IsUnreachableNullablePath(ret.Conditions))
                 continue;
 
+            var pathStore = allModifiedCostStores.LastOrDefault(s => ConditionsImply(ret.Conditions, s.Conditions));
+            if (pathStore is null)
+                return null;
+            var pathStoresZero = Numeric(pathStore.Assigned) == 0m;
+
             var hasOwnerCheck = false;
             CardType? pathType = null;
             var pathKeywords = new List<CardKeyword>();
             Type? pathAffliction = null;
             PileType? pathPile = null;
             var pathExcludedPiles = new List<PileType>();
+            var pathRequiresPositiveCost = false;
+            bool? pathClampUnderflow = null;
 
             foreach (var rawCond in ret.Conditions)
             {
@@ -289,12 +308,37 @@ internal sealed partial class NativeRuleText
                     pathExcludedPiles.Add(pileVal);
                     continue;
                 }
+                // Positive originalCost check: !(originalCost <= 0m) or originalCost > 0m
+                if ((!condExpected && condExpr is Call { Method.Name: "op_LessThanOrEqual", Arguments: [Input { Name: "originalCost" }, var zeroR] } && Numeric(zeroR) == 0m)
+                    || (condExpected && condExpr is Call { Method.Name: "op_GreaterThan", Arguments: [Input { Name: "originalCost" }, var zeroGt] } && Numeric(zeroGt) == 0m))
+                {
+                    pathRequiresPositiveCost = true;
+                    continue;
+                }
+                // Floor-at-zero clamp condition: (originalCost - stacks) < 0m must hold iff store is 0m.
+                if (subtractsStacksFloored
+                    && condExpr is Call { Method.Name: "op_LessThan", Arguments: [Call { Method.Name: "op_Subtraction", Arguments: [Input { Name: "originalCost" }, var clampDelta] }, var clampZero] }
+                    && IsStackAmount(clampDelta)
+                    && Numeric(clampZero) == 0m)
+                {
+                    pathClampUnderflow = condExpected;
+                    continue;
+                }
                 // Fail closed on any unrecognized condition (e.g., turn counters on VoidFormPower or EnsemblePower).
                 return null;
             }
 
             if (!hasOwnerCheck)
                 return null;
+            if (subtractsStacksFloored)
+            {
+                if (pathClampUnderflow is not { } underflow || underflow != pathStoresZero)
+                    return null;
+                if (pathStoresZero)
+                    sawClampedZeroPath = true;
+                else
+                    sawUnclampedSubtractPath = true;
+            }
 
             pathKeywords.Sort();
             reachablePaths++;
@@ -303,9 +347,13 @@ internal sealed partial class NativeRuleText
                 filteredType = pathType;
                 requiredKeywords.AddRange(pathKeywords);
                 requiredAffliction = pathAffliction;
+                requiresPositiveCost = pathRequiresPositiveCost;
                 firstPath = false;
             }
-            else if (filteredType != pathType || !requiredKeywords.SequenceEqual(pathKeywords) || requiredAffliction != pathAffliction)
+            else if (filteredType != pathType
+                || !requiredKeywords.SequenceEqual(pathKeywords)
+                || requiredAffliction != pathAffliction
+                || requiresPositiveCost != pathRequiresPositiveCost)
             {
                 return null;
             }
@@ -315,7 +363,9 @@ internal sealed partial class NativeRuleText
                 allowedPiles.Add(ptVal);
         }
 
-        if (reachablePaths == 0 || (reachablePaths > 1 && allowedPiles.Count == 0))
+        if (subtractsStacksFloored && (!sawClampedZeroPath || !sawUnclampedSubtractPath))
+            return null;
+        if (reachablePaths == 0 || (reachablePaths > 1 && allowedPiles.Count == 0 && !(subtractsStacksFloored && reachablePaths == 2)))
             return null;
         if (allowedPiles.Count > 0 && excludedPilesPerPath.Any(p => p.PositivePile is null))
             return null;
@@ -339,13 +389,17 @@ internal sealed partial class NativeRuleText
         subjectParts.Add("cards");
         if (requiredAffliction is not null)
             subjectParts.Add($"afflicted with {ModelLabel(requiredAffliction)}");
+        if (requiresPositiveCost)
+            subjectParts.Add("with positive Energy cost");
         if (allowedPiles.Count > 0)
             subjectParts.Add($"in {string.Join(" or ", allowedPiles.Select(p => p.ToString()))}");
         var subject = string.Join(" ", subjectParts);
         var timingTag = hook.Name == "TryModifyEnergyCostInCombatLate" ? "In-combat Energy cost (late)" : "In-combat Energy cost";
-        return setsZero
-            ? $"{timingTag}: {subject} cost 0 Energy (Energy X-cost cards ignore cost modifiers and still spend all remaining Energy when paying resources)"
-            : $"{timingTag}: {subject} cost +stacks Energy (Energy X-cost cards ignore cost modifiers and spend all remaining Energy when paying resources)";
+        if (setsZero)
+            return $"{timingTag}: {subject} cost 0 Energy (Energy X-cost cards ignore cost modifiers and still spend all remaining Energy when paying resources)";
+        if (subtractsStacksFloored)
+            return $"{timingTag}: {subject} cost -stacks Energy (minimum 0; Energy X-cost cards ignore cost modifiers and still spend all remaining Energy when paying resources)";
+        return $"{timingTag}: {subject} cost +stacks Energy (Energy X-cost cards ignore cost modifiers and spend all remaining Energy when paying resources)";
     }
 
     private static bool IsUnreachableNullablePath(Test[] conditions)
