@@ -45,6 +45,7 @@ class RunObservation(SemanticValue):
     encounter: dict[str, JsonValue] | None | MISSING = MISSING
     mechanisms: tuple[dict[str, JsonValue], ...] | MISSING = MISSING
     generated: tuple[dict[str, JsonValue], ...] | MISSING = MISSING
+    deck_upgrades: tuple[dict[str, JsonValue], ...] | MISSING = MISSING
     result: str | None | MISSING = MISSING
     last_observed_turn: int | None | MISSING = MISSING
     choice: dict[str, JsonValue] | MISSING = MISSING

@@ -378,18 +378,25 @@ class Context:
         definitions: dict[str, dict[str, JsonValue]] = {}
         sections: dict[str, JsonValue] = {}
         generated: set[str] = set()
+        deck_upgrades: set[str] = set()
         mechanisms: set[tuple[str, str, str | None, str | None]] = set()
 
         def apply(observation: dict[str, JsonValue]) -> None:
             if observation.get("baseline") is True:
                 sections.clear()
                 generated.clear()
+                deck_upgrades.clear()
                 mechanisms.clear()
             generated_entries = observation.get("generated", [])
             assert isinstance(generated_entries, list)
             for entry in generated_entries:
                 assert isinstance(entry, dict)
                 generated.add(generated_key(entry))
+            upgrade_entries = observation.get("deck_upgrades", [])
+            assert isinstance(upgrade_entries, list)
+            for entry in upgrade_entries:
+                assert isinstance(entry, dict)
+                deck_upgrades.add(generated_key(entry))
             rules = observation.get("mechanisms", [])
             assert isinstance(rules, list)
             for rule in rules:
@@ -401,7 +408,7 @@ class Context:
                 assert isinstance(entry, dict) and isinstance(entry["id"], str)
                 definitions[entry["id"]] = entry
             for name, value in observation.items():
-                if name not in ("baseline", "defs", "generated", "mechanisms"):
+                if name not in ("baseline", "defs", "generated", "deck_upgrades", "mechanisms"):
                     if value is None:
                         sections.pop(name, None)
                     else:
@@ -441,6 +448,7 @@ class Context:
         self._delivery.definitions = definitions
         self._delivery.delivered_defs = set(definitions)
         self._delivery.delivered_generated = generated
+        self._delivery.delivered_deck_upgrades = deck_upgrades
         self._delivery.delivered_mechanisms = mechanisms
         self._delivery.sections = self._delivery.sections if has_retained_observation else sections
         self._history = list(candidate)

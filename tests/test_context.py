@@ -840,7 +840,7 @@ def test_safe_projection_gates_deck_upgrades_splits_map_stretches_and_keeps_lega
         '{"position":"map:1:0","room_type":"boss","children":[]}],'
         '"legal_destinations":["map:1:0"]}'
     )
-    upgrade = native.UpgradeNotUpgradable(status=native.UpgradeStatus.NOT_UPGRADABLE)
+    upgrade = native.UpgradeUnavailable(status=native.UpgradeStatus.UNAVAILABLE)
     map_obs = run_obs.model_copy(
         update={
             "state": run_obs.state.model_copy(
@@ -863,18 +863,32 @@ def test_safe_projection_gates_deck_upgrades_splits_map_stretches_and_keeps_lega
     map_view = json.loads(r_ctx.model_input()[-1].text)["observation"]
     assert map_view["deck"][0]["text"] == "造成3点伤害。"
     assert "upgrade" not in map_view["deck"][0]
+    assert "deck_upgrades" not in map_view
     assert "map_stretches" in map_view
     assert "stretches" not in map_view["map"]
 
-    for screen in (native.RunScreen.REST, native.RunScreen.EVENT):
-        next_obs = map_obs.model_copy(
-            update={"state": map_obs.state.model_copy(update={"screen": screen})}
-        )
-        r_ctx.append_task(RunActInput(), next_obs)
-        view = json.loads(r_ctx.model_input()[-1].text)["observation"]
-        assert "map_stretches" not in view
-        if screen is native.RunScreen.REST:
-            assert view["deck"][0]["upgrade"]["status"] == "not_upgradable"
+    # Entering REST delivers deck_upgrades once without re-emitting unchanged deck.
+    rest_obs = map_obs.model_copy(
+        update={"state": map_obs.state.model_copy(update={"screen": native.RunScreen.REST})}
+    )
+    r_ctx.append_task(RunActInput(), rest_obs)
+    rest1_view = json.loads(r_ctx.model_input()[-1].text)["observation"]
+    assert "deck" not in rest1_view
+    assert "map_stretches" not in rest1_view
+    assert rest1_view["deck_upgrades"] == [
+        {"id": "CARD.ONE", "name": "牌", "upgrade": {"status": "unavailable"}}
+    ]
+
+    # Leaving REST to MAP and entering a second REST re-emits neither deck nor deck_upgrades.
+    r_ctx.append_task(RunActInput(), map_obs)
+    back_to_map = json.loads(r_ctx.model_input()[-1].text)["observation"]
+    assert "deck" not in back_to_map
+    assert "deck_upgrades" not in back_to_map
+
+    r_ctx.append_task(RunActInput(), rest_obs)
+    rest2_view = json.loads(r_ctx.model_input()[-1].text)["observation"]
+    assert "deck" not in rest2_view
+    assert "deck_upgrades" not in rest2_view
 
     # 2. Legacy state-format.md without '## Combat fields' stays compatible.
     class LegacyPrompts:

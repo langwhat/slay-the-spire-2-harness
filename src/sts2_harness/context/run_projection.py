@@ -188,7 +188,7 @@ def definition_references(value: JsonValue) -> set[str]:
     if isinstance(identity, str) and "name" in value:
         references.add(identity)
     for name, child in value.items():
-        if name not in ("defs", "generated"):
+        if name not in ("defs", "generated", "deck_upgrades"):
             references.update(definition_references(child))
     return references
 
@@ -207,6 +207,9 @@ class RunDelivery:
 
     generated_entries: list[JsonValue] = field(default_factory=lambda: list[JsonValue]())
     delivered_generated: set[str] = field(default_factory=lambda: set[str]())
+
+    deck_upgrade_entries: list[JsonValue] = field(default_factory=lambda: list[JsonValue]())
+    delivered_deck_upgrades: set[str] = field(default_factory=lambda: set[str]())
 
     mechanisms: list[JsonValue] = field(default_factory=lambda: list[JsonValue]())
     delivered_mechanisms: set[tuple[str, str, str | None, str | None]] = field(
@@ -231,6 +234,7 @@ class RunDelivery:
             "defs": [_slim(value) for value in definitions],
             **self.sections,
             **({"generated": self.generated_entries} if self.generated_entries else {}),
+            **({"deck_upgrades": self.deck_upgrade_entries} if self.deck_upgrade_entries else {}),
             **({"mechanisms": self.mechanisms} if self.mechanisms else {}),
         }
 
@@ -377,11 +381,7 @@ class RunDelivery:
             modifier_text = observation.modifier_descriptions.get(ref)
             if modifier_text is not None:
                 row["modifier_text"] = _json(modifier_text)
-            show_upgrade = actionable or (
-                isinstance(state, native.RunState)
-                and state.screen in (native.RunScreen.REST, native.RunScreen.EVENT)
-            )
-            if ref in observation.upgrades and show_upgrade:
+            if ref in observation.upgrades and actionable:
                 row["upgrade"] = upgrade_changes(
                     obj, observation.descriptions.get(ref), observation.upgrades[ref]
                 )
@@ -693,6 +693,36 @@ class RunDelivery:
             body for key, body in generated.items() if key not in self.delivered_generated
         ]
         self.delivered_generated.update(generated)
+        deck_upgrades: dict[str, dict[str, JsonValue]] = {}
+        if (
+            self.role is native.DecisionOwner.RUN
+            and not self.focused_deck
+            and isinstance(state, native.RunState)
+            and state.screen in (native.RunScreen.REST, native.RunScreen.EVENT)
+        ):
+            for ref in state.deck:
+                preview = observation.upgrades.get(ref)
+                obj = observation.objects.get(ref)
+                if (
+                    preview is None
+                    or preview.status is native.UpgradeStatus.NOT_UPGRADABLE
+                    or not isinstance(obj, native.CardEntry)
+                ):
+                    continue
+                card_key = _key(obj)
+                raw_upgrade: dict[str, JsonValue] = {
+                    **({"id": card_key} if card_key is not None else {}),
+                    "name": obj.name,
+                    "upgrade": upgrade_changes(obj, observation.descriptions.get(ref), preview),
+                }
+                slim_upgrade = _slim(raw_upgrade)
+                assert isinstance(slim_upgrade, dict)
+                deck_upgrades.setdefault(generated_key(slim_upgrade), slim_upgrade)
+        self.deck_upgrade_entries = list(deck_upgrades.values())
+        deck_upgrade_additions: list[JsonValue] = [
+            body for key, body in deck_upgrades.items() if key not in self.delivered_deck_upgrades
+        ]
+        self.delivered_deck_upgrades.update(deck_upgrades)
         covered_power_ids: set[str] = {
             identity
             for kind, identity, text, completeness in self.delivered_mechanisms
@@ -789,6 +819,8 @@ class RunDelivery:
             changed["defs"] = [_slim(value) for value in additions]
         if generated_additions:
             changed["generated"] = generated_additions
+        if deck_upgrade_additions:
+            changed["deck_upgrades"] = deck_upgrade_additions
         if mechanism_additions:
             changed["mechanisms"] = [_slim(value) for value in mechanism_additions]
         if baseline:
