@@ -910,6 +910,7 @@ def _fmt_combat_constraints(
         parts.append(f"BOSSES_LEFT={bosses_left}(NO_HEAL_BETWEEN_BOSSES)")
 
     hand_refs = [_str(r) for r in _as_list(_as_dict(state.get("piles")).get("hand"))]
+    piles_dict = _as_dict(state.get("piles"))
     relic_dids = {
         _str(_as_dict(objects.get(_str(r))).get("definition_id"))
         for r in _as_list(state.get("relics"))
@@ -919,15 +920,9 @@ def _fmt_combat_constraints(
         for r in _as_list(state.get("potions"))
     }
     player_powers = [_as_dict(raw_p) for raw_p in _as_list(player.get("powers"))]
+    cur_turn = _opt_int(state.get("turn")) or 1
+    # Native Hook.ModifyHandDraw iterates Powers before Relics (CombatState.IterateHookListeners).
     base_next_draw = 5
-    if "RELIC.FIDDLE" in relic_dids:
-        base_next_draw += 2
-    if "RELIC.SNECKO_EYE" in relic_dids:
-        base_next_draw += 2
-    if "RELIC.PAELS_BLOOD" in relic_dids:
-        base_next_draw += 1
-    if "RELIC.BIG_MUSHROOM" in relic_dids:
-        base_next_draw -= 2
     has_retain_hand_power = False
     sandpit_amt: int | None = None
     for p in player_powers:
@@ -939,24 +934,48 @@ def _fmt_combat_constraints(
             "POWER.DEMESNE_POWER",
             "POWER.MACHINE_LEARNING_POWER",
             "POWER.DRAW_CARDS_NEXT_TURN_POWER",
+            "POWER.ENNUI_POWER",
         ):
             base_next_draw += pamt
         elif pdid == "POWER.CLARITY_POWER" and pamt > 0:
             base_next_draw += 1
         elif pdid == "POWER.MIND_ROT_POWER":
-            base_next_draw -= pamt
+            base_next_draw = max(0, base_next_draw - pamt)
         elif pdid == "POWER.RETAIN_HAND_POWER" and pamt > 0:
             has_retain_hand_power = True
         elif pdid == "POWER.SANDPIT_POWER" and pamt > 0:
             sandpit_amt = pamt
     base_next_draw = max(0, base_next_draw)
+    if "RELIC.FIDDLE" in relic_dids:
+        base_next_draw += 2
+    if "RELIC.SNECKO_EYE" in relic_dids:
+        base_next_draw += 2
+    if "RELIC.PAELS_BLOOD" in relic_dids:
+        base_next_draw += 1
+    if "RELIC.RING_OF_THE_DRAKE" in relic_dids and cur_turn in (1, 2):
+        base_next_draw += 2
     has_retain_pot = "POTION.STABLE_SERUM" in potion_dids
+    has_pyramid = "RELIC.RUNIC_PYRAMID" in relic_dids
+    non_ethereal_hand = sum(
+        1
+        for r in hand_refs
+        if "ethereal" not in {
+            _str(k).lower() for k in _as_list(_as_dict(objects.get(r)).get("keywords"))
+        }
+    )
+    drawable_pool = len(_as_list(piles_dict.get("draw"))) + len(_as_list(piles_dict.get("discard")))
+    effective_next_draw = (
+        min(base_next_draw, drawable_pool) if drawable_pool > 0 else base_next_draw
+    )
     if len(hand_refs) >= 8:
         parts.append(f"HAND={len(hand_refs)}/10")
-    if (has_retain_pot or has_retain_hand_power) and (len(hand_refs) + base_next_draw > 10):
-        retain_max = max(0, 10 - base_next_draw)
+    if (has_retain_pot or has_retain_hand_power or has_pyramid) and (
+        non_ethereal_hand + effective_next_draw > 10
+    ):
+        retain_max = max(0, 10 - effective_next_draw)
         parts.append(
-            f"HAND_CAP(hand={len(hand_refs)}/10,next_draw={base_next_draw},retain_max={retain_max})"
+            f"HAND_CAP(hand={non_ethereal_hand}/10,next_draw={effective_next_draw},"
+            f"retain_max={retain_max})"
         )
 
     facing = _str(player.get("facing")).strip()
@@ -1012,6 +1031,8 @@ def _fmt_combat_constraints(
                 wither_at_one = True
             elif pdid == "POWER.REATTACH_POWER" and en_hp is not None:
                 reattach_hps.append(en_hp)
+            elif pdid == "POWER.SANDPIT_POWER" and pamt is not None and pamt > 0:
+                sandpit_amt = pamt if sandpit_amt is None else min(sandpit_amt, pamt)
     if wither_at_one:
         tag = (
             "WITHER_NEXT_PLAY(BOMBARDMENT_AUTO_PLAY)"
@@ -1022,7 +1043,6 @@ def _fmt_combat_constraints(
     for dref, dehp in dampen_threats:
         parts.append(f"DAMPEN_NEXT({dref},EHP={dehp})")
     if sandpit_amt is not None:
-        piles_dict = _as_dict(state.get("piles"))
         esc_hand = sum(
             1
             for r in hand_refs
@@ -1311,12 +1331,16 @@ def _fmt_pre_boss_hp_math(
         _str(_as_dict(objects.get(_str(r))).get("definition_id"))
         for r in _as_list(state.get("relics"))
     }
+    if "RELIC.NIGHT_TERRORS" in relic_dids:
+        return ""
     rest_heal = int(max_hp * 0.30) + (15 if "RELIC.REGAL_PILLOW" in relic_dids else 0)
-    cushion = max(0, (cur_hp + rest_heal) - max_hp)
-    hp_at_zero = min(max_hp, cur_hp + rest_heal)
+    post_max = max_hp + (5 if "RELIC.STONE_HUMIDIFIER" in relic_dids else 0)
+    post_heal = rest_heal + (5 if "RELIC.STONE_HUMIDIFIER" in relic_dids else 0)
+    cushion = max(0, (cur_hp + post_heal) - post_max)
+    hp_at_zero = min(post_max, cur_hp + post_heal)
     return (
-        f"  PRE_BOSS_HP_MATH: cur={cur_hp}/{max_hp} rest=+{rest_heal} "
-        f"(0-dmg_F48={hp_at_zero}/{max_hp}, dmg_above_{cushion}_cuts_boss_HP_1for1)"
+        f"  PRE_BOSS_HP_MATH: cur={cur_hp}/{max_hp} rest=+{post_heal} "
+        f"(0-dmg_F48={hp_at_zero}/{post_max}, dmg_above_{cushion}_cuts_boss_HP_1for1)"
     )
 
 

@@ -1944,9 +1944,7 @@ def test_factual_combat_constraints_hand_cap_sandpit_and_dampen_ehp() -> None:
         "definition_id": "POTION.STABLE_SERUM",
         "name": "Stable Serum",
     }
-    cast(JsonObj, st["player"])["powers"] = [
-        {"definition_id": "POWER.SANDPIT_POWER", "name": "Sandpit", "amount": 2}
-    ]
+    cast(JsonObj, st["player"])["powers"] = []
     st["enemies"] = [
         {
             "ref": "enemy-magi",
@@ -1957,7 +1955,9 @@ def test_factual_combat_constraints_hand_cap_sandpit_and_dampen_ehp() -> None:
             "block": 9,
             "next_move_id": "DAMPEN_MOVE",
             "intents": [{"type": "debuff"}],
-            "powers": [],
+            "powers": [
+                {"definition_id": "POWER.SANDPIT_POWER", "name": "Sandpit", "amount": 2}
+            ],
         }
     ]
     hand_refs: list[str] = []
@@ -1976,23 +1976,32 @@ def test_factual_combat_constraints_hand_cap_sandpit_and_dampen_ehp() -> None:
             "keywords": [],
         }
         descs[ref] = "Effect."
-    objs["c-draw-esc"] = {
-        "kind": "card",
-        "definition_id": "CARD.FRANTIC_ESCAPE",
-        "name": "Frantic Escape",
-        "upgrades": 0,
-        "card_type": "status",
-        "rarity": "common",
-        "cost": {"energy": 1},
-        "keywords": [],
-    }
+    draw_refs: list[str] = []
+    for idx in range(8):
+        dref = "c-draw-esc" if idx == 0 else f"c-draw-{idx}"
+        draw_refs.append(dref)
+        objs[dref] = {
+            "kind": "card",
+            "definition_id": "CARD.FRANTIC_ESCAPE" if idx == 0 else f"CARD.DRAW_{idx}",
+            "name": "Frantic Escape" if idx == 0 else f"Draw{idx}",
+            "upgrades": 0,
+            "card_type": "status" if idx == 0 else "attack",
+            "rarity": "common",
+            "cost": {"energy": 1},
+            "keywords": [],
+        }
     cast(JsonObj, st["piles"])["hand"] = hand_refs
-    cast(JsonObj, st["piles"])["draw"] = ["c-draw-esc"]
+    cast(JsonObj, st["piles"])["draw"] = draw_refs
 
     out = _render_reply(combat, {}, tool_name="combat_inspect")
     assert "HAND_CAP(hand=6/10,next_draw=7,retain_max=3)" in out
     assert "DAMPEN_NEXT(enemy-magi,EHP=49)" in out
     assert "SANDPIT=2(FORCE_KILL_AT_0,escapes=1/2)" in out
+
+    # Short draw+discard pile (1 card total) + 6 hand cannot overflow 10.
+    cast(JsonObj, st["piles"])["draw"] = ["c-draw-esc"]
+    out_short = _render_reply(combat, {}, tool_name="combat_inspect")
+    assert "HAND_CAP(" not in out_short
 
 
 def test_pre_boss_hp_math_emits_only_on_final_act_optional_pre_boss_elite() -> None:
