@@ -1929,3 +1929,98 @@ def test_sts2_cli_surfaces_macro_fields_per_node_odds_and_enemy_recent_moves() -
         }
     )
     assert "prev=" not in enemy_no_prev
+
+
+def test_factual_combat_constraints_hand_cap_sandpit_and_dampen_ehp() -> None:
+    combat = _combat_payload(mechanisms=[])
+    st = cast(JsonObj, combat["state"])
+    objs = cast(JsonObj, combat["objects"])
+    descs = cast(JsonObj, combat["descriptions"])
+    st["relics"] = ["rel-fiddle"]
+    objs["rel-fiddle"] = {"kind": "relic", "definition_id": "RELIC.FIDDLE", "name": "Fiddle"}
+    st["potions"] = ["pot-serum"]
+    objs["pot-serum"] = {
+        "kind": "potion",
+        "definition_id": "POTION.STABLE_SERUM",
+        "name": "Stable Serum",
+    }
+    cast(JsonObj, st["player"])["powers"] = [
+        {"definition_id": "POWER.SANDPIT_POWER", "name": "Sandpit", "amount": 2}
+    ]
+    st["enemies"] = [
+        {
+            "ref": "enemy-magi",
+            "name": "Magi Knight",
+            "definition_id": "MONSTER.MAGI_KNIGHT",
+            "hp": 40,
+            "max_hp": 89,
+            "block": 9,
+            "next_move_id": "DAMPEN_MOVE",
+            "intents": [{"type": "debuff"}],
+            "powers": [],
+        }
+    ]
+    hand_refs: list[str] = []
+    for idx in range(6):
+        ref = f"c-h-{idx}"
+        hand_refs.append(ref)
+        did = "CARD.FRANTIC_ESCAPE" if idx == 0 else f"CARD.TEST_{idx}"
+        objs[ref] = {
+            "kind": "card",
+            "definition_id": did,
+            "name": "Frantic Escape" if idx == 0 else f"Card{idx}",
+            "upgrades": 0,
+            "card_type": "status" if idx == 0 else "attack",
+            "rarity": "common",
+            "cost": {"energy": 1},
+            "keywords": [],
+        }
+        descs[ref] = "Effect."
+    objs["c-draw-esc"] = {
+        "kind": "card",
+        "definition_id": "CARD.FRANTIC_ESCAPE",
+        "name": "Frantic Escape",
+        "upgrades": 0,
+        "card_type": "status",
+        "rarity": "common",
+        "cost": {"energy": 1},
+        "keywords": [],
+    }
+    cast(JsonObj, st["piles"])["hand"] = hand_refs
+    cast(JsonObj, st["piles"])["draw"] = ["c-draw-esc"]
+
+    out = _render_reply(combat, {}, tool_name="combat_inspect")
+    assert "HAND_CAP(hand=6/10,next_draw=7,retain_max=3)" in out
+    assert "DAMPEN_NEXT(enemy-magi,EHP=49)" in out
+    assert "SANDPIT=2(FORCE_KILL_AT_0,escapes=1/2)" in out
+
+
+def test_pre_boss_hp_math_emits_only_on_final_act_optional_pre_boss_elite() -> None:
+    payload = _base_run_payload(position="map:11:2", floor=45, screen="map")
+    st = cast(JsonObj, payload["state"])
+    cast(JsonObj, st["progress"])["act"] = 3
+    cast(JsonObj, st["progress"])["acts"] = 3
+    cast(JsonObj, st["player"])["hp"] = 62
+    cast(JsonObj, st["player"])["max_hp"] = 75
+    payload["map"] = {
+        "bosses": [{"name": "Aeonglass", "definition_id": "ENCOUNTER.AEONGLASS_BOSS"}],
+        "elite_pool": [],
+        "legal_destinations": ["map:12:1", "map:12:3"],
+        "nodes": [
+            {"position": "map:12:1", "room_type": "elite", "children": ["map:13:2"]},
+            {"position": "map:12:3", "room_type": "monster", "children": ["map:13:2"]},
+            {"position": "map:13:2", "room_type": "restsite", "children": ["map:14:2"]},
+            {"position": "map:14:2", "room_type": "boss", "children": []},
+        ],
+    }
+    rendered = _render_reply(payload, {}, full=True, tool_name="run_inspect")
+    expected_hp_math = (
+        "PRE_BOSS_HP_MATH: cur=62/75 rest=+22 "
+        "(0-dmg_F48=75/75, dmg_above_9_cuts_boss_HP_1for1)"
+    )
+    assert expected_hp_math in rendered
+
+    # Must NOT emit in Act 2!
+    cast(JsonObj, st["progress"])["act"] = 2
+    rendered_a2 = _render_reply(payload, {}, full=True, tool_name="run_inspect")
+    assert "PRE_BOSS_HP_MATH:" not in rendered_a2

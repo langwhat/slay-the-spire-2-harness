@@ -910,8 +910,54 @@ def _fmt_combat_constraints(
         parts.append(f"BOSSES_LEFT={bosses_left}(NO_HEAL_BETWEEN_BOSSES)")
 
     hand_refs = [_str(r) for r in _as_list(_as_dict(state.get("piles")).get("hand"))]
+    relic_dids = {
+        _str(_as_dict(objects.get(_str(r))).get("definition_id"))
+        for r in _as_list(state.get("relics"))
+    }
+    potion_dids = {
+        _str(_as_dict(objects.get(_str(r))).get("definition_id"))
+        for r in _as_list(state.get("potions"))
+    }
+    player_powers = [_as_dict(raw_p) for raw_p in _as_list(player.get("powers"))]
+    base_next_draw = 5
+    if "RELIC.FIDDLE" in relic_dids:
+        base_next_draw += 2
+    if "RELIC.SNECKO_EYE" in relic_dids:
+        base_next_draw += 2
+    if "RELIC.PAELS_BLOOD" in relic_dids:
+        base_next_draw += 1
+    if "RELIC.BIG_MUSHROOM" in relic_dids:
+        base_next_draw -= 2
+    has_retain_hand_power = False
+    sandpit_amt: int | None = None
+    for p in player_powers:
+        pdid = _str(p.get("definition_id"))
+        pamt = _opt_int(p.get("amount")) or 0
+        if pdid in (
+            "POWER.TOOLS_OF_THE_TRADE_POWER",
+            "POWER.TYRANNY_POWER",
+            "POWER.DEMESNE_POWER",
+            "POWER.MACHINE_LEARNING_POWER",
+            "POWER.DRAW_CARDS_NEXT_TURN_POWER",
+        ):
+            base_next_draw += pamt
+        elif pdid == "POWER.CLARITY_POWER" and pamt > 0:
+            base_next_draw += 1
+        elif pdid == "POWER.MIND_ROT_POWER":
+            base_next_draw -= pamt
+        elif pdid == "POWER.RETAIN_HAND_POWER" and pamt > 0:
+            has_retain_hand_power = True
+        elif pdid == "POWER.SANDPIT_POWER" and pamt > 0:
+            sandpit_amt = pamt
+    base_next_draw = max(0, base_next_draw)
+    has_retain_pot = "POTION.STABLE_SERUM" in potion_dids
     if len(hand_refs) >= 8:
         parts.append(f"HAND={len(hand_refs)}/10")
+    if (has_retain_pot or has_retain_hand_power) and (len(hand_refs) + base_next_draw > 10):
+        retain_max = max(0, 10 - base_next_draw)
+        parts.append(
+            f"HAND_CAP(hand={len(hand_refs)}/10,next_draw={base_next_draw},retain_max={retain_max})"
+        )
 
     facing = _str(player.get("facing")).strip()
     if facing:
@@ -946,8 +992,17 @@ def _fmt_combat_constraints(
     )
     wither_at_one = False
     reattach_hps: list[int] = []
+    dampen_threats: list[tuple[str, int]] = []
     for en in enemies:
         en_hp = _opt_int(en.get("hp"))
+        en_blk = _opt_int(en.get("block")) or 0
+        if (
+            _str(en.get("definition_id")) == "MONSTER.MAGI_KNIGHT"
+            and _str(en.get("next_move_id")) == "DAMPEN_MOVE"
+            and en_hp is not None
+            and en_hp > 0
+        ):
+            dampen_threats.append((_str(en.get("ref")), en_hp + en_blk))
         for raw_p in _as_list(en.get("powers")):
             p = _as_dict(raw_p)
             pdid = _str(p.get("definition_id"))
@@ -964,6 +1019,22 @@ def _fmt_combat_constraints(
             else "WITHER_NEXT_PLAY"
         )
         parts.append(tag)
+    for dref, dehp in dampen_threats:
+        parts.append(f"DAMPEN_NEXT({dref},EHP={dehp})")
+    if sandpit_amt is not None:
+        piles_dict = _as_dict(state.get("piles"))
+        esc_hand = sum(
+            1
+            for r in hand_refs
+            if _str(_as_dict(objects.get(r)).get("definition_id")) == "CARD.FRANTIC_ESCAPE"
+        )
+        esc_total = esc_hand + sum(
+            1
+            for pname in ("draw", "discard")
+            for r in _as_list(piles_dict.get(pname))
+            if _str(_as_dict(objects.get(_str(r))).get("definition_id")) == "CARD.FRANTIC_ESCAPE"
+        )
+        parts.append(f"SANDPIT={sandpit_amt}(FORCE_KILL_AT_0,escapes={esc_hand}/{esc_total})")
     if len(reattach_hps) >= 2:
         downed = sum(1 for h in reattach_hps if h <= 0)
         live = [h for h in reattach_hps if h > 0]
@@ -1208,6 +1279,45 @@ def _fmt_map_pool_summary(m: JsonObj) -> str:
         else:
             parts.append("hard_pool")
     return " ".join(parts)
+
+
+def _fmt_pre_boss_hp_math(
+    m: JsonObj,
+    prog: JsonObj,
+    player: JsonObj,
+    state: JsonObj,
+    objects: JsonObj,
+) -> str:
+    """Emit factual pre-boss Rest HP budget on final-act forks with an optional pre-boss Elite."""
+    act = _opt_int(prog.get("act"))
+    acts = _opt_int(prog.get("acts"))
+    if act is None or (acts is not None and act < acts) or (acts is None and act < 3):
+        return ""
+    legal = [_str(x) for x in _as_list(m.get("legal_destinations")) if x is not None]
+    if len(legal) < 2:
+        return ""
+    branch_lines = _fmt_map_branches(m)
+    has_pre_boss_elite = any(
+        "[elite]" in line and "next_rest=1 (pre_boss_only)" in line for line in branch_lines
+    )
+    has_non_elite_alt = any("[elite]" not in line for line in branch_lines)
+    if not (has_pre_boss_elite and has_non_elite_alt):
+        return ""
+    cur_hp = _opt_int(player.get("hp"))
+    max_hp = _opt_int(player.get("max_hp"))
+    if cur_hp is None or max_hp is None or max_hp <= 0:
+        return ""
+    relic_dids = {
+        _str(_as_dict(objects.get(_str(r))).get("definition_id"))
+        for r in _as_list(state.get("relics"))
+    }
+    rest_heal = int(max_hp * 0.30) + (15 if "RELIC.REGAL_PILLOW" in relic_dids else 0)
+    cushion = max(0, (cur_hp + rest_heal) - max_hp)
+    hp_at_zero = min(max_hp, cur_hp + rest_heal)
+    return (
+        f"  PRE_BOSS_HP_MATH: cur={cur_hp}/{max_hp} rest=+{rest_heal} "
+        f"(0-dmg_F48={hp_at_zero}/{max_hp}, dmg_above_{cushion}_cuts_boss_HP_1for1)"
+    )
 
 
 def _fmt_map(
@@ -3745,6 +3855,9 @@ def render_reply(
                     current_position=_str(prog.get("position")),
                 )
             )
+            pre_boss_hp_line = _fmt_pre_boss_hp_math(map_obj, prog, player, state, objects)
+            if pre_boss_hp_line:
+                lines.append(pre_boss_hp_line)
             last_map_topo_hash = topo_hash
             last_map_odds = cur_map_odds
         else:
@@ -3759,6 +3872,9 @@ def render_reply(
                 last_map_odds = ""
             if len(_as_list(map_obj.get("legal_destinations"))) >= 2:
                 lines.extend(_fmt_map_branches(map_obj))
+                pre_boss_hp_line = _fmt_pre_boss_hp_math(map_obj, prog, player, state, objects)
+                if pre_boss_hp_line:
+                    lines.append(pre_boss_hp_line)
 
     # Contextual guidance documents (priority-ordered, session-deduplicated; budget-deferred whole)
     guidance_items = _as_list(payload.get("guidance"))
