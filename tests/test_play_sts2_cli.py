@@ -1880,8 +1880,7 @@ def test_sts2_cli_surfaces_macro_fields_per_node_odds_and_enemy_recent_moves() -
     # Modal unknown odds appear once in Map header; only exception node map:4:0 gets inline odds.
     assert "unknown_odds={mon:0.1,elite:0,event:0.85,shop:0.03,treas:0.02}" in rendered_run
     assert (
-        "map:4:0:unknown{mon:0.1,elite:0,event:0.88,shop:0,treas:0.02}->[map:5:0]"
-        in rendered_run
+        "map:4:0:unknown{mon:0.1,elite:0,event:0.88,shop:0,treas:0.02}->[map:5:0]" in rendered_run
     )
     assert "map:4:1:unknown->[map:5:1]" in rendered_run
 
@@ -1955,9 +1954,7 @@ def test_factual_combat_constraints_hand_cap_sandpit_and_dampen_ehp() -> None:
             "block": 9,
             "next_move_id": "DAMPEN_MOVE",
             "intents": [{"type": "debuff"}],
-            "powers": [
-                {"definition_id": "POWER.SANDPIT_POWER", "name": "Sandpit", "amount": 2}
-            ],
+            "powers": [{"definition_id": "POWER.SANDPIT_POWER", "name": "Sandpit", "amount": 2}],
         }
     ]
     hand_refs: list[str] = []
@@ -2024,8 +2021,7 @@ def test_pre_boss_hp_math_emits_only_on_final_act_optional_pre_boss_elite() -> N
     }
     rendered = _render_reply(payload, {}, full=True, tool_name="run_inspect")
     expected_hp_math = (
-        "PRE_BOSS_HP_MATH: cur=62/75 rest=+22 "
-        "(0-dmg_F48=75/75, dmg_above_9_cuts_boss_HP_1for1)"
+        "PRE_BOSS_HP_MATH: cur=62/75 rest=+22 (0-dmg_F48=75/75, dmg_above_9_cuts_boss_HP_1for1)"
     )
     assert expected_hp_math in rendered
 
@@ -2150,3 +2146,123 @@ def test_fool_impaled_zero_effect_and_retained_sadness_hand_cap() -> None:
     st["arrow_slots"] = [{"status": "away", "impaled_target_ref": "enemy-live"}]
     out_imp = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
     assert "[NO_IMPALED_ARROW: 0_EFFECT]" not in out_imp
+
+
+def test_boss_redline_constraints_and_neow_guidance_priority_under_overflow() -> None:
+    # 1. Queen + Amalgam alive, Test Subject Painful Stabs attacking, Iteration vs Withering.
+    combat = _combat_payload(mechanisms=[])
+    st = cast(JsonObj, combat["state"])
+    objs = cast(JsonObj, combat["objects"])
+    st["enemies"] = [
+        {
+            "ref": "e-queen",
+            "name": "Queen",
+            "definition_id": "MONSTER.QUEEN",
+            "alive": True,
+            "hp": 226,
+            "max_hp": 419,
+            "block": 0,
+            "powers": [],
+            "intents": [{"type": "attack", "damage_per_hit": 16, "hits": 3}],
+        },
+        {
+            "ref": "e-amalgam",
+            "name": "Torch Head Amalgam",
+            "definition_id": "MONSTER.TORCH_HEAD_AMALGAM",
+            "alive": True,
+            "hp": 18,
+            "max_hp": 199,
+            "block": 10,
+            "powers": [],
+            "intents": [{"type": "attack", "damage_per_hit": 20, "hits": 1}],
+        },
+        {
+            "ref": "e-ts",
+            "name": "Test Subject",
+            "definition_id": "MONSTER.TEST_SUBJECT",
+            "alive": True,
+            "hp": 212,
+            "max_hp": 212,
+            "block": 0,
+            "powers": [
+                {
+                    "definition_id": "POWER.PAINFUL_STABS_POWER",
+                    "name": "Painful Stabs",
+                    "amount": 1,
+                },
+                {
+                    "definition_id": "POWER.WITHERING_PRESENCE_POWER",
+                    "name": "Withering",
+                    "amount": 6,
+                    "display_amount": 4,
+                },
+            ],
+            "intents": [{"type": "attack", "damage_per_hit": 11, "hits": 3}],
+        },
+    ]
+    objs["c-iter"] = {
+        "kind": "card",
+        "definition_id": "CARD.ITERATION",
+        "name": "Iteration",
+        "upgrades": 1,
+        "card_type": "power",
+        "rarity": "uncommon",
+        "cost": {"energy": 1},
+        "keywords": [],
+    }
+    cast(JsonObj, st["piles"])["hand"] = ["c-iter"]
+    out = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
+    assert "AMALGAM_ALIVE(queen_hp=226/419,amalgam_ehp=28,amalgam_death_enrages_queen)" in out
+    assert "PAINFUL_STABS(unblocked_hit_adds_WOUND)" in out
+    iter_line = next(line for line in out.splitlines() if "c-iter |" in line)
+    assert "[STATUS_DRAW_TRIGGER: CARD.WITHER]" in iter_line
+
+    # 2. Real HTTP guidance shape (id/name/body only, NO subjects field):
+    # active-screen EVENT.NEOW must outrank guides/character/* under max_bytes overflow.
+    run_payload = _base_run_payload(position="map:0:0", floor=1, screen="event")
+    rst = cast(JsonObj, run_payload["state"])
+    rst["event"] = {"definition_id": "EVENT.NEOW", "name": "Neow"}
+    run_payload["guidance"] = [
+        {
+            "id": "guides/character/fool",
+            "name": "Fool",
+            "body": "`CHARACTER.FOOL`: " + ("X" * 2800),
+        },
+        {
+            "id": "guides/ancient/neow",
+            "name": "Neow",
+            "body": "`EVENT.NEOW`: Pick RELIC.STONE_HUMIDIFIER over RELIC.SILVER_CRUCIBLE.",
+        },
+    ]
+    cache: JsonObj = {}
+    out_s02 = _render_reply(
+        run_payload,
+        cache,
+        segment_start=True,
+        max_bytes=2600,
+        tool_name="run_inspect",
+    )
+    assert "[guides/ancient/neow]" in out_s02
+    assert "[guides/character/fool]" not in out_s02
+    assert "OVERFLOW: deferred" in out_s02
+    # Next step (map) automatically delivers deferred guides/character/fool in full.
+    map_payload = _base_run_payload(position="map:0:0", floor=1, screen="map")
+    map_payload["guidance"] = [run_payload["guidance"][0]]
+    out_s04 = _render_reply(map_payload, cache, max_bytes=9400, tool_name="run_inspect")
+    assert "[guides/character/fool]" in out_s04
+
+    # 3. Map branch with >=6 hops and no mid-act rest gets NO_MID_REST_TO_BOSS tag.
+    nodes: list[JsonObj] = []
+    for row in range(1, 9):
+        rtype = "restsite" if row == 8 else "monster"
+        children = [f"map:{row + 1}:0"] if row < 8 else ["map:9:0"]
+        nodes.append({"position": f"map:{row}:0", "room_type": rtype, "children": children})
+    nodes.append({"position": "map:9:0", "room_type": "boss", "children": []})
+    map_payload["map"] = {
+        "bosses": [{"name": "Queen", "definition_id": "ENCOUNTER.QUEEN_BOSS"}],
+        "elite_pool": [],
+        "legal_destinations": ["map:1:0"],
+        "nodes": nodes,
+    }
+    out_map = _render_reply(map_payload, {}, full=True, tool_name="run_inspect")
+    assert "next_rest=7 (pre_boss_only)" in out_map
