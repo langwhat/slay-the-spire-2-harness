@@ -2033,3 +2033,120 @@ def test_pre_boss_hp_math_emits_only_on_final_act_optional_pre_boss_elite() -> N
     cast(JsonObj, st["progress"])["act"] = 2
     rendered_a2 = _render_reply(payload, {}, full=True, tool_name="run_inspect")
     assert "PRE_BOSS_HP_MATH:" not in rendered_a2
+
+
+def test_fool_impaled_zero_effect_and_retained_sadness_hand_cap() -> None:
+    combat = _combat_payload(mechanisms=[])
+    st = cast(JsonObj, combat["state"])
+    objs = cast(JsonObj, combat["objects"])
+    # Living unhittable enemy & dead enemy with ImpaledPower must both be ignored.
+    st["enemies"] = [
+        {
+            "ref": "enemy-live",
+            "name": "Living Foe",
+            "definition_id": "MONSTER.TEST_FOE",
+            "alive": True,
+            "hittable": True,
+            "hp": 50,
+            "max_hp": 50,
+            "block": 0,
+            "powers": [],
+            "intents": [],
+        },
+        {
+            "ref": "enemy-unhittable",
+            "name": "Unhittable Foe",
+            "definition_id": "MONSTER.TEST_FOE",
+            "alive": True,
+            "hittable": False,
+            "hp": 50,
+            "max_hp": 50,
+            "block": 0,
+            "powers": [{"definition_id": "POWER.IMPALED_POWER", "name": "Impaled", "amount": 1}],
+            "intents": [],
+        },
+        {
+            "ref": "enemy-dead",
+            "name": "Dead Foe",
+            "definition_id": "MONSTER.TEST_FOE",
+            "alive": False,
+            "hp": 0,
+            "max_hp": 50,
+            "block": 0,
+            "powers": [{"definition_id": "POWER.IMPALED_POWER", "name": "Impaled", "amount": 1}],
+            "intents": [],
+        },
+    ]
+    st["arrow_slots"] = [{"status": "retrieved", "impaled_target_ref": None}]
+    # Base draw = 5. With 6 retained cards + 3 normal cards + 2 in draw pile,
+    # post-flush draw pool = 2 + 3 = 5, so 6 + 5 = 11 > 10 triggers HAND_CAP!
+    hand_cards: list[tuple[str, str, str, str, list[str], bool]] = [
+        ("c-nail", "CARD.NAIL", "Nail", "attack", [], False),
+        ("c-wrest", "CARD.WREST", "Wrest", "skill", [], False),
+        ("c-uproot", "CARD.UPROOT", "Uproot", "skill", [], False),
+        ("c-bow", "CARD.BOW_SMACK", "Bow Smack", "attack", [], True),  # temp retain
+        ("c-sad-1", "CARD.SADNESS", "Sadness", "status", ["retain", "unplayable"], False),
+        ("c-sad-2", "CARD.SADNESS", "Sadness", "status", ["retain", "unplayable"], False),
+        (
+            "c-sad-hex",
+            "CARD.SADNESS",
+            "Sadness",
+            "status",
+            ["retain", "unplayable", "ethereal"],
+            False,
+        ),
+        ("c-ret-1", "CARD.RECALL", "Recall", "skill", ["retain", "exhaust"], False),
+        ("c-ret-2", "CARD.PROTECT", "Protect", "skill", ["retain"], False),
+        ("c-ret-3", "CARD.PERSEVERANCE", "Perseverance", "skill", ["retain"], False),
+    ]
+    hand_refs: list[str] = []
+    for cref, did, cname, ctype, kws, temp_ret in hand_cards:
+        hand_refs.append(cref)
+        card_obj: JsonObj = {
+            "kind": "card",
+            "definition_id": did,
+            "name": cname,
+            "upgrades": 0,
+            "card_type": ctype,
+            "rarity": "uncommon",
+            "cost": {"energy": 1},
+            "keywords": kws,
+        }
+        if temp_ret:
+            card_obj["should_retain_this_turn"] = True
+        objs[cref] = card_obj
+    draw_refs = ["c-draw-0", "c-draw-1"]
+    for dref in draw_refs:
+        objs[dref] = {
+            "kind": "card",
+            "definition_id": "CARD.STRIKE_FOOL",
+            "name": "Strike",
+            "upgrades": 0,
+            "card_type": "attack",
+            "rarity": "basic",
+            "cost": {"energy": 1},
+            "keywords": [],
+        }
+    cast(JsonObj, st["piles"])["hand"] = hand_refs
+    cast(JsonObj, st["piles"])["draw"] = draw_refs
+
+    out = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
+    nail_line = next(line for line in out.splitlines() if "c-nail |" in line)
+    wrest_line = next(line for line in out.splitlines() if "c-wrest |" in line)
+    uproot_line = next(line for line in out.splitlines() if "c-uproot |" in line)
+    recall_line = next(line for line in out.splitlines() if "c-ret-1 |" in line)
+    bow_line = next(line for line in out.splitlines() if "c-bow |" in line)
+    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in nail_line
+    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in wrest_line
+    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in uproot_line
+    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in recall_line
+    assert "[NO_IMPALED_ARROW: 0_EFFECT]" not in bow_line
+    # 6 retained (2 non-ethereal Sadness + 3 Retain + 1 temp-retain Bow) + 5 post-flush draw = 11
+    assert "HAND_CAP(retained=6/10,next_draw=5,free_slots=4)" in out
+    # Hexed Ethereal Sadness is excluded, so SADNESS=2 (not 3).
+    assert "SADNESS=2(RETAIN_UNPLAYABLE)" in out
+
+    # Once arrow_slots impales the hittable living enemy, [NO_IMPALED_ARROW: 0_EFFECT] disappears.
+    st["arrow_slots"] = [{"status": "away", "impaled_target_ref": "enemy-live"}]
+    out_imp = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
+    assert "[NO_IMPALED_ARROW: 0_EFFECT]" not in out_imp

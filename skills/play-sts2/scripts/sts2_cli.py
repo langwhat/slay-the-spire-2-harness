@@ -487,6 +487,7 @@ def _fmt_card_line(
     show_upgrade: bool = False,
     force_text: bool = False,
     omit_text: bool = False,
+    no_impaled_arrow: bool = False,
 ) -> str:
     name = _str(entry.get("name"))
     did = _str(entry.get("definition_id"))
@@ -566,6 +567,8 @@ def _fmt_card_line(
 
     if entry.get("blocked_by_no_retrieved_arrow") is True:
         parts.append("[NO_RETRIEVED_ARROW: 0_DMG]")
+    if no_impaled_arrow:
+        parts.append("[NO_IMPALED_ARROW: 0_EFFECT]")
 
     if show_upgrade and upgrade is not None:
         us = _fmt_upgrade_entry(upgrade)
@@ -956,16 +959,29 @@ def _fmt_combat_constraints(
         base_next_draw += 2
     has_retain_pot = "POTION.STABLE_SERUM" in potion_dids
     has_pyramid = "RELIC.RUNIC_PYRAMID" in relic_dids
-    non_ethereal_hand = sum(
-        1
-        for r in hand_refs
-        if "ethereal" not in {
-            _str(k).lower() for k in _as_list(_as_dict(objects.get(r)).get("keywords"))
-        }
-    )
+    non_ethereal_hand = 0
+    retained_hand = 0
+    sadness_hand = 0
+    for r in hand_refs:
+        hobj = _as_dict(objects.get(r))
+        hkw = {_str(k).lower() for k in _as_list(hobj.get("keywords"))}
+        leaves_at_turn_end = (
+            "ethereal" in hkw or hobj.get("has_turn_end_in_hand_effect") is True
+        )
+        if not leaves_at_turn_end:
+            non_ethereal_hand += 1
+            if "retain" in hkw or hobj.get("should_retain_this_turn") is True:
+                retained_hand += 1
+            if _str(hobj.get("definition_id")) == "CARD.SADNESS":
+                sadness_hand += 1
     drawable_pool = len(_as_list(piles_dict.get("draw"))) + len(_as_list(piles_dict.get("discard")))
     effective_next_draw = (
         min(base_next_draw, drawable_pool) if drawable_pool > 0 else base_next_draw
+    )
+    flushed_hand = max(0, non_ethereal_hand - retained_hand)
+    post_flush_pool = drawable_pool + flushed_hand
+    effective_next_draw_post_flush = (
+        min(base_next_draw, post_flush_pool) if post_flush_pool > 0 else base_next_draw
     )
     if len(hand_refs) >= 8:
         parts.append(f"HAND={len(hand_refs)}/10")
@@ -977,6 +993,14 @@ def _fmt_combat_constraints(
             f"HAND_CAP(hand={non_ethereal_hand}/10,next_draw={effective_next_draw},"
             f"retain_max={retain_max})"
         )
+    elif retained_hand > 0 and retained_hand + effective_next_draw_post_flush > 10:
+        free_slots = max(0, 10 - retained_hand)
+        parts.append(
+            f"HAND_CAP(retained={retained_hand}/10,"
+            f"next_draw={effective_next_draw_post_flush},free_slots={free_slots})"
+        )
+    if sadness_hand >= 2:
+        parts.append(f"SADNESS={sadness_hand}(RETAIN_UNPLAYABLE)")
 
     facing = _str(player.get("facing")).strip()
     if facing:
@@ -3518,6 +3542,30 @@ def render_reply(
             for raw in inactive:
                 lines.append(_fmt_enemy_line(_as_dict(raw)))
 
+        hittable_enemy_refs: set[str] = set()
+        has_any_impaled_enemy = False
+        for raw_e in _as_list(state.get("enemies")):
+            ed = _as_dict(raw_e)
+            if ed.get("alive") is False or ed.get("hittable") is False:
+                continue
+            eref = _str(ed.get("ref"))
+            if eref:
+                hittable_enemy_refs.add(eref)
+            if any(
+                _str(_as_dict(raw_p).get("definition_id")) == "POWER.IMPALED_POWER"
+                for raw_p in _as_list(ed.get("powers"))
+            ):
+                has_any_impaled_enemy = True
+        arrow_slots_list = _as_list(state.get("arrow_slots"))
+        has_player_impaled_enemy = any(
+            _str(_as_dict(raw_a).get("impaled_target_ref")) in hittable_enemy_refs
+            for raw_a in arrow_slots_list
+            if _str(_as_dict(raw_a).get("impaled_target_ref"))
+        )
+        if has_player_impaled_enemy:
+            has_any_impaled_enemy = True
+        elif not arrow_slots_list:
+            has_player_impaled_enemy = has_any_impaled_enemy
         piles = _as_dict(state.get("piles"))
         hand = [_str(r) for r in _as_list(piles.get("hand"))]
         lines.append(f"HAND ({len(hand)}):")
@@ -3546,6 +3594,14 @@ def render_reply(
                     or is_stale_hand_def
                 )
             )
+            cdid = _str(ce.get("definition_id"))
+            needs_impaled_missing = (
+                (cdid == "CARD.NAIL" and not has_any_impaled_enemy)
+                or (
+                    cdid in ("CARD.WREST", "CARD.UPROOT", "CARD.RECALL")
+                    and not has_player_impaled_enemy
+                )
+            )
             lines.append(
                 "  "
                 + _fmt_card_line(
@@ -3557,6 +3613,7 @@ def render_reply(
                     seen_defs,
                     force_text=should_show_text,
                     omit_text=bool(txt) and not should_show_text,
+                    no_impaled_arrow=needs_impaled_missing,
                 )
             )
             if txt and should_show_text:
