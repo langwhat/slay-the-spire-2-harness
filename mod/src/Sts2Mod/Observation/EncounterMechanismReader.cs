@@ -17,7 +17,7 @@ internal static class EncounterMechanismReader
     private const string FirstMovePrefix = "First move: ";
     private const string InitialSelectionPrefix = "Initial selection: ";
 
-    private sealed record CacheKey(string EncounterId, int AscensionLevel, GameMode Mode, string Language);
+    private sealed record CacheKey(string EncounterId, int AscensionLevel, GameMode Mode, string Language, bool CompatEnabled);
 
     private sealed record IntSetter(PropertyInfo Property, int? ConstantValue, Call? RngSource, int RngOffset, int[]? ExactDomain);
 
@@ -34,9 +34,11 @@ internal static class EncounterMechanismReader
         string? Text,
         IReadOnlyList<Type> HoistedPowers,
         IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> Summons,
+        IReadOnlyList<MethodBase> InspectableMethods,
         MechanismCompleteness Completeness);
     private static readonly IReadOnlyList<Type> EmptyHoistedPowers = [];
     private static readonly IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> EmptySummons = [];
+    private static readonly IReadOnlyList<MethodBase> EmptyMethods = [];
     private static readonly ConcurrentDictionary<CacheKey, CachedEncounter> Cache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
     private static long _coldExtractionCount;
@@ -76,44 +78,72 @@ internal static class EncounterMechanismReader
     {
         var started = Stopwatch.GetTimestamp();
         var id = encounter.Id.ToString();
-        var key = new CacheKey(id, ascensionLevel, gameMode, language);
+        var compat = MechanismCompatibility.IsEnabled;
+        var key = new CacheKey(id, ascensionLevel, gameMode, language, compat);
+        CachedEncounter baseEntry;
         if (Cache.TryGetValue(key, out var cached))
         {
             System.Threading.Interlocked.Increment(ref _cachedExtractionCount);
             System.Threading.Interlocked.Add(ref _cachedExtractionTicks, Stopwatch.GetTimestamp() - started);
-            return (cached.Text, cached.HoistedPowers, cached.Summons, cached.Completeness);
+            baseEntry = cached;
+        }
+        else
+        {
+            string? text = null;
+            IReadOnlyList<Type> hoistedPowers = EmptyHoistedPowers;
+            IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> summons = EmptySummons;
+            IReadOnlyList<MethodBase> inspectableMethods = EmptyMethods;
+            var completeness = MechanismCompleteness.Complete;
+            try
+            {
+                var methods = new List<MethodBase>(MechanismCompatibility.CollectInspectableMethods(encounter.GetType()));
+                if (MechanismCompatibility.TryReadDeclaredMechanism(encounter.GetType(), encounter, language) is { } declared)
+                {
+                    text = declared;
+                    inspectableMethods = methods;
+                }
+                else
+                {
+                    // Unresolved native paths are extractor work items. They stay in the diagnostics log;
+                    // completeness tells the consumer when an encounter omits or approximates unresolved paths.
+                    (text, var gaps, hoistedPowers, summons) = DescribeWithDetails(encounter, allowCompatFallback: compat, language: language, collectedMethods: compat ? methods : null);
+                    inspectableMethods = methods;
+                    completeness = EnemyMechanismReader.ClassifyCompleteness(text, gaps.Count);
+                    if (gaps.Count > 0 && LoggedGaps.TryAdd(id, 0))
+                    {
+                        PushWarning(
+                            $"[sts2agent] Unresolved native encounter rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
+                    }
+                }
+            }
+            catch (Exception error)
+            {
+                if (LoggedGaps.TryAdd(id, 0))
+                    PushWarning($"[sts2agent] Encounter mechanism unavailable for {id}: {error.Message}");
+                System.Threading.Interlocked.Increment(ref _coldExtractionCount);
+                System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
+                return (null, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Unavailable);
+            }
+
+            System.Threading.Interlocked.Increment(ref _coldExtractionCount);
+            System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
+            baseEntry = new CachedEncounter(text, hoistedPowers, summons, inspectableMethods, completeness);
+            Cache[key] = baseEntry;
         }
 
-        string? text = null;
-        IReadOnlyList<Type> hoistedPowers = EmptyHoistedPowers;
-        IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> summons = EmptySummons;
-        var completeness = MechanismCompleteness.Complete;
-        try
+        var finalText = baseEntry.Text;
+        var finalCompleteness = baseEntry.Completeness;
+        if (compat && baseEntry.InspectableMethods.Count > 0)
         {
-            // Unresolved native paths are extractor work items. They stay in the diagnostics log;
-            // completeness tells the consumer when an encounter omits unresolved paths.
-            (text, var gaps, hoistedPowers, summons) = DescribeWithDetails(encounter);
-            completeness = EnemyMechanismReader.ClassifyCompleteness(text, gaps.Count);
-            if (gaps.Count > 0 && LoggedGaps.TryAdd(id, 0))
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(baseEntry.InspectableMethods);
+            if (hasPatches)
             {
-                PushWarning(
-                    $"[sts2agent] Unresolved native encounter rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
+                finalText = MechanismCompatibility.AppendExternalPatchLines(finalText, patchLines);
+                finalCompleteness = MechanismCompleteness.Partial;
             }
         }
-        catch (Exception error)
-        {
-            text = null;
-            hoistedPowers = EmptyHoistedPowers;
-            summons = EmptySummons;
-            completeness = MechanismCompleteness.Unavailable;
-            if (LoggedGaps.TryAdd(id, 0))
-                PushWarning($"[sts2agent] Encounter mechanism unavailable for {id}: {error.Message}");
-        }
 
-        System.Threading.Interlocked.Increment(ref _coldExtractionCount);
-        System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
-        Cache[key] = new CachedEncounter(text, hoistedPowers, summons, completeness);
-        return (text, hoistedPowers, summons, completeness);
+        return (finalText, baseEntry.HoistedPowers, baseEntry.Summons, finalCompleteness);
     }
 
     internal static (string? Text, IReadOnlySet<string> Gaps) Describe(EncounterModel encounter)
@@ -132,7 +162,11 @@ internal static class EncounterMechanismReader
         string? Text,
         IReadOnlySet<string> Gaps,
         IReadOnlyList<Type> HoistedPowers,
-        IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> Summons) DescribeWithDetails(EncounterModel encounter)
+        IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> Summons) DescribeWithDetails(
+        EncounterModel encounter,
+        bool allowCompatFallback = false,
+        string language = "",
+        List<MethodBase>? collectedMethods = null)
     {
         var gaps = new HashSet<string>(StringComparer.Ordinal);
         var hoisted = new HashSet<Type>();
@@ -165,13 +199,25 @@ internal static class EncounterMechanismReader
         foreach (var spawn in spawns)
         {
             var monster = CreateConfiguredMonster(spawn.MonsterType, spawn.Setters);
-            var (ruleText, monsterGaps, _, monsterHoisted, monsterSummons) = EnemyMechanismReader.DescribeWithDetails(monster);
-            foreach (var gap in monsterGaps)
-                gaps.Add($"{spawn.MonsterType.Name}/{gap}");
-            hoisted.UnionWith(monsterHoisted);
-            rawSummons.AddRange(monsterSummons);
+            collectedMethods?.AddRange(EnemyMechanismReader.CollectEnemyInspectableMethods(monster, monster.MoveStateMachine));
+            string? ruleText;
+            var usedDeclared = false;
+            if (allowCompatFallback && MechanismCompatibility.TryReadDeclaredMechanism(spawn.MonsterType, monster, language) is { } declaredMonster)
+            {
+                ruleText = declaredMonster;
+                usedDeclared = true;
+            }
+            else
+            {
+                var (monsterText, monsterGaps, _, monsterHoisted, monsterSummons) = EnemyMechanismReader.DescribeWithDetails(monster, allowCompatFallback);
+                ruleText = monsterText;
+                foreach (var gap in monsterGaps)
+                    gaps.Add($"{spawn.MonsterType.Name}/{gap}");
+                hoisted.UnionWith(monsterHoisted);
+                rawSummons.AddRange(monsterSummons);
+            }
 
-            if (ruleText is not null)
+            if (ruleText is not null && !usedDeclared)
             {
                 var rngSetters = spawn.Setters.Where(setter => setter.ConstantValue is null).ToArray();
                 if (rngSetters.Length > 0)
@@ -181,7 +227,7 @@ internal static class EncounterMechanismReader
                         var isSequential = rngSetters.Length == 1
                             && rngSetters[0].RngSource is not null
                             && sequentialRngGroups.Contains((rngSetters[0].RngSource!, rngSetters[0].Property.Name));
-                        ruleText = ReplaceFirstMoveWithRngVariants(spawn, combinations, isSequential, ruleText, gaps);
+                        ruleText = ReplaceFirstMoveWithRngVariants(spawn, combinations, isSequential, ruleText, gaps, allowCompatFallback);
                     }
                     else
                     {
@@ -205,7 +251,7 @@ internal static class EncounterMechanismReader
             .Where(s => !directMonsterIds.Contains(s.DefinitionId) && seenSummonIds.Add(s.DefinitionId))
             .OrderBy(s => s.DefinitionId, StringComparer.Ordinal)
             .ToArray();
-        var orderedHoisted = hoisted.OrderBy(t => ModelDb.GetId(t).ToString(), StringComparer.Ordinal).ToArray();
+        var orderedHoisted = hoisted.OrderBy(MechanismCompatibility.SafeModelId, StringComparer.Ordinal).ToArray();
         var lineup = FormatLineup(described);
         var sections = FormatRuleSections(described);
         if (sections.Count == 0)
@@ -360,7 +406,8 @@ internal static class EncounterMechanismReader
         IReadOnlyList<List<(PropertyInfo Property, int Value)>> combinations,
         bool sequentialAcrossCopies,
         string baselineText,
-        HashSet<string> gaps)
+        HashSet<string> gaps,
+        bool allowCompatFallback)
     {
         var lines = baselineText.Split('\n');
         if (lines.Length == 0 || !IsInitialMoveLine(lines[0]))
@@ -371,7 +418,7 @@ internal static class EncounterMechanismReader
         foreach (var combo in combinations)
         {
             var sample = CreateConfiguredMonster(spawn.MonsterType, spawn.Setters, combo);
-            var (sampleText, sampleGaps) = EnemyMechanismReader.Describe(sample);
+            var (sampleText, sampleGaps, _, _, _) = EnemyMechanismReader.DescribeWithDetails(sample, allowCompatFallback);
             foreach (var gap in sampleGaps)
                 gaps.Add($"{spawn.MonsterType.Name}/{gap}");
             if (sampleText is null)

@@ -67,11 +67,23 @@ public sealed class HighFrequencyExtractorTests
         var activeEvent = new UnknownEnchantEvent(ModelDb.Enchantment<Spiral>());
         var option = MakeOption(activeEvent, activeEvent.Choose);
         var offered = new List<EnchantmentModel>();
-        var (summary, completeness) = EventMechanismReader.ReadEventWithCompleteness(
+
+        // Default compatibility mode emits a partial fallback summary while still withholding unverified modifier previews.
+        var (compatSummary, compatCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
             activeEvent, [("Choose", option)], false, (_, enchantment) => offered.Add(enchantment));
 
-        Assert.Null(summary);
-        Assert.Equal(MechanismCompleteness.Unavailable, completeness);
+        Assert.NotNull(compatSummary);
+        Assert.Contains("[approx]", compatSummary!, StringComparison.Ordinal);
+        Assert.Equal(MechanismCompleteness.Partial, compatCompleteness);
+        Assert.Empty(offered);
+
+        // Strict mode omits the unresolved option entirely.
+        using var _ = MechanismCompatibility.OverrideForTesting(false);
+        var (strictSummary, strictCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+            activeEvent, [("Choose", option)], false, (_, enchantment) => offered.Add(enchantment));
+
+        Assert.Null(strictSummary);
+        Assert.Equal(MechanismCompleteness.Unavailable, strictCompleteness);
         Assert.Empty(offered);
     }
 

@@ -6,6 +6,7 @@ using MegaCrit.Sts2.Core.Commands.Builders;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Rooms;
+using Sts2Mod.Core.Observation;
 using static Sts2Mod.Observation.NativeRuleBody;
 
 namespace Sts2Mod.Observation;
@@ -14,14 +15,14 @@ internal static class ItemMechanismReader
 {
     private const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-    private sealed record CardCacheKey(string CardId, int UpgradeLevel, string Language);
-    private sealed record SimpleCacheKey(string ModelId, string Language);
+    private sealed record CardCacheKey(string CardId, int UpgradeLevel, string Language, bool CompatEnabled);
+    private sealed record SimpleCacheKey(string ModelId, string Language, bool CompatEnabled);
 
-    private static readonly ConcurrentDictionary<CardCacheKey, string?> CardCache = new();
-    private static readonly ConcurrentDictionary<SimpleCacheKey, string?> PotionCache = new();
+    private static readonly ConcurrentDictionary<CardCacheKey, (string? Text, MechanismCompleteness Completeness)> CardCache = new();
+    private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> PotionCache = new();
     private static readonly ConcurrentDictionary<SimpleCacheKey, string?> RelicCache = new();
-    private static readonly ConcurrentDictionary<Type, Type[]> CardPowerCache = new();
-    private static readonly ConcurrentDictionary<Type, Type[]> PotionPowerCache = new();
+    private static readonly ConcurrentDictionary<(Type ModelType, bool CompatEnabled), Type[]> CardPowerCache = new();
+    private static readonly ConcurrentDictionary<(Type ModelType, bool CompatEnabled), Type[]> PotionPowerCache = new();
     private static readonly ConcurrentDictionary<Type, bool> CardArrowShootCache = new();
     private static readonly ConcurrentDictionary<Type, bool> CardMelodyCache = new();
     private static readonly ConcurrentDictionary<Type, bool> ModelStarsCache = new();
@@ -147,9 +148,10 @@ internal static class ItemMechanismReader
     public static Type[] ReferencedPowers(PotionModel potion)
         => ReferencedPowersFromMethod(potion.GetType(), "OnUse", PotionPowerCache);
 
-    private static Type[] ReferencedPowersFromMethod(Type modelType, string methodName, ConcurrentDictionary<Type, Type[]> cache)
+    private static Type[] ReferencedPowersFromMethod(Type modelType, string methodName, ConcurrentDictionary<(Type ModelType, bool CompatEnabled), Type[]> cache)
     {
-        if (cache.TryGetValue(modelType, out var cached))
+        var cacheKey = (modelType, MechanismCompatibility.IsEnabled);
+        if (cache.TryGetValue(cacheKey, out var cached))
             return cached;
 
         var powers = new HashSet<Type>();
@@ -201,63 +203,149 @@ internal static class ItemMechanismReader
         }
 
         var result = powers.OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
-        cache[modelType] = result;
+        cache[cacheKey] = result;
         return result;
     }
 
     public static string? ReadCard(CardModel card, string language)
-    {
-        var key = new CardCacheKey(card.Id.ToString(), card.CurrentUpgradeLevel, language);
-        if (CardCache.TryGetValue(key, out var cached))
-            return cached;
+        => ReadCardWithCompleteness(card, language).Text;
 
-        string? text = null;
-        try
+    public static (string? Text, MechanismCompleteness Completeness) ReadCardWithCompleteness(CardModel card, string language)
+    {
+        var cardType = card.GetType();
+        var compat = MechanismCompatibility.IsEnabled;
+        (string? Text, MechanismCompleteness Completeness) baseResult;
+        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(cardType)
+            && MechanismCompatibility.TryReadDeclaredMechanism(cardType, card, language) is { } liveDeclared)
         {
-            text = DescribeCard(card, out var gap);
-            if (gap is not null)
+            baseResult = (liveDeclared, MechanismCompleteness.Complete);
+        }
+        else
+        {
+            var key = new CardCacheKey(card.Id.ToString(), card.CurrentUpgradeLevel, language, compat);
+            if (!CardCache.TryGetValue(key, out baseResult))
             {
-                var id = card.Id.ToString();
-                if (LoggedGaps.TryAdd(id, 0))
-                    Godot.GD.PushWarning($"[sts2agent] Unresolved card rule for {id}: {gap}");
+                string? text = null;
+                var completeness = MechanismCompleteness.Complete;
+                try
+                {
+                    if (MechanismCompatibility.TryReadDeclaredMechanism(cardType, instance: null, language, allowCanonicalFallback: false) is { } declared)
+                    {
+                        text = declared;
+                    }
+                    else
+                    {
+                        text = DescribeCard(card, out var gap);
+                        if (gap is not null)
+                        {
+                            var id = card.Id.ToString();
+                            if (LoggedGaps.TryAdd(id, 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                                Godot.GD.PushWarning($"[sts2agent] Unresolved card rule for {id}: {gap}");
+                            if (compat
+                                && MechanismCompatibility.FindMethodUpToBase(cardType, "OnPlay", typeof(CardModel)) is { } onPlay
+                                && MechanismCompatibility.DescribeFallbackMethod(onPlay, new NativeRuleText()) is { } fallback)
+                            {
+                                var approxLine = $"[approx] On play: {fallback}";
+                                text = string.IsNullOrWhiteSpace(text) ? approxLine : $"{text}\n{approxLine}";
+                                completeness = MechanismCompleteness.Partial;
+                            }
+                            else if (text is not null)
+                            {
+                                completeness = MechanismCompleteness.Partial;
+                            }
+                        }
+                    }
+                }
+                catch (Exception error)
+                {
+                    var id = card.Id.ToString();
+                    if (LoggedGaps.TryAdd(id, 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                        Godot.GD.PushWarning($"[sts2agent] Card mechanism unavailable for {id}: {error.Message}");
+                    return (null, MechanismCompleteness.Unavailable);
+                }
+
+                baseResult = (text, completeness);
+                CardCache[key] = baseResult;
             }
         }
-        catch (Exception error)
+
+        if (compat)
         {
-            var id = card.Id.ToString();
-            if (LoggedGaps.TryAdd(id, 0))
-                Godot.GD.PushWarning($"[sts2agent] Card mechanism unavailable for {id}: {error.Message}");
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+                MechanismCompatibility.CollectInspectableMethods(cardType));
+            if (hasPatches)
+            {
+                return (
+                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                    MechanismCompleteness.Partial);
+            }
         }
 
-        CardCache[key] = text;
-        return text;
+        return baseResult;
     }
 
     public static string? ReadPotion(PotionModel potion, string language)
+        => ReadPotionWithCompleteness(potion, language).Text;
+
+    public static (string? Text, MechanismCompleteness Completeness) ReadPotionWithCompleteness(PotionModel potion, string language)
     {
-        var key = new SimpleCacheKey(potion.Id.ToString(), language);
-        if (PotionCache.TryGetValue(key, out var cached))
-            return cached;
-
-        string? text = null;
-        try
+        var potionType = potion.GetType();
+        var compat = MechanismCompatibility.IsEnabled;
+        (string? Text, MechanismCompleteness Completeness) baseResult;
+        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(potionType)
+            && MechanismCompatibility.TryReadDeclaredMechanism(potionType, potion, language) is { } liveDeclared)
         {
-            text = DescribePotion(potion);
+            baseResult = (liveDeclared, MechanismCompleteness.Complete);
         }
-        catch (Exception error)
+        else
         {
-            var id = potion.Id.ToString();
-            if (LoggedGaps.TryAdd(id, 0))
-                Godot.GD.PushWarning($"[sts2agent] Potion mechanism unavailable for {id}: {error.Message}");
+            var key = new SimpleCacheKey(potion.Id.ToString(), language, compat);
+            if (!PotionCache.TryGetValue(key, out baseResult))
+            {
+                string? text = null;
+                var completeness = MechanismCompleteness.Complete;
+                try
+                {
+                    if (MechanismCompatibility.TryReadDeclaredMechanism(potionType, instance: null, language, allowCanonicalFallback: false) is { } declared)
+                    {
+                        text = declared;
+                    }
+                    else
+                    {
+                        text = DescribePotion(potion);
+                    }
+                }
+                catch (Exception error)
+                {
+                    var id = potion.Id.ToString();
+                    if (LoggedGaps.TryAdd(id, 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                        Godot.GD.PushWarning($"[sts2agent] Potion mechanism unavailable for {id}: {error.Message}");
+                    return (null, MechanismCompleteness.Unavailable);
+                }
+
+                baseResult = (text, completeness);
+                PotionCache[key] = baseResult;
+            }
         }
 
-        PotionCache[key] = text;
-        return text;
+        if (compat)
+        {
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+                MechanismCompatibility.CollectInspectableMethods(potionType));
+            if (hasPatches)
+            {
+                return (
+                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                    MechanismCompleteness.Partial);
+            }
+        }
+
+        return baseResult;
     }
 
     public static string? ReadRelic(RelicModel relic, string language)
     {
-        var key = new SimpleCacheKey(relic.Id.ToString(), language);
+        var key = new SimpleCacheKey(relic.Id.ToString(), language, MechanismCompatibility.IsEnabled);
         if (RelicCache.TryGetValue(key, out var cached))
             return cached;
 
@@ -269,8 +357,9 @@ internal static class ItemMechanismReader
         catch (Exception error)
         {
             var id = relic.Id.ToString();
-            if (LoggedGaps.TryAdd(id, 0))
+            if (LoggedGaps.TryAdd(id, 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
                 Godot.GD.PushWarning($"[sts2agent] Relic mechanism unavailable for {id}: {error.Message}");
+            return null;
         }
 
         RelicCache[key] = text;

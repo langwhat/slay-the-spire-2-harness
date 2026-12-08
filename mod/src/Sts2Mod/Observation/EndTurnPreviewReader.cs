@@ -3,6 +3,7 @@ using System.Reflection;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
@@ -59,220 +60,247 @@ internal static class EndTurnHookRegistry
         "ShouldDieLate",
     ];
 
-    internal static readonly ImmutableHashSet<Type> ModeledModels =
+    private const string RelicsNs = "MegaCrit.Sts2.Core.Models.Relics.";
+    private const string PowersNs = "MegaCrit.Sts2.Core.Models.Powers.";
+    private const string CardsNs = "MegaCrit.Sts2.Core.Models.Cards.";
+    private const string OrbsNs = "MegaCrit.Sts2.Core.Models.Orbs.";
+    private const string PotionsNs = "MegaCrit.Sts2.Core.Models.Potions.";
+    private const string EnchantmentsNs = "MegaCrit.Sts2.Core.Models.Enchantments.";
+    private const string MonstersNs = "MegaCrit.Sts2.Core.Models.Monsters.";
+    private const string AchievementsNs = "MegaCrit.Sts2.Core.Models.Achievements.";
+
+    private static readonly string[] ModeledModelNames =
     [
         // Relics
-        typeof(Orichalcum),
-        typeof(FakeOrichalcum),
-        typeof(CloakClasp),
-        typeof(RippleBasin),
-        typeof(TungstenRod),
-        typeof(BeatingRemnant),
-        typeof(SturdyClamp),
-        typeof(GoldPlatedCables),
+        RelicsNs + "Orichalcum",
+        RelicsNs + "FakeOrichalcum",
+        RelicsNs + "CloakClasp",
+        RelicsNs + "RippleBasin",
+        RelicsNs + "TungstenRod",
+        RelicsNs + "BeatingRemnant",
+        RelicsNs + "SturdyClamp",
+        RelicsNs + "GoldPlatedCables",
         // Powers
-        typeof(PlatingPower),
-        typeof(RegenPower),
-        typeof(FeelNoPainPower),
-        typeof(ShadowmeldPower),
-        typeof(ConstrictPower),
-        typeof(DemisePower),
-        typeof(MagicBombPower),
-        typeof(DisintegrationPower),
-        typeof(DoomPower),
-        typeof(WuppysLoyaltyPower),
-        typeof(DieForYouPower),
-        typeof(IntangiblePower),
-        typeof(SlipperyPower),
-        typeof(BufferPower),
-        typeof(BarricadePower),
-        typeof(BlurPower),
-        typeof(BurrowedPower),
-        typeof(ExtraTurnPower),
+        PowersNs + "PlatingPower",
+        PowersNs + "RegenPower",
+        PowersNs + "FeelNoPainPower",
+        PowersNs + "ShadowmeldPower",
+        PowersNs + "ConstrictPower",
+        PowersNs + "DemisePower",
+        PowersNs + "MagicBombPower",
+        PowersNs + "DisintegrationPower",
+        PowersNs + "DoomPower",
+        PowersNs + "WuppysLoyaltyPower",
+        PowersNs + "DieForYouPower",
+        PowersNs + "IntangiblePower",
+        PowersNs + "SlipperyPower",
+        PowersNs + "BufferPower",
+        PowersNs + "BarricadePower",
+        PowersNs + "BlurPower",
+        PowersNs + "BurrowedPower",
+        PowersNs + "ExtraTurnPower",
         // Cards (OnTurnEndInHand & BeforeSideTurnEnd)
-        typeof(Burn),
-        typeof(Decay),
-        typeof(Infection),
-        typeof(Toxic),
-        typeof(Wither),
-        typeof(BadLuck),
-        typeof(Beckon),
-        typeof(Regret),
-        typeof(Debt),
-        typeof(Doubt),
-        typeof(Shame),
+        CardsNs + "Burn",
+        CardsNs + "Decay",
+        CardsNs + "Infection",
+        CardsNs + "Toxic",
+        CardsNs + "Wither",
+        CardsNs + "BadLuck",
+        CardsNs + "Beckon",
+        CardsNs + "Regret",
+        CardsNs + "Debt",
+        CardsNs + "Doubt",
+        CardsNs + "Shame",
         // Orbs
-        typeof(FrostOrb),
-        typeof(DarkOrb),
+        OrbsNs + "FrostOrb",
+        OrbsNs + "DarkOrb",
         // Death prevention (checked conditionally when baseline reaches 0 HP)
-        typeof(FairyInABottle),
-        typeof(LizardTail),
+        PotionsNs + "FairyInABottle",
+        RelicsNs + "LizardTail",
     ];
 
-    internal static readonly ImmutableHashSet<Type> UncertainModels =
+    private static readonly string[] UncertainModelNames =
     [
         // Stage 1 auto post-play
-        typeof(HowlFromBeyond),
-        typeof(IAmInvincible),
-        typeof(SimpletonPower),
-        typeof(StampedePower),
+        CardsNs + "HowlFromBeyond",
+        CardsNs + "IAmInvincible",
+        PowersNs + "SimpletonPower",
+        PowersNs + "StampedePower",
         // End-of-turn extra turn / hand exhaust
-        typeof(PaelsEye),
+        RelicsNs + "PaelsEye",
         // End-of-turn enemy/player damage, orb evoke, or power application before enemy turn
-        typeof(HailstormPower),
-        typeof(TheBombPower),
-        typeof(StoneCalendar),
-        typeof(ObsidianVice),
-        typeof(ScreamingFlagon),
-        typeof(SandpitPower),
-        typeof(ConsumingShadowPower),
-        typeof(ParryingShield),
-        typeof(InsatiableDominionPower),
-        typeof(LagavulinMatriarchDominionPower),
-        typeof(TenderPower),
+        PowersNs + "HailstormPower",
+        PowersNs + "TheBombPower",
+        RelicsNs + "StoneCalendar",
+        RelicsNs + "ObsidianVice",
+        RelicsNs + "ScreamingFlagon",
+        PowersNs + "SandpitPower",
+        PowersNs + "ConsumingShadowPower",
+        RelicsNs + "ParryingShield",
+        PowersNs + "InsatiableDominionPower",
+        PowersNs + "LagavulinMatriarchDominionPower",
+        PowersNs + "TenderPower",
         // End-of-turn ethereal exhaust triggers
-        typeof(DarkEmbracePower),
-        typeof(JossPaper),
-        typeof(CharonsAshes),
-        typeof(ForgottenSoul),
-        typeof(BurningSticks),
+        PowersNs + "DarkEmbracePower",
+        RelicsNs + "JossPaper",
+        RelicsNs + "CharonsAshes",
+        RelicsNs + "ForgottenSoul",
+        RelicsNs + "BurningSticks",
         // Random-target / AOE turn-end orbs
-        typeof(LightningOrb),
-        typeof(GlassOrb),
+        OrbsNs + "LightningOrb",
+        OrbsNs + "GlassOrb",
         // Damage-triggered counterattacks, instant death, draw, or player-turn healing
-        typeof(ThornsPower),
-        typeof(FlameBarrierPower),
-        typeof(ReflectPower),
-        typeof(InfernoPower),
-        typeof(TheGambitPower),
-        typeof(CentennialPuzzle),
-        typeof(DemonTongue),
+        PowersNs + "ThornsPower",
+        PowersNs + "FlameBarrierPower",
+        PowersNs + "ReflectPower",
+        PowersNs + "InfernoPower",
+        PowersNs + "TheGambitPower",
+        RelicsNs + "CentennialPuzzle",
+        RelicsNs + "DemonTongue",
         // End-of-turn block-gain / Osty HP-loss AOE damage
-        typeof(JuggernautPower),
-        typeof(NecroMasteryPower),
+        PowersNs + "JuggernautPower",
+        PowersNs + "NecroMasteryPower",
     ];
 
     // Models whose overrides on audited hooks do not change player HP, player block,
     // or incoming enemy attack damage between clicking End Turn and next player turn start.
-    internal static readonly ImmutableHashSet<Type> BenignModels =
+    private static readonly string[] BenignModelNames =
     [
         // Relics & enchantments affecting next-turn setup or card costs only
-        typeof(PaelsTears),
-        typeof(Storyteller),
-        typeof(ArtOfWar),
-        typeof(Kusarigama),
-        typeof(LunarPastry),
-        typeof(Bookmark),
-        typeof(SlumberingEssence),
-        typeof(EmotionChip),
-        typeof(LavaLamp),
-        typeof(SelfFormingClay),
-        typeof(TheBoot),
+        RelicsNs + "PaelsTears",
+        RelicsNs + "Storyteller",
+        RelicsNs + "ArtOfWar",
+        RelicsNs + "Kusarigama",
+        RelicsNs + "LunarPastry",
+        RelicsNs + "Bookmark",
+        EnchantmentsNs + "SlumberingEssence",
+        RelicsNs + "EmotionChip",
+        RelicsNs + "LavaLamp",
+        RelicsNs + "SelfFormingClay",
+        RelicsNs + "TheBoot",
         // Enemy-side HP-loss / damage-reaction hooks (only trigger if enemy takes damage,
         // which is already flagged uncertain whenever end-of-turn enemy damage is present)
-        typeof(LagavulinMatriarch),
-        typeof(AsleepPower),
-        typeof(CurlUpPower),
-        typeof(FlutterPower),
-        typeof(HardenedShellPower),
-        typeof(HardToKillPower),
-        typeof(ImpaledPower),
-        typeof(PlowPower),
-        typeof(ShriekPower),
-        typeof(SlumberPower),
-        typeof(PersonalHivePower),
-        typeof(RupturePower),
+        MonstersNs + "LagavulinMatriarch",
+        PowersNs + "AsleepPower",
+        PowersNs + "CurlUpPower",
+        PowersNs + "FlutterPower",
+        PowersNs + "HardenedShellPower",
+        PowersNs + "HardToKillPower",
+        PowersNs + "ImpaledPower",
+        PowersNs + "PlowPower",
+        PowersNs + "ShriekPower",
+        PowersNs + "SlumberPower",
+        PowersNs + "PersonalHivePower",
+        PowersNs + "RupturePower",
         // Powers whose AfterSideTurnEnd only ticks down / cleans up after enemy turn
         // or affects player-turn card plays / next-turn resources
-        typeof(AmnesiaPower),
-        typeof(BattlewornDummyTimeLimitPower),
-        typeof(BorrowedTimePower),
-        typeof(BurstPower),
-        typeof(ChainsOfBindingPower),
-        typeof(ColossusPower),
-        typeof(ConcoctPower),
-        typeof(ConquerorPower),
-        typeof(CorrosiveWavePower),
-        typeof(CoveredPower),
-        typeof(DebilitatePower),
-        typeof(DislikeYouPower),
-        typeof(DoubleDamagePower),
-        typeof(DuplicationPower),
-        typeof(EncorePower),
-        typeof(EscapeArtistPower),
-        typeof(FlankingPower),
-        typeof(FrailPower),
-        typeof(GravityPower),
-        typeof(HatchPower),
-        typeof(HellraiserPower),
-        typeof(HighVoltagePower),
-        typeof(InterceptPower),
-        typeof(JugglingPower),
-        typeof(KiVersePower),
-        typeof(KnockdownPower),
-        typeof(MonologuePower),
-        typeof(NemesisPower),
-        typeof(NoBlockPower),
-        typeof(NoDrawPower),
-        typeof(NoEnergyGainPower),
-        typeof(OblivionPower),
-        typeof(OneTwoPunchPower),
-        typeof(PaleBlueDotPower),
-        typeof(PanachePower),
-        typeof(QuietusPower),
-        typeof(RagePower),
-        typeof(ReboundPower),
-        typeof(RetainHandPower),
-        typeof(RingingPower),
-        typeof(RitualPower),
-        typeof(ShowOffPower),
+        PowersNs + "AmnesiaPower",
+        PowersNs + "BattlewornDummyTimeLimitPower",
+        PowersNs + "BorrowedTimePower",
+        PowersNs + "BurstPower",
+        PowersNs + "ChainsOfBindingPower",
+        PowersNs + "ColossusPower",
+        PowersNs + "ConcoctPower",
+        PowersNs + "ConquerorPower",
+        PowersNs + "CorrosiveWavePower",
+        PowersNs + "CoveredPower",
+        PowersNs + "DebilitatePower",
+        PowersNs + "DislikeYouPower",
+        PowersNs + "DoubleDamagePower",
+        PowersNs + "DuplicationPower",
+        PowersNs + "EncorePower",
+        PowersNs + "EscapeArtistPower",
+        PowersNs + "FlankingPower",
+        PowersNs + "FrailPower",
+        PowersNs + "GravityPower",
+        PowersNs + "HatchPower",
+        PowersNs + "HellraiserPower",
+        PowersNs + "HighVoltagePower",
+        PowersNs + "InterceptPower",
+        PowersNs + "JugglingPower",
+        PowersNs + "KiVersePower",
+        PowersNs + "KnockdownPower",
+        PowersNs + "MonologuePower",
+        PowersNs + "NemesisPower",
+        PowersNs + "NoBlockPower",
+        PowersNs + "NoDrawPower",
+        PowersNs + "NoEnergyGainPower",
+        PowersNs + "OblivionPower",
+        PowersNs + "OneTwoPunchPower",
+        PowersNs + "PaleBlueDotPower",
+        PowersNs + "PanachePower",
+        PowersNs + "QuietusPower",
+        PowersNs + "RagePower",
+        PowersNs + "ReboundPower",
+        PowersNs + "RetainHandPower",
+        PowersNs + "RingingPower",
+        PowersNs + "RitualPower",
+        PowersNs + "ShowOffPower",
         // AfterCardExhausted / AfterBlockGained / AfterCurrentHpChanged listeners that do not
         // alter single-player end-of-turn HP, block, or enemy attack resolution
-        typeof(DrumOfBattle),
-        typeof(Midnight),
-        typeof(SkillIronclad1Achievement),
-        typeof(BeaconOfHopePower),
-        typeof(Crusher),
-        typeof(Rocket),
-        typeof(MeatOnTheBone),
-        typeof(RedSkull),
-        typeof(MegaCrit.Sts2.Core.Models.Relics.Wuppy),
-        typeof(ShrinkPower),
-        typeof(SicEmPower),
-        typeof(SkittishPower),
-        typeof(SmoggyPower),
-        typeof(StranglePower),
-        typeof(TaintedPower),
-        typeof(TangledPower),
-        typeof(TerritorialPower),
-        typeof(UnderworldPower),
-        typeof(VulnerablePower),
-        typeof(WeakPower),
+        CardsNs + "DrumOfBattle",
+        CardsNs + "Midnight",
+        AchievementsNs + "SkillIronclad1Achievement",
+        PowersNs + "BeaconOfHopePower",
+        MonstersNs + "Crusher",
+        MonstersNs + "Rocket",
+        RelicsNs + "MeatOnTheBone",
+        RelicsNs + "RedSkull",
+        RelicsNs + "Wuppy",
+        PowersNs + "ShrinkPower",
+        PowersNs + "SicEmPower",
+        PowersNs + "SkittishPower",
+        PowersNs + "SmoggyPower",
+        PowersNs + "StranglePower",
+        PowersNs + "TaintedPower",
+        PowersNs + "TangledPower",
+        PowersNs + "TerritorialPower",
+        PowersNs + "UnderworldPower",
+        PowersNs + "VulnerablePower",
+        PowersNs + "WeakPower",
         // Temporary stat powers (TemporaryDexterity/Strength/Focus/Thorns revert at Owner.Side end;
         // Stage 3 orb passives already read current Focus before Stage 4, and enemy Strength reverts after enemy attacks)
-        typeof(AnticipatePower),
-        typeof(ChoBarbsPower),
-        typeof(CoordinatePower),
-        typeof(CrushUnderPower),
-        typeof(DarkShacklesPower),
-        typeof(DyingStarPower),
-        typeof(EnfeeblingTouchPower),
-        typeof(FadePower),
-        typeof(FeedingFrenzyPower),
-        typeof(FlexPotionPower),
-        typeof(FocusedStrikePower),
-        typeof(HelicalDartPower),
-        typeof(HotfixPower),
-        typeof(HyperbeamFocusDownPower),
-        typeof(ManglePower),
-        typeof(MonarchsGazeStrengthDownPower),
-        typeof(PiercingWailPower),
-        typeof(ReptileTrinketPower),
-        typeof(SetupStrikePower),
-        typeof(ShacklingPotionPower),
-        typeof(SpeedPotionPower),
-        typeof(SynchronizePower),
+        PowersNs + "AnticipatePower",
+        PowersNs + "ChoBarbsPower",
+        PowersNs + "CoordinatePower",
+        PowersNs + "CrushUnderPower",
+        PowersNs + "DarkShacklesPower",
+        PowersNs + "DyingStarPower",
+        PowersNs + "EnfeeblingTouchPower",
+        PowersNs + "FadePower",
+        PowersNs + "FeedingFrenzyPower",
+        PowersNs + "FlexPotionPower",
+        PowersNs + "FocusedStrikePower",
+        PowersNs + "HelicalDartPower",
+        PowersNs + "HotfixPower",
+        PowersNs + "HyperbeamFocusDownPower",
+        PowersNs + "ManglePower",
+        PowersNs + "MonarchsGazeStrengthDownPower",
+        PowersNs + "PiercingWailPower",
+        PowersNs + "ReptileTrinketPower",
+        PowersNs + "SetupStrikePower",
+        PowersNs + "ShacklingPotionPower",
+        PowersNs + "SpeedPotionPower",
+        PowersNs + "SynchronizePower",
     ];
+
+    internal static readonly ImmutableHashSet<Type> ModeledModels;
+    internal static readonly ImmutableHashSet<Type> UncertainModels;
+    internal static readonly ImmutableHashSet<Type> BenignModels;
+    internal static readonly ImmutableArray<string> UnresolvedBaselineTypes;
+
+    static EndTurnHookRegistry()
+    {
+        ModeledModels = MechanismCompatibility.ResolveModelTypeSet(ModeledModelNames, out var missingModeled);
+        UncertainModels = MechanismCompatibility.ResolveModelTypeSet(UncertainModelNames, out var missingUncertain);
+        BenignModels = MechanismCompatibility.ResolveModelTypeSet(BenignModelNames, out var missingBenign);
+        UnresolvedBaselineTypes = [.. missingModeled, .. missingUncertain, .. missingBenign];
+        if (UnresolvedBaselineTypes.Length > 0 && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+        {
+            Godot.GD.PushWarning(
+                $"[sts2agent] Unresolved EndTurnHookRegistry model types ({UnresolvedBaselineTypes.Length}): {string.Join(", ", UnresolvedBaselineTypes)}");
+        }
+    }
 
     private static readonly ImmutableHashSet<Type> BaseModelTypes =
     [
@@ -287,19 +315,28 @@ internal static class EndTurnHookRegistry
         typeof(PotionModel),
     ];
 
-    internal static bool OverridesAnyAuditedHook(Type type)
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, MethodInfo[]> AuditedHookMethodCache = new();
+
+    internal static MethodInfo[] GetAuditedHookMethods(Type type)
     {
-        for (var current = type; current is not null && !BaseModelTypes.Contains(current); current = current.BaseType)
+        return AuditedHookMethodCache.GetOrAdd(type, static t =>
         {
-            foreach (var method in current.GetMethods(
-                BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+            var methods = new List<MethodInfo>();
+            for (var current = t; current is not null && !BaseModelTypes.Contains(current); current = current.BaseType)
             {
-                if (method.IsVirtual && !method.IsSpecialName && AuditedHooks.Contains(method.Name))
-                    return true;
+                foreach (var method in current.GetMethods(
+                    BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly))
+                {
+                    if (method.IsVirtual && !method.IsSpecialName && AuditedHooks.Contains(method.Name))
+                        methods.Add(method);
+                }
             }
-        }
-        return false;
+            return methods.ToArray();
+        });
     }
+
+    internal static bool OverridesAnyAuditedHook(Type type)
+        => GetAuditedHookMethods(type).Length > 0;
 }
 
 /// <summary>
@@ -308,11 +345,44 @@ internal static class EndTurnHookRegistry
 /// </summary>
 internal static class EndTurnPreviewReader
 {
+    private static readonly MethodBase[] SharedEndTurnCommandMethods = CollectSharedEndTurnCommandMethods();
+
+    private static MethodBase[] CollectSharedEndTurnCommandMethods()
+    {
+        const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static | BindingFlags.DeclaredOnly;
+        var methods = new List<MethodBase>();
+        void AddByNames(Type type, params string[] names)
+        {
+            foreach (var m in type.GetMethods(staticFlags))
+            {
+                if (names.Contains(m.Name, StringComparer.Ordinal))
+                    methods.Add(m);
+            }
+        }
+        AddByNames(typeof(CreatureCmd), "GainBlock", "LoseBlock", "Damage", "Heal");
+        AddByNames(typeof(PlayerCmd), "LoseHp");
+        AddByNames(
+            typeof(Hook),
+            nameof(Hook.ModifyPreBlockDamageTarget),
+            nameof(Hook.ModifyUnblockedDamageTarget),
+            nameof(Hook.ModifyHpLost),
+            nameof(Hook.ModifyBlock),
+            nameof(Hook.ModifyOrbPassiveTriggerCount),
+            nameof(Hook.ShouldClearBlock),
+            nameof(Hook.ShouldTakeExtraTurn),
+            nameof(Hook.ShouldDie));
+        return methods.ToArray();
+    }
+
     private static readonly PropertyInfo? BeatingRemnantDamageProp =
-        AccessTools.Property(typeof(BeatingRemnant), "DamageReceivedThisTurn");
+        MechanismCompatibility.ResolveModelType("MegaCrit.Sts2.Core.Models.Relics.BeatingRemnant") is { } beatingRemnantType
+            ? AccessTools.Property(beatingRemnantType, "DamageReceivedThisTurn")
+            : null;
 
     private static readonly PropertyInfo? BurningSticksUsedProp =
-        AccessTools.Property(typeof(BurningSticks), "WasUsedThisCombat");
+        MechanismCompatibility.ResolveModelType("MegaCrit.Sts2.Core.Models.Relics.BurningSticks") is { } burningSticksType
+            ? AccessTools.Property(burningSticksType, "WasUsedThisCombat")
+            : null;
 
     private static readonly ImmutableHashSet<string> EnemyLightningDamageReactionHooks =
     [
@@ -1125,6 +1195,37 @@ internal static class EndTurnPreviewReader
             ? singleTargetHp + singleTargetBlock
             : 0;
         var hasPreEnemyTurnEnemyRisk = lightningTargetUncertain || hasUnmodeledTurnEndHandCard;
+        var externalPatchInvalidatesBaseline = false;
+        if (MechanismCompatibility.IsEnabled)
+        {
+            var sharedPatchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners(SharedEndTurnCommandMethods);
+            if (sharedPatchOwners.Count > 0)
+            {
+                externalPatchInvalidatesBaseline = true;
+                hasPreEnemyTurnEnemyRisk = true;
+                uncertain.Add($"external mod patch ({string.Join(", ", sharedPatchOwners)}) on shared end-turn combat command");
+            }
+        }
+        if (MechanismCompatibility.IsEnabled && !takesExtraTurn && !combatEndsInOrbStage && !combatEndsBeforeEnemyTurn)
+        {
+            foreach (var enemy in livingEnemies)
+            {
+                if (enemy.Monster is not { NextMove: { } nextMove } monster)
+                    continue;
+                if (!EnemyMechanismReader.IsPublicMove(nextMove))
+                    continue;
+                if (EnemyMechanismReader.ReadMoveHandlerMethod(nextMove) is { } handler)
+                {
+                    var movePatchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners([handler]);
+                    if (movePatchOwners.Count > 0)
+                    {
+                        externalPatchInvalidatesBaseline = true;
+                        hasPreEnemyTurnEnemyRisk = true;
+                        uncertain.Add($"external mod patch ({string.Join(", ", movePatchOwners)}) on enemy move: {FormatModel(monster)}.{nextMove.Id}");
+                    }
+                }
+            }
+        }
         var activeSandpits = new List<SandpitPower>();
         ScanActiveModels(
             run,
@@ -1146,6 +1247,7 @@ internal static class EndTurnPreviewReader
             provableSoloTargetEffectivePool,
             activeSandpits,
             ref hasPreEnemyTurnEnemyRisk,
+            ref externalPatchInvalidatesBaseline,
             uncertain);
 
         var sandpitLethal = false;
@@ -1217,6 +1319,7 @@ internal static class EndTurnPreviewReader
             BlockRetentionCap = blockRetentionCap,
             NextTurnStartSelfDamages = nextTurnStartSelfDamages.ToImmutable(),
             DeathPreventionFactor = FindPlayerDeathPreventer(combat, actor),
+            ExternalPatchInvalidatesBaseline = externalPatchInvalidatesBaseline,
             UncertainFactors = [.. uncertain],
         };
 
@@ -1276,13 +1379,29 @@ internal static class EndTurnPreviewReader
         int provableSoloTargetEffectivePool,
         List<SandpitPower> activeSandpits,
         ref bool hasPreEnemyTurnEnemyRisk,
+        ref bool externalPatchInvalidatesBaseline,
         List<string> uncertain)
     {
+        var compatEnabled = MechanismCompatibility.IsEnabled;
         foreach (var model in combat.IterateHookListeners())
         {
             var type = model.GetType();
-            if (!EndTurnHookRegistry.OverridesAnyAuditedHook(type))
+            var auditedMethods = EndTurnHookRegistry.GetAuditedHookMethods(type);
+            if (auditedMethods.Length == 0)
                 continue;
+
+            // External Harmony patches on any audited end-turn hook invalidate modeled/benign assumptions.
+            if (compatEnabled)
+            {
+                var patchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners(auditedMethods);
+                if (patchOwners.Count > 0)
+                {
+                    externalPatchInvalidatesBaseline = true;
+                    hasPreEnemyTurnEnemyRisk = true;
+                    uncertain.Add($"external mod patch ({string.Join(", ", patchOwners)}) on end-of-turn hook: {FormatModel(model)}");
+                }
+            }
+
             if (EndTurnHookRegistry.ModeledModels.Contains(type) || EndTurnHookRegistry.BenignModels.Contains(type))
                 continue;
 

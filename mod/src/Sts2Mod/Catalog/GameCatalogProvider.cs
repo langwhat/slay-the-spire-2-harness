@@ -222,9 +222,13 @@ internal sealed class GameCatalogProvider
             () =>
             {
                 ImmutableArray<MechanismView>? mechanisms = null;
-                if (PowerMechanismReader.Read(canonical.GetType(), language) is { } rule)
+                var (rule, completeness) = PowerMechanismReader.ReadWithCompleteness(canonical.GetType(), language, instance: canonical);
+                if (rule is not null)
                 {
-                    mechanisms = [new MechanismView(MechanismKind.Power, id, title, rule, "catalog")];
+                    mechanisms = [new MechanismView(MechanismKind.Power, id, title, rule, "catalog")
+                    {
+                        Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
+                    }];
                 }
                 return new PowerDefinition(id, title, new NativePower(id, title, text, type)
                 {
@@ -247,9 +251,13 @@ internal sealed class GameCatalogProvider
             () =>
             {
                 ImmutableArray<MechanismView>? mechanisms = null;
-                if (ModifierMechanismReader.ReadOrb(canonical, language) is { } rule)
+                var (rule, completeness) = ModifierMechanismReader.ReadOrbWithCompleteness(canonical, language);
+                if (rule is not null)
                 {
-                    mechanisms = [new MechanismView(MechanismKind.Orb, id, title, rule, "catalog")];
+                    mechanisms = [new MechanismView(MechanismKind.Orb, id, title, rule, "catalog")
+                    {
+                        Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
+                    }];
                 }
                 return new OrbDefinition(id, title, new NativeOrb(id, title, text)
                 {

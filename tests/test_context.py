@@ -6,6 +6,7 @@ from sts2_harness.client.models import (
     CardEntry,
     CombatState,
     DecisionOwner,
+    MechanismCompleteness,
     MechanismKind,
     MechanismView,
     Observation,
@@ -186,6 +187,82 @@ def test_mechanisms_are_once_delivered_without_owners_and_restore_after_compacti
     context.append_task(CombatActInput(), changed)
     update = json.loads(context.model_input()[-1].text)["observation"]
     assert update["mechanisms"][0]["text"] == "Changed native rule"
+
+
+def test_power_downgraded_from_complete_to_partial_retains_native_hover_tip() -> None:
+    observation = Observation.model_validate_json(COMBAT)
+    hover_tip = MechanismView(
+        kind=MechanismKind.POWER,
+        definition_id="POWER.THORNS_POWER",
+        name="Thorns",
+        owner="c1",
+        text="Deal damage back when hit.",
+    )
+    complete_rule = MechanismView(
+        kind=MechanismKind.OTHER,
+        definition_id="POWER.THORNS_POWER",
+        name="Thorns",
+        owner="c1",
+        text="After damage resolves: deal stacks Unpowered damage.",
+    )
+    partial_rule = complete_rule.model_copy(
+        update={
+            "text": (
+                "After damage resolves: deal stacks Unpowered damage.\n"
+                "Mod patch (thirdparty): modifies behavior"
+            ),
+            "completeness": MechanismCompleteness.PARTIAL,
+        }
+    )
+    first_obs = observation.model_copy(update={"mechanisms": (hover_tip, complete_rule)})
+    context = Context(DecisionOwner.COMBAT)
+    context.append_task(CombatActInput(), first_obs)
+    first_mechs = json.loads(context.model_input()[-1].text)["observation"]["mechanisms"]
+    assert [m["kind"] for m in first_mechs] == ["other"]
+
+    state = observation.state
+    assert isinstance(state, CombatState)
+    downgraded_obs = observation.model_copy(
+        update={
+            "state": state.model_copy(update={"turn": 2}),
+            "mechanisms": (hover_tip, partial_rule),
+        }
+    )
+    context.append_task(CombatActInput(), downgraded_obs)
+    next_mechs = json.loads(context.model_input()[-1].text)["observation"]["mechanisms"]
+    kinds = {m["kind"] for m in next_mechs}
+    assert kinds == {"power", "other"}
+    assert any(
+        m["kind"] == "power" and m["text"] == "Deal damage back when hit." for m in next_mechs
+    )
+    assert any(m["kind"] == "other" and m.get("completeness") == "partial" for m in next_mechs)
+
+    # Order-independence when both Complete and Partial entries exist for the same power ID,
+    # and hover-tip retention when a previously Complete rule disappears (omitted on downgrade).
+    mixed_obs = observation.model_copy(
+        update={
+            "state": state.model_copy(update={"turn": 3}),
+            "mechanisms": (partial_rule, complete_rule, hover_tip),
+        }
+    )
+    context2 = Context(DecisionOwner.COMBAT)
+    context2.append_task(CombatActInput(), mixed_obs)
+    mixed_mechs = json.loads(context2.model_input()[-1].text)["observation"]["mechanisms"]
+    assert any(m["kind"] == "power" for m in mixed_mechs)
+
+    omitted_obs = observation.model_copy(
+        update={
+            "state": state.model_copy(update={"turn": 4}),
+            "mechanisms": (hover_tip,),
+        }
+    )
+    context3 = Context(DecisionOwner.COMBAT)
+    context3.append_task(CombatActInput(), first_obs)
+    context3.append_task(CombatActInput(), omitted_obs)
+    omitted_mechs = json.loads(context3.model_input()[-1].text)["observation"]["mechanisms"]
+    assert any(
+        m["kind"] == "power" and m["text"] == "Deal damage back when hit." for m in omitted_mechs
+    )
 
 
 def test_card_rewards_prefers_explicit_offer_refs_and_hides_them_from_model_input() -> None:

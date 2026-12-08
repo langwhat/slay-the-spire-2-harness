@@ -161,16 +161,65 @@ internal static class EventMechanismReader
         IReadOnlyList<(string Title, EventOption Option)> visibleOptions,
         bool isFakeMerchant,
         Action<EventOption, EnchantmentModel>? publishEnchantment = null,
-        Action<EventOption, Type>? publishRelic = null)
+        Action<EventOption, Type>? publishRelic = null,
+        string language = "")
     {
         var eventId = activeEvent.Id.ToString();
         try
         {
+            var compat = MechanismCompatibility.IsEnabled;
+            var eventType = activeEvent.GetType();
+            var optionMethods = compat ? new List<MethodBase>() : null;
+
+            if (MechanismCompatibility.TryReadDeclaredMechanism(eventType, activeEvent, language) is { } declared)
+            {
+                if (publishEnchantment is not null || publishRelic is not null || compat)
+                {
+                    var enchantments = new HashSet<EnchantmentModel>();
+                    var relics = publishRelic is not null ? new HashSet<Type>() : null;
+                    foreach (var (_, option) in visibleOptions)
+                    {
+                        if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
+                            continue;
+                        var resolvedMethod = UnwrapOptionMethod(activeEvent, onChosen);
+                        optionMethods?.Add(onChosen.Method);
+                        optionMethods?.Add(resolvedMethod);
+                        if (publishEnchantment is null && publishRelic is null)
+                            continue;
+                        enchantments.Clear();
+                        relics?.Clear();
+                        var (_, gap) = DescribeOption(activeEvent, option, onChosen, enchantments, relics);
+                        if (gap is not null)
+                            continue;
+                        foreach (var enchantment in enchantments)
+                            publishEnchantment?.Invoke(option, enchantment);
+                        if (relics is not null)
+                        {
+                            foreach (var relicType in relics)
+                                publishRelic?.Invoke(option, relicType);
+                        }
+                    }
+                }
+
+                if (compat && optionMethods is { Count: > 0 })
+                {
+                    var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(optionMethods);
+                    if (hasPatches)
+                    {
+                        return (
+                            MechanismCompatibility.AppendExternalPatchLines(declared, patchLines),
+                            MechanismCompleteness.Partial);
+                    }
+                }
+
+                return (declared, MechanismCompleteness.Complete);
+            }
+
             // Method IL bodies are cached by MethodInfo; dynamic option values are always rendered
             // against the live activeEvent instance so stateful events (e.g. AbyssalBaths) stay fresh.
             var lines = new List<string>();
             var gapCount = 0;
-            if (isFakeMerchant && DescribeFakeMerchant(activeEvent.GetType()) is { } merchantLine)
+            if (isFakeMerchant && DescribeFakeMerchant(eventType) is { } merchantLine)
                 lines.Add(merchantLine);
 
             if (!activeEvent.IsFinished && activeEvent is not MegaCrit.Sts2.Core.Models.Events.TheArchitect)
@@ -181,6 +230,9 @@ internal static class EventMechanismReader
                 {
                     if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
                         continue;
+                    var resolvedMethod = UnwrapOptionMethod(activeEvent, onChosen);
+                    optionMethods?.Add(onChosen.Method);
+                    optionMethods?.Add(resolvedMethod);
                     if (activeEvent is AncientEventModel && option.Relic is not null && IsSimpleAncientRelicPick(onChosen.Method))
                         continue;
 
@@ -190,9 +242,11 @@ internal static class EventMechanismReader
                     if (gap is not null)
                     {
                         gapCount++;
-                        var gapKey = $"{eventId}:{onChosen.Method.Name}:{gap}";
+                        var gapKey = $"{eventId}:{resolvedMethod.Name}:{gap}";
                         if (LoggedGaps.TryAdd(gapKey, 0))
                             PushWarning($"[sts2agent] Unresolved native event option rule for {gapKey}");
+                        if (compat && MechanismCompatibility.DescribeFallbackMethod(resolvedMethod, new NativeRuleText()) is { } fallback)
+                            lines.Add($"Option [{title}]: [approx] {fallback}");
                         continue;
                     }
 
@@ -206,6 +260,16 @@ internal static class EventMechanismReader
                         foreach (var relicType in relics)
                             publishRelic?.Invoke(option, relicType);
                     }
+                }
+            }
+
+            if (compat && optionMethods is { Count: > 0 })
+            {
+                var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(optionMethods);
+                if (hasPatches)
+                {
+                    lines.AddRange(patchLines);
+                    gapCount++;
                 }
             }
 
@@ -308,15 +372,9 @@ internal static class EventMechanismReader
         return true;
     }
 
-    private static (string? Summary, string? Gap) DescribeOption(
-        EventModel activeEvent,
-        EventOption option,
-        Delegate onChosen,
-        HashSet<EnchantmentModel> enchantments,
-        HashSet<Type>? referencedRelics = null)
+    private static MethodInfo UnwrapOptionMethod(EventModel activeEvent, Delegate onChosen)
     {
         var method = onChosen.Method;
-        var closureTarget = onChosen.Target is { } target && !ReferenceEquals(target, activeEvent) ? target : null;
         if (method.DeclaringType != activeEvent.GetType() && method.DeclaringType?.DeclaringType == activeEvent.GetType())
         {
             var wrapper = NativeRuleBody.Read(method);
@@ -324,9 +382,20 @@ internal static class EventMechanismReader
                 .Select(step => step.Call.Method as MethodInfo)
                 .FirstOrDefault(m => m is not null && m.DeclaringType == activeEvent.GetType() && m.ReturnType == typeof(Task));
             if (forwarded is not null)
-                return DescribeOptionMethod(activeEvent, option, forwarded, enchantments: enchantments, closureTarget: closureTarget, referencedRelics: referencedRelics);
+                return forwarded;
         }
+        return method;
+    }
 
+    private static (string? Summary, string? Gap) DescribeOption(
+        EventModel activeEvent,
+        EventOption option,
+        Delegate onChosen,
+        HashSet<EnchantmentModel> enchantments,
+        HashSet<Type>? referencedRelics = null)
+    {
+        var closureTarget = onChosen.Target is { } target && !ReferenceEquals(target, activeEvent) ? target : null;
+        var method = UnwrapOptionMethod(activeEvent, onChosen);
         return DescribeOptionMethod(activeEvent, option, method, enchantments: enchantments, closureTarget: closureTarget, referencedRelics: referencedRelics);
     }
 

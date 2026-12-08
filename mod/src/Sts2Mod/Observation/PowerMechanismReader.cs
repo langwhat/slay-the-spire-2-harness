@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Godot;
 using MegaCrit.Sts2.Core.Models;
+using Sts2Mod.Core.Observation;
 
 namespace Sts2Mod.Observation;
 
@@ -14,9 +15,10 @@ internal static class PowerMechanismReader
         int AscensionLevel,
         bool IsDread,
         MegaCrit.Sts2.Core.Runs.GameMode Mode,
-        bool IncludeMultiplayerScale);
+        bool IncludeMultiplayerScale,
+        bool CompatEnabled);
 
-    private static readonly ConcurrentDictionary<CacheKey, string?> Cache = new();
+    private static readonly ConcurrentDictionary<CacheKey, (string? Text, MechanismCompleteness Completeness)> Cache = new();
     private static readonly ConcurrentDictionary<CacheKey, bool> StandaloneCache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
 
@@ -31,29 +33,29 @@ internal static class PowerMechanismReader
         if (!typeof(PowerModel).IsAssignableFrom(powerType) || powerType.IsAbstract)
             return false;
 
-        string id;
-        try
-        {
-            id = ModelDb.GetId(powerType).ToString();
-        }
-        catch
-        {
-            return false;
-        }
+        var id = MechanismCompatibility.SafeModelId(powerType);
 
         var runState = MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState();
         var ascension = runState?.AscensionLevel ?? 0;
         var mode = runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard;
         var isDread = MegaCrit.Sts2.Core.Helpers.AscensionHelper.IsDread();
-        var key = new CacheKey(id, "", ascension, isDread, mode, includeMultiplayerScale);
+        var compat = MechanismCompatibility.IsEnabled;
+        var key = new CacheKey(id, "", ascension, isDread, mode, includeMultiplayerScale, compat);
         if (StandaloneCache.TryGetValue(key, out var cached))
             return cached;
 
         var readable = false;
         try
         {
-            var (described, gaps) = Describe(powerType, includeMultiplayerScale);
-            readable = gaps.Count == 0 && !string.IsNullOrWhiteSpace(described);
+            if (MechanismCompatibility.HasDeclaredMechanism(powerType))
+            {
+                readable = true;
+            }
+            else
+            {
+                var (described, gaps) = Describe(powerType, includeMultiplayerScale);
+                readable = gaps.Count == 0 && !string.IsNullOrWhiteSpace(described);
+            }
         }
         catch
         {
@@ -65,53 +67,138 @@ internal static class PowerMechanismReader
     }
 
     public static string? Read(Type powerType, string language, bool includeMultiplayerScale = false)
+        => ReadWithCompleteness(powerType, language, includeMultiplayerScale).Text;
+
+    public static (string? Text, MechanismCompleteness Completeness) ReadWithCompleteness(
+        Type powerType,
+        string language,
+        bool includeMultiplayerScale = false,
+        PowerModel? instance = null)
     {
         if (!typeof(PowerModel).IsAssignableFrom(powerType) || powerType.IsAbstract)
+            return (null, MechanismCompleteness.Complete);
+
+        var id = MechanismCompatibility.SafeModelId(powerType);
+        var compat = MechanismCompatibility.IsEnabled;
+
+        (string? Text, MechanismCompleteness Completeness) baseResult;
+        if (compat
+            && MechanismCompatibility.HasInstanceDeclaredMechanism(powerType)
+            && MechanismCompatibility.TryReadDeclaredMechanism(
+                powerType,
+                instance,
+                language,
+                allowCanonicalFallback: instance is null) is { } liveDeclared)
+        {
+            baseResult = (liveDeclared, MechanismCompleteness.Complete);
+        }
+        else
+        {
+            var runState = MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState();
+            var ascension = runState?.AscensionLevel ?? 0;
+            var mode = runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard;
+            var isDread = MegaCrit.Sts2.Core.Helpers.AscensionHelper.IsDread();
+            var key = new CacheKey(id, language, ascension, isDread, mode, includeMultiplayerScale, compat);
+            if (!Cache.TryGetValue(key, out baseResult))
+            {
+                string? text = null;
+                var completeness = MechanismCompleteness.Complete;
+                try
+                {
+                    if (MechanismCompatibility.TryReadDeclaredMechanism(powerType, instance: null, language, allowCanonicalFallback: false) is { } declared)
+                    {
+                        text = declared;
+                    }
+                    else
+                    {
+                        var (described, gaps) = Describe(powerType, includeMultiplayerScale);
+                        if (gaps.Count > 0)
+                        {
+                            if (LoggedGaps.TryAdd(id, 0))
+                            {
+                                PushWarning(
+                                    $"[sts2agent] Unresolved native power rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
+                            }
+                            if (compat)
+                            {
+                                text = DescribeFallback(powerType, includeMultiplayerScale);
+                                completeness = text is not null
+                                    ? MechanismCompleteness.Partial
+                                    : MechanismCompleteness.Unavailable;
+                            }
+                        }
+                        else
+                        {
+                            text = described;
+                        }
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (LoggedGaps.TryAdd(id, 0))
+                        PushWarning($"[sts2agent] Power mechanism unavailable for {id}: {error.Message}");
+                    return (null, MechanismCompleteness.Unavailable);
+                }
+
+                baseResult = (text, completeness);
+                Cache[key] = baseResult;
+            }
+        }
+
+        if (compat)
+        {
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+                MechanismCompatibility.CollectInspectableMethods(powerType));
+            if (hasPatches)
+            {
+                return (
+                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                    MechanismCompleteness.Partial);
+            }
+        }
+
+        return baseResult;
+    }
+
+    private static string? DescribeFallback(Type powerType, bool includeMultiplayerScale)
+    {
+        var reader = new NativeRuleText();
+        var (rawLines, _) = reader.ReadHooksCompatible(powerType);
+        var prefix = NativeRuleText.ModelLabel(powerType) + " · ";
+        var cleaned = new List<string>(rawLines.Count);
+        foreach (var raw in rawLines)
+        {
+            var line = raw.StartsWith(prefix, StringComparison.Ordinal)
+                ? raw[prefix.Length..]
+                : raw;
+            if (!includeMultiplayerScale && line.StartsWith(MultiplayerScalePrefix, StringComparison.Ordinal))
+                continue;
+            if (!string.IsNullOrWhiteSpace(line) && !cleaned.Contains(line, StringComparer.Ordinal))
+                cleaned.Add(line);
+        }
+
+        reader.ReadGeneratedCards(cleaned);
+        if (cleaned.Count == 0)
             return null;
 
-        string id;
         try
         {
-            id = ModelDb.GetId(powerType).ToString();
+            var canonical = ModelDb.GetByIdOrNull<PowerModel>(ModelDb.GetId(powerType));
+            if (canonical is { AllowNegative: false }
+                && canonical.Type is MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff or MegaCrit.Sts2.Core.Entities.Powers.PowerType.Debuff
+                && powerType.GetProperty(
+                    nameof(PowerModel.TypeForCurrentAmount),
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly) is null)
+            {
+                cleaned.Insert(0, $"Type: {canonical.Type}");
+            }
         }
         catch
         {
-            return null;
+            // Omit polarity line if canonical metadata cannot be resolved.
         }
 
-        var runState = MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState();
-        var ascension = runState?.AscensionLevel ?? 0;
-        var mode = runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard;
-        var isDread = MegaCrit.Sts2.Core.Helpers.AscensionHelper.IsDread();
-        var key = new CacheKey(id, language, ascension, isDread, mode, includeMultiplayerScale);
-        if (Cache.TryGetValue(key, out var cached))
-            return cached;
-
-        string? text = null;
-        try
-        {
-            var (described, gaps) = Describe(powerType, includeMultiplayerScale);
-            if (gaps.Count > 0)
-            {
-                if (LoggedGaps.TryAdd(id, 0))
-                {
-                    PushWarning(
-                        $"[sts2agent] Unresolved native power rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
-                }
-            }
-            else
-            {
-                text = described;
-            }
-        }
-        catch (Exception error)
-        {
-            if (LoggedGaps.TryAdd(id, 0))
-                PushWarning($"[sts2agent] Power mechanism unavailable for {id}: {error.Message}");
-        }
-
-        Cache[key] = text;
-        return text;
+        return string.Join("\n", cleaned);
     }
 
     internal static (string? Text, IReadOnlySet<string> Gaps) Describe(Type powerType, bool includeMultiplayerScale = false)

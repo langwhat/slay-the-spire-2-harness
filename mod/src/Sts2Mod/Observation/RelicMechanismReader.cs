@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Models;
+using Sts2Mod.Core.Observation;
 using static Sts2Mod.Observation.NativeRuleBody;
 
 namespace Sts2Mod.Observation;
@@ -10,55 +11,131 @@ internal static class RelicMechanismReader
 {
     private const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-    private sealed record CacheKey(string RelicId, string Language, int AscensionLevel, MegaCrit.Sts2.Core.Runs.GameMode Mode);
+    private sealed record CacheKey(string RelicId, string Language, int AscensionLevel, MegaCrit.Sts2.Core.Runs.GameMode Mode, bool CompatEnabled);
 
-    private static readonly ConcurrentDictionary<CacheKey, string?> Cache = new();
-    private static readonly ConcurrentDictionary<Type, Type[]> ReferencedPowerCache = new();
+    private static readonly ConcurrentDictionary<CacheKey, (string? Text, MechanismCompleteness Completeness)> Cache = new();
+    private static readonly ConcurrentDictionary<(Type RelicType, bool CompatEnabled), Type[]> ReferencedPowerCache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedErrors = new(StringComparer.Ordinal);
 
     public static string? Read(RelicModel relic, string language)
-    {
-        var runState = MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState();
-        var key = new CacheKey(
-            relic.Id.ToString(),
-            language,
-            runState?.AscensionLevel ?? 0,
-            runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard);
-        if (Cache.TryGetValue(key, out var cached))
-            return cached;
+        => ReadWithCompleteness(relic, language).Text;
 
-        string? text = null;
-        try
+    public static (string? Text, MechanismCompleteness Completeness) ReadWithCompleteness(RelicModel relic, string language)
+    {
+        var relicType = relic.GetType();
+        var compat = MechanismCompatibility.IsEnabled;
+        (string? Text, MechanismCompleteness Completeness) baseResult;
+        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(relicType)
+            && MechanismCompatibility.TryReadDeclaredMechanism(relicType, relic, language) is { } liveDeclared)
         {
-            if (ItemMechanismReader.DescribeRelic(relic) is { } curated)
+            baseResult = (liveDeclared, MechanismCompleteness.Complete);
+        }
+        else
+        {
+            var runState = MegaCrit.Sts2.Core.Runs.RunManager.Instance.DebugOnlyGetState();
+            var key = new CacheKey(
+                relic.Id.ToString(),
+                language,
+                runState?.AscensionLevel ?? 0,
+                runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard,
+                compat);
+
+            if (!Cache.TryGetValue(key, out baseResult))
             {
-                text = curated;
-            }
-            else
-            {
-                var (described, gaps) = Describe(relic.GetType());
-                if (gaps.Count > 0)
+                string? text = null;
+                var completeness = MechanismCompleteness.Complete;
+                try
+                {
+                    if (MechanismCompatibility.TryReadDeclaredMechanism(relicType, instance: null, language, allowCanonicalFallback: false) is { } declared)
+                    {
+                        text = declared;
+                    }
+                    else if (ItemMechanismReader.DescribeRelic(relic) is { } curated)
+                    {
+                        text = curated;
+                    }
+                    else
+                    {
+                        var (described, gaps) = Describe(relicType);
+                        if (gaps.Count > 0)
+                        {
+                            var id = relic.Id.ToString();
+                            if (LoggedErrors.TryAdd($"gaps:{id}", 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                                Godot.GD.PushWarning($"[sts2agent] Unresolved native relic rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
+                            if (compat)
+                            {
+                                text = DescribeFallback(relicType);
+                                completeness = text is not null
+                                    ? MechanismCompleteness.Partial
+                                    : MechanismCompleteness.Unavailable;
+                            }
+                        }
+                        else if (!string.IsNullOrWhiteSpace(described))
+                        {
+                            text = described;
+                        }
+                    }
+                }
+                catch (Exception error)
                 {
                     var id = relic.Id.ToString();
-                    if (LoggedErrors.TryAdd($"gaps:{id}", 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
-                        Godot.GD.PushWarning($"[sts2agent] Unresolved native relic rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
+                    if (LoggedErrors.TryAdd($"err:{id}", 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
+                        Godot.GD.PushWarning($"[sts2agent] Relic mechanism unavailable for {id}: {error.Message}");
+                    return (null, MechanismCompleteness.Unavailable);
                 }
-                else if (!string.IsNullOrWhiteSpace(described))
-                {
-                    text = described;
-                }
+
+                baseResult = (text, completeness);
+                Cache[key] = baseResult;
             }
         }
-        catch (Exception error)
+
+        if (compat)
         {
-            var id = relic.Id.ToString();
-            if (LoggedErrors.TryAdd($"err:{id}", 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
-                Godot.GD.PushWarning($"[sts2agent] Relic mechanism unavailable for {id}: {error.Message}");
-            return null;
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+                MechanismCompatibility.CollectInspectableMethods(relicType));
+            if (hasPatches)
+            {
+                return (
+                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                    MechanismCompleteness.Partial);
+            }
         }
 
-        Cache[key] = text;
-        return text;
+        return baseResult;
+    }
+
+    private static string? DescribeFallback(Type relicType)
+    {
+        if (!typeof(RelicModel).IsAssignableFrom(relicType) || relicType.IsAbstract)
+            return null;
+
+        var reader = new NativeRuleText();
+        var (rawLines, _) = reader.ReadHooksCompatible(relicType);
+        var cleaned = CleanRelicLines(rawLines);
+        return cleaned.Count == 0 ? null : string.Join("\n", cleaned);
+    }
+
+    private static List<string> CleanRelicLines(IEnumerable<string> rawLines)
+    {
+        var cleaned = new List<string>();
+        foreach (var line in rawLines)
+        {
+            var trimmed = line.Trim();
+            if (trimmed.Length == 0)
+                continue;
+            // Drop purely end-of-combat internal counter resets that add noise once combat has already ended.
+            if (trimmed.StartsWith("After combat ends:", StringComparison.Ordinal)
+                && !trimmed.Contains("heal", StringComparison.OrdinalIgnoreCase)
+                && !trimmed.Contains("Gold", StringComparison.Ordinal)
+                && !trimmed.Contains("card", StringComparison.OrdinalIgnoreCase)
+                && !trimmed.Contains("HP", StringComparison.Ordinal))
+            {
+                continue;
+            }
+            if (!cleaned.Contains(trimmed, StringComparer.Ordinal))
+                cleaned.Add(trimmed);
+        }
+        return cleaned;
     }
 
     public static Type[] ReferencedPowers(RelicModel relic)
@@ -66,7 +143,8 @@ internal static class RelicMechanismReader
 
     internal static Type[] ReferencedPowers(Type relicType)
     {
-        if (ReferencedPowerCache.TryGetValue(relicType, out var cached))
+        var cacheKey = (relicType, MechanismCompatibility.IsEnabled);
+        if (ReferencedPowerCache.TryGetValue(cacheKey, out var cached))
             return cached;
 
         var powers = new HashSet<Type>();
@@ -97,7 +175,7 @@ internal static class RelicMechanismReader
         }
 
         var result = powers.OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
-        ReferencedPowerCache[relicType] = result;
+        ReferencedPowerCache[cacheKey] = result;
         return result;
     }
 

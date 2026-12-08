@@ -488,6 +488,7 @@ internal sealed class GameObserver(
     private readonly Dictionary<Creature, ImmutableArray<PublicPower>> _powers = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<string> _inlineEnemyPowerIds = new(StringComparer.Ordinal);
     private readonly List<(string Owner, Type PowerType, string FallbackName)> _pendingPowerRules = [];
+    private readonly Dictionary<(string Owner, Type PowerType), PowerModel> _pendingPowerInstances = [];
     private readonly HashSet<(string Owner, string PowerId)> _emittedPowerRules = [];
     private readonly HashSet<(string Owner, string OrbId)> _emittedOrbRules = [];
     private readonly HashSet<(string Owner, string AfflictionId)> _emittedAfflictionRules = [];
@@ -1026,14 +1027,18 @@ internal sealed class GameObserver(
         _descriptions.Add(reference, rendered.Text);
         _modifiers.Add(reference, rendered.ModifierDescriptions);
         AddHoverTipMaterial(reference, rendered.Entry.Name, rendered.Entry.DefinitionId, card.HoverTips);
-        if (ItemMechanismReader.ReadCard(card, gameLanguage) is { } cardRule)
+        var (cardRule, cardCompleteness) = ItemMechanismReader.ReadCardWithCompleteness(card, gameLanguage);
+        if (cardRule is not null)
         {
             _mechanisms.Add(new MechanismView(
                 MechanismKind.Other,
                 rendered.Entry.DefinitionId,
                 rendered.Entry.Name,
                 cardRule,
-                reference));
+                reference)
+            {
+                Completeness = cardCompleteness == MechanismCompleteness.Complete ? null : cardCompleteness,
+            });
         }
         foreach (var powerType in ItemMechanismReader.ReferencedPowers(card))
             _pendingPowerRules.Add((reference, powerType, powerType.Name));
@@ -1109,14 +1114,18 @@ internal sealed class GameObserver(
             potion.Usage.ToString().ToLowerInvariant());
         _descriptions[reference] = potion.DynamicDescription.GetFormattedText();
         AddHoverTipMaterial(reference, title, potion.Id.ToString(), potion.HoverTips);
-        if (ItemMechanismReader.ReadPotion(potion, gameLanguage) is { } potionRule)
+        var (potionRule, potionCompleteness) = ItemMechanismReader.ReadPotionWithCompleteness(potion, gameLanguage);
+        if (potionRule is not null)
         {
             _mechanisms.Add(new MechanismView(
                 MechanismKind.Other,
                 potion.Id.ToString(),
                 title,
                 potionRule,
-                reference));
+                reference)
+            {
+                Completeness = potionCompleteness == MechanismCompleteness.Complete ? null : potionCompleteness,
+            });
         }
         foreach (var powerType in ItemMechanismReader.ReferencedPowers(potion))
             _pendingPowerRules.Add((reference, powerType, powerType.Name));
@@ -1154,14 +1163,18 @@ internal sealed class GameObserver(
         };
         _descriptions[reference] = relic.DynamicDescription.GetFormattedText();
         AddHoverTipMaterial(reference, title, relic.Id.ToString(), relic.HoverTips);
-        if (RelicMechanismReader.Read(relic, gameLanguage) is { } relicRule)
+        var (relicRule, relicCompleteness) = RelicMechanismReader.ReadWithCompleteness(relic, gameLanguage);
+        if (relicRule is not null)
         {
             _mechanisms.Add(new MechanismView(
                 MechanismKind.Other,
                 relic.Id.ToString(),
                 title,
                 relicRule,
-                reference));
+                reference)
+            {
+                Completeness = relicCompleteness == MechanismCompleteness.Complete ? null : relicCompleteness,
+            });
         }
         foreach (var powerType in RelicMechanismReader.ReferencedPowers(relic))
             _pendingPowerRules.Add((reference, powerType, powerType.Name));
@@ -1491,6 +1504,7 @@ internal sealed class GameObserver(
             {
                 var title = power.Title.GetFormattedText();
                 _pendingPowerRules.Add((holderKey, power.GetType(), title));
+                _pendingPowerInstances[(holderKey, power.GetType())] = power;
                 AddHoverTipMaterial(holderKey, title, power.Id.ToString(), power.HoverTips);
                 if (ItemMechanismReader.UsesStars(power))
                     AddRegentStarsMacro(holderKey);
@@ -1511,13 +1525,17 @@ internal sealed class GameObserver(
 
     private void AddEnchantmentMechanism(string owner, EnchantmentModel enchantment, string? title = null)
     {
-        if (ModifierMechanismReader.ReadEnchantment(enchantment, gameLanguage) is { } rule)
+        var (rule, completeness) = ModifierMechanismReader.ReadEnchantmentWithCompleteness(enchantment, gameLanguage);
+        if (rule is not null)
             _mechanisms.Add(new MechanismView(
                 MechanismKind.Other,
                 enchantment.Id.ToString(),
                 title ?? enchantment.Title.GetFormattedText(),
                 rule,
-                owner));
+                owner)
+            {
+                Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
+            });
     }
 
     private void AddOrbMechanism(string owner, OrbModel orb, string? title = null)
@@ -1525,14 +1543,18 @@ internal sealed class GameObserver(
         var orbId = orb.Id.ToString();
         if (!_emittedOrbRules.Add((owner, orbId)))
             return;
-        if (ModifierMechanismReader.ReadOrb(orb, gameLanguage) is { } orbRule)
+        var (orbRule, completeness) = ModifierMechanismReader.ReadOrbWithCompleteness(orb, gameLanguage);
+        if (orbRule is not null)
         {
             _mechanisms.Add(new MechanismView(
                 MechanismKind.Other,
                 orbId,
                 title ?? orb.Title.GetFormattedText(),
                 orbRule,
-                owner));
+                owner)
+            {
+                Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
+            });
         }
     }
 
@@ -1541,14 +1563,18 @@ internal sealed class GameObserver(
         var afflictionId = affliction.Id.ToString();
         if (!_emittedAfflictionRules.Add((owner, afflictionId)))
             return;
-        if (ModifierMechanismReader.ReadAffliction(affliction, gameLanguage) is { } affRule)
+        var (affRule, completeness) = ModifierMechanismReader.ReadAfflictionWithCompleteness(affliction, gameLanguage);
+        if (affRule is not null)
         {
             _mechanisms.Add(new MechanismView(
                 MechanismKind.Other,
                 afflictionId,
                 title ?? affliction.Title.GetFormattedText(),
                 affRule,
-                owner));
+                owner)
+            {
+                Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
+            });
         }
     }
 
@@ -1682,7 +1708,10 @@ internal sealed class GameObserver(
 
             var resolvedModel = ResolveHoverTipModel(text);
             if (resolvedModel is PowerModel canonicalPower)
+            {
                 _pendingPowerRules.Add((owner, canonicalPower.GetType(), text.Title));
+                _pendingPowerInstances.TryAdd((owner, canonicalPower.GetType()), canonicalPower);
+            }
             else if (resolvedModel is EnchantmentModel canonicalEnchantment)
                 AddEnchantmentMechanism(owner, canonicalEnchantment, text.Title);
             else if (resolvedModel is AfflictionModel canonicalAffliction)
@@ -1710,23 +1739,30 @@ internal sealed class GameObserver(
     {
         var includeMultiplayer = run.Players.Count > 1;
         var coveredPowerIds = new HashSet<string>(_inlineEnemyPowerIds, StringComparer.Ordinal);
+        var partialPowerIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var (owner, powerType, fallbackName) in _pendingPowerRules)
         {
-            string powerId;
-            try
-            {
-                powerId = ModelDb.GetId(powerType).ToString();
-            }
-            catch
-            {
-                continue;
-            }
+            var powerId = MechanismCompatibility.SafeModelId(powerType);
             if (_inlineEnemyPowerIds.Contains(powerId) || !_emittedPowerRules.Add((owner, powerId)))
                 continue;
-            if (PowerMechanismReader.Read(powerType, gameLanguage, includeMultiplayer) is not { } ruleText)
+            _pendingPowerInstances.TryGetValue((owner, powerType), out var powerInstance);
+            var (ruleText, powerCompleteness) = PowerMechanismReader.ReadWithCompleteness(
+                powerType,
+                gameLanguage,
+                includeMultiplayer,
+                instance: powerInstance);
+            if (ruleText is null)
+            {
+                if (powerCompleteness != MechanismCompleteness.Complete)
+                    partialPowerIds.Add(powerId);
                 continue;
+            }
 
-            coveredPowerIds.Add(powerId);
+            // Only suppress native power hover tips when every emitted readout for this power ID is Complete.
+            if (powerCompleteness == MechanismCompleteness.Complete)
+                coveredPowerIds.Add(powerId);
+            else
+                partialPowerIds.Add(powerId);
             string canonicalTitle;
             try
             {
@@ -1742,9 +1778,29 @@ internal sealed class GameObserver(
                 powerId,
                 canonicalTitle,
                 ruleText,
-                owner));
+                owner)
+            {
+                Completeness = powerCompleteness == MechanismCompleteness.Complete ? null : powerCompleteness,
+            });
         }
 
+        if (partialPowerIds.Count > 0)
+        {
+            coveredPowerIds.ExceptWith(partialPowerIds);
+            // If any owner produced a Partial/Unavailable readout for a power ID, downgrade any
+            // Complete OTHER entry for the same ID so downstream projection also preserves hover tips.
+            for (var i = 0; i < _mechanisms.Count; i++)
+            {
+                var entry = _mechanisms[i];
+                if (entry.Kind == MechanismKind.Other
+                    && entry.DefinitionId is { } id
+                    && partialPowerIds.Contains(id)
+                    && entry.Completeness is null or MechanismCompleteness.Complete)
+                {
+                    _mechanisms[i] = entry with { Completeness = MechanismCompleteness.Partial };
+                }
+            }
+        }
         if (coveredPowerIds.Count > 0)
             RemoveCoveredPowerHoverTips(_mechanisms, coveredPowerIds);
     }
@@ -2307,7 +2363,8 @@ internal sealed class GameObserver(
         var (eventRule, eventCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
             native, visibleOptions, NEventRoom.Instance?.CustomEventNode is NFakeMerchant,
             (option, enchantment) => AddEnchantmentMechanism(registry.GetRef(option), enchantment),
-            (_, relicType) => AddEventRelicMechanism(_mechanisms, reference, relicType, emittedEventRelicIds));
+            (_, relicType) => AddEventRelicMechanism(_mechanisms, reference, relicType, emittedEventRelicIds),
+            language: gameLanguage);
         if (eventRule is not null || eventCompleteness == MechanismCompleteness.Unavailable)
         {
             _mechanisms.Add(new MechanismView(

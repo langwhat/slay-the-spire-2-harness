@@ -32,6 +32,8 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
     private readonly Dictionary<FieldInfo, string?> _flagNames = [];
     private readonly HashSet<string> _gaps = [];
     private readonly HashSet<string> _initializedMonsterInts = [];
+    private readonly HashSet<MethodInfo> _inliningStack = [];
+    private HashSet<(int Epoch, int Index, string ActionKey)>? _coveredTopLevelSteps;
     private MoveOrderTracker? _moveOrderTracker;
 
     private static readonly (string Method, string Timing)[] Hooks =
@@ -749,6 +751,11 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         while (_powers.Except(_readPowers).OrderBy(type => type.FullName, StringComparer.Ordinal).FirstOrDefault() is { } power)
         {
             _readPowers.Add(power);
+            if (hoistedPowers is not null && MechanismCompatibility.HasDeclaredMechanism(power))
+            {
+                hoistedPowers.Add(power);
+                continue;
+            }
             var perPowerLines = new List<string>();
             var gapsBefore = _gaps.Count;
             var cardsBefore = new HashSet<Type>(_generatedCards);
@@ -1111,11 +1118,15 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 var call = action as Call;
                 if (call is not null && call.Method.Name == "set_Target" && call.Method.DeclaringType == typeof(PowerModel))
                 {
+                    if (depth == 0)
+                        _coveredTopLevelSteps?.Add((group.Key.Epoch, group.Key.Index, alternative.Key));
                     continue;
                 }
                 if (call is not null && call.Method.Name.StartsWith("set_", StringComparison.Ordinal)
                     && SummonedMonsterType(call.Receiver) is not null)
                 {
+                    if (depth == 0)
+                        _coveredTopLevelSteps?.Add((group.Key.Epoch, group.Key.Index, alternative.Key));
                     continue;
                 }
                 if (call is not null && call.Method.IsSpecialName && call.Method.DeclaringType == typeof(Creature)
@@ -1123,6 +1134,8 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 {
                     if (!IsPresentationEventSubscription(call, method.DeclaringType))
                         MarkIncomplete($"{method.Name}/{call.Method.Name}");
+                    else if (depth == 0)
+                        _coveredTopLevelSteps?.Add((group.Key.Epoch, group.Key.Index, alternative.Key));
                     continue;
                 }
 
@@ -1132,30 +1145,54 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
 
                 List<Effect> extracted;
                 MethodInfo? inlinedHelper = null;
+                var nestedIncomplete = false;
                 if (effect is not null)
                     extracted = [effect];
-                else if (call is not null && !recognized && depth < 2 && ReadableHelper(call, method, power, matching.Select(step => step.Conditions)) is { } helper)
+                else if (call is not null && !recognized
+                    && depth < MaxHelperInlineDepth(method)
+                    && ReadableHelper(call, method, power, matching.Select(step => step.Conditions)) is { } helper)
                 {
                     inlinedHelper = helper.Method;
-                    var nested = ReadEffects(helper.Method, helper.HelperPower,
-                        depth + 1, onOwnedMonster || helper.OwnedMonster, helper.Bindings);
+                    var addedCaller = _inliningStack.Add(method);
+                    _inliningStack.Add(helper.Method);
+                    (List<Effect> Effects, bool Incomplete) nested;
+                    try
+                    {
+                        nested = ReadEffects(helper.Method, helper.HelperPower,
+                            depth + 1, onOwnedMonster || helper.OwnedMonster, helper.Bindings);
+                    }
+                    finally
+                    {
+                        _inliningStack.Remove(helper.Method);
+                        if (addedCaller)
+                            _inliningStack.Remove(method);
+                    }
                     extracted = nested.Effects;
-                    if (nested.Incomplete)
+                    nestedIncomplete = nested.Incomplete;
+                    if (nestedIncomplete)
                         MarkIncomplete($"{method.Name}/{helper.Method.DeclaringType?.Name}.{helper.Method.Name}");
                 }
                 else if (call is not null && !recognized && IsSkippedPresentationHelper(call, method))
+                {
+                    if (depth == 0)
+                        _coveredTopLevelSteps?.Add((group.Key.Epoch, group.Key.Index, alternative.Key));
                     continue;
+                }
                 else
                 {
                     if (call is null)
                         MarkIncomplete($"{method.Name}/card instance");
-                    else if (recognized || IsModelEffect(call.Method))
+                    else if (recognized || IsModelEffect(call.Method) || IsUninlinedThirdPartyEffect(call, method))
                         MarkIncomplete($"{method.Name}/{call.Method.DeclaringType?.Name}.{call.Method.Name}");
                     continue;
                 }
 
                 if (extracted.Count == 0)
+                {
+                    if (depth == 0 && inlinedHelper is not null && !nestedIncomplete)
+                        _coveredTopLevelSteps?.Add((group.Key.Epoch, group.Key.Index, alternative.Key));
                     continue;
+                }
                 // When enclosing foreach loops execute an effect that does not reference their enumerated item,
                 // preserve every such loop's per-element repetition explicitly (innermost to outermost).
                 if (enclosingForeachGroups.Length > 0)
@@ -1244,6 +1281,8 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
 
                 if (!rendered.Any(previous => previous.Guard == combinedGuardEffect.Guard && previous.Effects.SequenceEqual(extracted)))
                 {
+                    if (depth == 0 && _coveredTopLevelSteps is not null && (inlinedHelper is null || !nestedIncomplete))
+                        _coveredTopLevelSteps.Add((group.Key.Epoch, group.Key.Index, alternative.Key));
                     rendered.Add(combinedGuardEffect);
                     if (_moveOrderTracker is not null)
                     {
@@ -1666,15 +1705,40 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
     private static Test[] Bind(Test[] tests, IReadOnlyDictionary<string, Value> bindings)
         => tests.Select(test => test with { Value = Bind(test.Value, bindings) }).ToArray();
 
+    private static int MaxHelperInlineDepth(MethodInfo caller)
+        => MechanismCompatibility.IsVanillaModelAssembly(caller.DeclaringType?.Assembly) ? 2 : 4;
+
+    private static bool IsUninlinedThirdPartyEffect(Call call, MethodInfo caller)
+    {
+        var callerIsVanilla = MechanismCompatibility.IsVanillaModelAssembly(caller.DeclaringType?.Assembly);
+        var calleeIsVanilla = MechanismCompatibility.IsVanillaModelAssembly(call.Method.DeclaringType?.Assembly);
+        if (callerIsVanilla && calleeIsVanilla)
+            return false;
+        if (MechanismCompatibility.IsSideEffectingThirdPartyGetter(call.Method))
+            return true;
+        if (call.Method is MethodInfo info && (IsPurePresentationMember(info) || IsBenignReadOrPlumbingCall(info)))
+            return false;
+        return MechanismCompatibility.IsMeaningfulFallbackCall(call.Method, call.Receiver);
+    }
+
     private (MethodInfo Method, Type? HelperPower, bool OwnedMonster, IReadOnlyDictionary<string, Value>? Bindings)? ReadableHelper(Call call,
         MethodInfo caller, Type? power, IEnumerable<Test[]> paths)
     {
         if (call.Method is not MethodInfo helper || helper == caller || helper.IsSpecialName
+            || _inliningStack.Contains(helper)
             || (helper.ReturnType != typeof(Task) && helper.ReturnType != typeof(void))
             || helper.ContainsGenericParameters || helper.DeclaringType is not { } type)
             return null;
 
-        var onSelf = call.Receiver == Self && type == caller.DeclaringType;
+        var isThirdPartyHelper = !MechanismCompatibility.IsVanillaModelAssembly(type.Assembly);
+        var onSelf = call.Receiver == Self
+            && (type == caller.DeclaringType
+                || (isThirdPartyHelper && !helper.IsVirtual && caller.DeclaringType is { } callerType && type.IsAssignableFrom(callerType)));
+        var onStaticSelf = isThirdPartyHelper && helper.IsStatic && type == caller.DeclaringType;
+        var onThirdPartyUtility = isThirdPartyHelper
+            && helper.IsStatic
+            && type.Assembly == caller.DeclaringType?.Assembly
+            && !IsPresentationCall(helper);
         var onOwner = power is not null && !helper.IsVirtual && monster is not null && type.IsInstanceOfType(monster)
             && call.Receiver is Operation { Operator: "castclass" or "isinst", Left: Call { Method.DeclaringType: var declaring,
                 Method.Name: "get_Monster", Receiver: { } creature } }
@@ -1685,7 +1749,7 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             && call.Receiver is Call { Method: { Name: "GetPower", IsGenericMethod: true } getPower, Receiver: var ownerCreature }
             && getPower.GetGenericArguments()[0] == type
             && ownerCreature is Call { Method.Name: "get_Creature", Receiver: Input { Name: "this" } };
-        if (!onSelf && !onOwner && !onOwnedPower)
+        if (!onSelf && !onStaticSelf && !onThirdPartyUtility && !onOwner && !onOwnedPower)
             return null;
         var targetPower = onOwnedPower ? type : onOwner ? null : power;
         if (call.Arguments.Length == 0 || Body(helper) is { ReadsParameters: false, Incomplete: false })
@@ -2764,7 +2828,15 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
 
     internal static string ModelLabel(Type type)
     {
-        var id = ModelDb.GetId(type);
+        ModelId id;
+        try
+        {
+            id = ModelDb.GetId(type);
+        }
+        catch
+        {
+            return type.Name;
+        }
         MegaCrit.Sts2.Core.Localization.LocString? title = null;
         try
         {

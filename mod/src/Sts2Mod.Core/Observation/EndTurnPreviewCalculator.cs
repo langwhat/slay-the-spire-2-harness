@@ -88,6 +88,7 @@ public sealed record EndTurnPreviewInput(
 
     // Player death-prevention listener (e.g., FairyInABottle, unspent LizardTail)
     public string? DeathPreventionFactor { get; init; }
+    public bool ExternalPatchInvalidatesBaseline { get; init; }
 
     // Uncertainty factors collected across all stages
     public ImmutableArray<string> UncertainFactors { get; init; } = [];
@@ -373,7 +374,7 @@ public static class EndTurnPreviewCalculator
             : input.UncertainFactors;
         var uncertainFactors = DeduplicateFactors(combinedUncertain);
         var certainty = uncertainFactors.IsEmpty ? EndTurnCertainty.Exact : EndTurnCertainty.Partial;
-        bool? lethal = deathPrevented
+        bool? lethal = deathPrevented || input.ExternalPatchInvalidatesBaseline
             ? null
             : (certainty == EndTurnCertainty.Exact ? baselineLethal : (baselineLethal ? true : null));
 

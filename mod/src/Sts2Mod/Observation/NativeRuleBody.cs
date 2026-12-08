@@ -149,7 +149,7 @@ internal sealed class NativeRuleBody
     private static readonly Input StateMachine = new("async_state");
     internal static readonly Input Self = new("this");
     // Harmony's MonoMod ILGeneratorProxy initialization is not thread-safe under concurrent first-time IL reads.
-    private static readonly object IlReadGate = new();
+    internal static readonly object IlReadGate = new();
 
     public List<Step> Calls { get; } = [];
     public List<FieldStep> FieldSteps { get; } = [];

@@ -331,6 +331,9 @@ internal sealed partial class NativeRuleText
         => value is Call { Method: var method } && IsPresentationCall(method);
 
     internal static bool IsPresentationCall(MethodBase method)
+        => IsCorePresentationCall(method) || MechanismCompatibility.IsThirdPartyPresentationCall(method);
+
+    internal static bool IsCorePresentationCall(MethodBase method)
     {
         var type = method.DeclaringType;
         var ns = type?.Namespace ?? "";
@@ -369,8 +372,10 @@ internal sealed partial class NativeRuleText
             return true;
         var type = method.DeclaringType;
         var ns = type?.Namespace ?? "";
-        if (ns is "System.Runtime.CompilerServices" or "System.Threading.Tasks"
-            || type == typeof(IDisposable) || type == typeof(Math) || type == typeof(string) || type == typeof(object))
+        if (ns is "System.Runtime.CompilerServices" or "System.Threading.Tasks" or "HarmonyLib"
+            || ns.StartsWith("HarmonyLib.", StringComparison.Ordinal)
+            || type == typeof(IDisposable) || type == typeof(Math) || type == typeof(string) || type == typeof(object)
+            || type == typeof(Console) || type == typeof(System.Diagnostics.Debug) || type == typeof(System.Diagnostics.Trace))
             return true;
         if (method.Name is "GetEnumerator" or "MoveNext" or "get_Current" or "get_IsOff" or "get_IsOn" or "GetInternalData"
             || method.Name.StartsWith("<>n__", StringComparison.Ordinal)

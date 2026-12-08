@@ -49,3 +49,14 @@ Typical `<SlayTheSpire2>` game directories:
 - **Linux:** `~/.local/share/Steam/steamapps/common/Slay the Spire 2`
 
 By default the Mod listens on `http://127.0.0.1:17877` (override with `STS2AGENT_PORT`). Developer checkpoint and laboratory endpoints are enabled only when running under Godot headless display mode with `STS2_ALLOW_CHECKPOINTS=true`.
+
+## Mechanism Extraction & Mod Compatibility
+
+Compatibility mode is enabled by default (`STS2_MECHANISM_COMPAT=true`; set to `false` or `strict` to keep unresolved native paths out of model input):
+
+- **Minor game updates:** `EndTurnHookRegistry` resolves its model classification tables at runtime by full name (missing non-modeled/benign/uncertain types are skipped with a warning instead of failing static initialization), unlisted hook overrides auto-derive timing labels from their names, and unresolved hooks, enemy moves, event options, modifiers, and gapped card rules degrade to guard-aware `[approx]` partial summaries (`completeness="partial"`) while preserving exact extractions and diagnostic warnings.
+- **Third-party Mods (automatic):** Content Mods inheriting standard STS2 model classes (`PowerModel`, `RelicModel`, `CardModel`, `MonsterModel`, `EventModel`, etc.) automatically benefit from same-assembly static and base-class helper inlining, IL-proven pure presentation/logging call skipping, `[approx]` fallback summaries (with native hover-tips retained for partial powers; plain cards and potions continue to rely on their live localized descriptions), and live external Harmony `Prefix`/`Postfix`/`Transpiler`/`Finalizer` patch annotations (also downgrading `end_turn_preview` certainty when audited end-turn hooks, public enemy moves, or shared end-turn combat commands are externally patched).
+- **Third-party Mods (explicit, zero-dependency):** Any Mod model class (or custom base class) can provide exact custom mechanism text without referencing `sts2agent.dll` using any of these conventions (checked in priority order; static/attribute declarations are cached per definition while instance members evaluate against the live object; delivered in `mechanisms` by definition ID, so prefer definition-level mechanics over per-copy dynamic state):
+  - `string GetAgentMechanismText(string language)` or `string GetAgentMechanismText()` (static or instance)
+  - `string AgentMechanismText { get; }` (static or instance)
+  - `[Sts2AgentMechanism("...")]` or `[AgentMechanism("...")]` (any namespace, with a single string constructor argument or `Text`/`Mechanism`/`Description`/`Rule` named property)

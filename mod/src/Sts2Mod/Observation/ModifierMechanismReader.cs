@@ -6,6 +6,7 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.ValueProps;
+using Sts2Mod.Core.Observation;
 using static Sts2Mod.Observation.NativeRuleBody;
 
 namespace Sts2Mod.Observation;
@@ -14,11 +15,11 @@ internal static class ModifierMechanismReader
 {
     private const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-    private sealed record SimpleCacheKey(string ModelId, string Language);
+    private sealed record SimpleCacheKey(string ModelId, string Language, bool CompatEnabled);
 
-    private static readonly ConcurrentDictionary<SimpleCacheKey, string?> EnchantmentCache = new();
-    private static readonly ConcurrentDictionary<SimpleCacheKey, string?> AfflictionCache = new();
-    private static readonly ConcurrentDictionary<SimpleCacheKey, string?> OrbCache = new();
+    private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> EnchantmentCache = new();
+    private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> AfflictionCache = new();
+    private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> OrbCache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
 
     private static void PushWarning(string message)
@@ -28,73 +29,161 @@ internal static class ModifierMechanismReader
     }
 
     public static string? ReadEnchantment(EnchantmentModel enchantment, string language)
-    {
-        var id = enchantment.Id.ToString();
-        var key = new SimpleCacheKey(id, language);
-        if (EnchantmentCache.TryGetValue(key, out var cached))
-            return cached;
+        => ReadEnchantmentWithCompleteness(enchantment, language).Text;
 
-        try
-        {
-            var (text, gaps) = DescribeEnchantmentWithGaps(enchantment.GetType());
-            if (gaps.Count > 0 && LoggedGaps.TryAdd($"enchant:{id}", 0))
-                PushWarning($"[sts2agent] Unresolved native enchantment rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
-            EnchantmentCache[key] = text;
-            return text;
-        }
-        catch (Exception error)
-        {
-            if (LoggedGaps.TryAdd($"enchant-err:{id}", 0))
-                PushWarning($"[sts2agent] Enchantment mechanism unavailable for {id}: {error.Message}");
-            return null;
-        }
-    }
+    public static (string? Text, MechanismCompleteness Completeness) ReadEnchantmentWithCompleteness(
+        EnchantmentModel enchantment,
+        string language)
+        => ReadModifierWithCompleteness(
+            enchantment.Id.ToString(),
+            enchantment.GetType(),
+            enchantment,
+            language,
+            "enchant",
+            EnchantmentCache,
+            DescribeEnchantmentWithGaps);
 
     public static string? ReadAffliction(AfflictionModel affliction, string language)
-    {
-        var id = affliction.Id.ToString();
-        var key = new SimpleCacheKey(id, language);
-        if (AfflictionCache.TryGetValue(key, out var cached))
-            return cached;
+        => ReadAfflictionWithCompleteness(affliction, language).Text;
 
-        try
-        {
-            var (text, gaps) = DescribeAfflictionWithGaps(affliction.GetType());
-            if (gaps.Count > 0 && LoggedGaps.TryAdd($"afflict:{id}", 0))
-                PushWarning($"[sts2agent] Unresolved native affliction rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
-            AfflictionCache[key] = text;
-            return text;
-        }
-        catch (Exception error)
-        {
-            if (LoggedGaps.TryAdd($"afflict-err:{id}", 0))
-                PushWarning($"[sts2agent] Affliction mechanism unavailable for {id}: {error.Message}");
-            return null;
-        }
-    }
+    public static (string? Text, MechanismCompleteness Completeness) ReadAfflictionWithCompleteness(
+        AfflictionModel affliction,
+        string language)
+        => ReadModifierWithCompleteness(
+            affliction.Id.ToString(),
+            affliction.GetType(),
+            affliction,
+            language,
+            "afflict",
+            AfflictionCache,
+            DescribeAfflictionWithGaps);
 
     public static string? ReadOrb(OrbModel orb, string language)
-    {
-        var id = orb.Id.ToString();
-        var key = new SimpleCacheKey(id, language);
-        if (OrbCache.TryGetValue(key, out var cached))
-            return cached;
+        => ReadOrbWithCompleteness(orb, language).Text;
 
-        try
+    public static (string? Text, MechanismCompleteness Completeness) ReadOrbWithCompleteness(
+        OrbModel orb,
+        string language)
+        => ReadModifierWithCompleteness(
+            orb.Id.ToString(),
+            orb.GetType(),
+            orb,
+            language,
+            "orb",
+            OrbCache,
+            DescribeOrbWithGaps);
+
+    private static (string? Text, MechanismCompleteness Completeness) ReadModifierWithCompleteness(
+        string id,
+        Type type,
+        AbstractModel instance,
+        string language,
+        string kindTag,
+        ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> cache,
+        Func<Type, (string? Text, IReadOnlySet<string> Gaps)> describe)
+    {
+        var compat = MechanismCompatibility.IsEnabled;
+        (string? Text, MechanismCompleteness Completeness) baseResult;
+        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(type)
+            && MechanismCompatibility.TryReadDeclaredMechanism(type, instance, language) is { } liveDeclared)
         {
-            var (text, gaps) = DescribeOrbWithGaps(orb.GetType());
-            if (gaps.Count > 0 && LoggedGaps.TryAdd($"orb:{id}", 0))
-                PushWarning($"[sts2agent] Unresolved native orb rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
-            OrbCache[key] = text;
-            return text;
+            baseResult = (liveDeclared, MechanismCompleteness.Complete);
         }
-        catch (Exception error)
+        else
         {
-            if (LoggedGaps.TryAdd($"orb-err:{id}", 0))
-                PushWarning($"[sts2agent] Orb mechanism unavailable for {id}: {error.Message}");
-            return null;
+            var key = new SimpleCacheKey(id, language, compat);
+            if (!cache.TryGetValue(key, out baseResult))
+            {
+                string? text = null;
+                var completeness = MechanismCompleteness.Complete;
+                try
+                {
+                    if (MechanismCompatibility.TryReadDeclaredMechanism(type, instance: null, language, allowCanonicalFallback: false) is { } declared)
+                    {
+                        text = declared;
+                    }
+                    else
+                    {
+                        var (described, gaps) = describe(type);
+                        text = described;
+                        if (gaps.Count > 0)
+                        {
+                            if (LoggedGaps.TryAdd($"{kindTag}:{id}", 0))
+                                PushWarning($"[sts2agent] Unresolved native {kindTag} rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
+                            if (compat && DescribeModifierFallbackForGaps(type, gaps) is { } fallback)
+                            {
+                                text = MergeFallbackText(text, fallback);
+                                completeness = MechanismCompleteness.Partial;
+                            }
+                            else if (text is not null)
+                            {
+                                completeness = MechanismCompleteness.Partial;
+                            }
+                        }
+                    }
+                }
+                catch (Exception error)
+                {
+                    if (LoggedGaps.TryAdd($"{kindTag}-err:{id}", 0))
+                        PushWarning($"[sts2agent] {kindTag} mechanism unavailable for {id}: {error.Message}");
+                    return (null, MechanismCompleteness.Unavailable);
+                }
+
+                baseResult = (text, completeness);
+                cache[key] = baseResult;
+            }
         }
+
+        if (compat)
+        {
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+                MechanismCompatibility.CollectInspectableMethods(type));
+            if (hasPatches)
+            {
+                return (
+                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                    MechanismCompleteness.Partial);
+            }
+        }
+
+        return baseResult;
     }
+
+    private static string? DescribeModifierFallbackForGaps(Type type, IReadOnlySet<string> gaps)
+    {
+        var gappedMethodNames = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var gap in gaps)
+        {
+            var slash = gap.IndexOf('/');
+            var head = slash >= 0 ? gap[..slash] : gap;
+            var dot = head.LastIndexOf('.');
+            var methodName = dot >= 0 ? head[(dot + 1)..] : head;
+            if (!string.IsNullOrWhiteSpace(methodName))
+                gappedMethodNames.Add(methodName);
+        }
+
+        var reader = new NativeRuleText();
+        var cleaned = new List<string>();
+        foreach (var method in MechanismCompatibility.CollectInspectableMethods(type))
+        {
+            if (gappedMethodNames.Count > 0
+                && !gappedMethodNames.Contains(method.Name)
+                && !(method.Name.StartsWith("get_", StringComparison.Ordinal) && gappedMethodNames.Contains(method.Name[4..])))
+            {
+                continue;
+            }
+            if (MechanismCompatibility.DescribeFallbackMethod(method, reader) is { } summary)
+            {
+                var line = $"{MechanismCompatibility.HumanizeHookTiming(method.Name)}: [approx] {summary}";
+                if (!cleaned.Contains(line, StringComparer.Ordinal))
+                    cleaned.Add(line);
+            }
+        }
+        return cleaned.Count > 0 ? string.Join("; ", cleaned) : null;
+    }
+
+    private static string MergeFallbackText(string? existing, string fallback)
+        => string.IsNullOrWhiteSpace(existing) ? fallback : $"{existing}; {fallback}";
 
     internal static string? DescribeEnchantment(Type type)
         => DescribeEnchantmentWithGaps(type).Text;

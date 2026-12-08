@@ -739,23 +739,24 @@ class RunDelivery:
             body for key, body in deck_upgrades.items() if key not in self.delivered_deck_upgrades
         ]
         self.delivered_deck_upgrades.update(deck_upgrades)
-        covered_power_ids: set[str] = {
-            identity
-            for kind, identity, text, completeness in self.delivered_mechanisms
-            if kind == native.MechanismKind.OTHER
-            and identity.startswith("POWER.")
-            and text is not None
-            and completeness in (None, native.MechanismCompleteness.COMPLETE)
-        }
+        current_complete_powers: set[str] = set()
+        current_noncomplete_powers: set[str] = set()
         for mechanism in observation.mechanisms:
             if (
                 mechanism.kind is native.MechanismKind.OTHER
                 and mechanism.definition_id is not None
                 and mechanism.definition_id.startswith("POWER.")
-                and mechanism.text is not None
-                and mechanism.completeness in (MISSING, native.MechanismCompleteness.COMPLETE)
             ):
-                covered_power_ids.add(mechanism.definition_id)
+                if mechanism.text is not None and mechanism.completeness in (
+                    MISSING,
+                    native.MechanismCompleteness.COMPLETE,
+                ):
+                    current_complete_powers.add(mechanism.definition_id)
+                else:
+                    current_noncomplete_powers.add(mechanism.definition_id)
+        # Only suppress native power hover-tips when the current observation has a Complete
+        # rule and no Partial/Unavailable readout for that power ID (order-independent).
+        covered_power_ids = current_complete_powers - current_noncomplete_powers
         mechanisms: dict[tuple[str, str, str | None, str | None], dict[str, JsonValue]] = {}
         for mechanism in observation.mechanisms:
             if _duplicates_definition(mechanism, self.definitions, referenced):

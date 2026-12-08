@@ -22,6 +22,8 @@ public sealed class EndTurnPreviewAuditTests
     [Fact]
     public void AllNonMockModelsOverridingAuditedEndTurnHooks_AreExplicitlyClassified()
     {
+        Assert.Empty(EndTurnHookRegistry.UnresolvedBaselineTypes);
+
         var modeled = EndTurnHookRegistry.ModeledModels;
         var uncertain = EndTurnHookRegistry.UncertainModels;
         var benign = EndTurnHookRegistry.BenignModels;
