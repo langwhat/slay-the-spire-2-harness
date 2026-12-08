@@ -487,8 +487,6 @@ def _fmt_card_line(
     show_upgrade: bool = False,
     force_text: bool = False,
     omit_text: bool = False,
-    no_impaled_arrow: bool = False,
-    wither_status_draw_loop: bool = False,
 ) -> str:
     name = _str(entry.get("name"))
     did = _str(entry.get("definition_id"))
@@ -568,10 +566,6 @@ def _fmt_card_line(
 
     if entry.get("blocked_by_no_retrieved_arrow") is True:
         parts.append("[NO_RETRIEVED_ARROW: 0_DMG]")
-    if no_impaled_arrow:
-        parts.append("[NO_IMPALED_ARROW: 0_EFFECT]")
-    if wither_status_draw_loop:
-        parts.append("[STATUS_DRAW_TRIGGER: CARD.WITHER]")
 
     if show_upgrade and upgrade is not None:
         us = _fmt_upgrade_entry(upgrade)
@@ -916,92 +910,8 @@ def _fmt_combat_constraints(
         parts.append(f"BOSSES_LEFT={bosses_left}(NO_HEAL_BETWEEN_BOSSES)")
 
     hand_refs = [_str(r) for r in _as_list(_as_dict(state.get("piles")).get("hand"))]
-    piles_dict = _as_dict(state.get("piles"))
-    relic_dids = {
-        _str(_as_dict(objects.get(_str(r))).get("definition_id"))
-        for r in _as_list(state.get("relics"))
-    }
-    potion_dids = {
-        _str(_as_dict(objects.get(_str(r))).get("definition_id"))
-        for r in _as_list(state.get("potions"))
-    }
-    player_powers = [_as_dict(raw_p) for raw_p in _as_list(player.get("powers"))]
-    cur_turn = _opt_int(state.get("turn")) or 1
-    # Native Hook.ModifyHandDraw iterates Powers before Relics (CombatState.IterateHookListeners).
-    base_next_draw = 5
-    has_retain_hand_power = False
-    sandpit_amt: int | None = None
-    for p in player_powers:
-        pdid = _str(p.get("definition_id"))
-        pamt = _opt_int(p.get("amount")) or 0
-        if pdid in (
-            "POWER.TOOLS_OF_THE_TRADE_POWER",
-            "POWER.TYRANNY_POWER",
-            "POWER.DEMESNE_POWER",
-            "POWER.MACHINE_LEARNING_POWER",
-            "POWER.DRAW_CARDS_NEXT_TURN_POWER",
-            "POWER.ENNUI_POWER",
-        ):
-            base_next_draw += pamt
-        elif pdid == "POWER.CLARITY_POWER" and pamt > 0:
-            base_next_draw += 1
-        elif pdid == "POWER.MIND_ROT_POWER":
-            base_next_draw = max(0, base_next_draw - pamt)
-        elif pdid == "POWER.RETAIN_HAND_POWER" and pamt > 0:
-            has_retain_hand_power = True
-        elif pdid == "POWER.SANDPIT_POWER" and pamt > 0:
-            sandpit_amt = pamt
-    base_next_draw = max(0, base_next_draw)
-    if "RELIC.FIDDLE" in relic_dids:
-        base_next_draw += 2
-    if "RELIC.SNECKO_EYE" in relic_dids:
-        base_next_draw += 2
-    if "RELIC.PAELS_BLOOD" in relic_dids:
-        base_next_draw += 1
-    if "RELIC.RING_OF_THE_DRAKE" in relic_dids and cur_turn in (1, 2):
-        base_next_draw += 2
-    has_retain_pot = "POTION.STABLE_SERUM" in potion_dids
-    has_pyramid = "RELIC.RUNIC_PYRAMID" in relic_dids
-    non_ethereal_hand = 0
-    retained_hand = 0
-    sadness_hand = 0
-    for r in hand_refs:
-        hobj = _as_dict(objects.get(r))
-        hkw = {_str(k).lower() for k in _as_list(hobj.get("keywords"))}
-        leaves_at_turn_end = "ethereal" in hkw or hobj.get("has_turn_end_in_hand_effect") is True
-        if not leaves_at_turn_end:
-            non_ethereal_hand += 1
-            if "retain" in hkw or hobj.get("should_retain_this_turn") is True:
-                retained_hand += 1
-            if _str(hobj.get("definition_id")) == "CARD.SADNESS":
-                sadness_hand += 1
-    drawable_pool = len(_as_list(piles_dict.get("draw"))) + len(_as_list(piles_dict.get("discard")))
-    effective_next_draw = (
-        min(base_next_draw, drawable_pool) if drawable_pool > 0 else base_next_draw
-    )
-    flushed_hand = max(0, non_ethereal_hand - retained_hand)
-    post_flush_pool = drawable_pool + flushed_hand
-    effective_next_draw_post_flush = (
-        min(base_next_draw, post_flush_pool) if post_flush_pool > 0 else base_next_draw
-    )
     if len(hand_refs) >= 8:
         parts.append(f"HAND={len(hand_refs)}/10")
-    if (has_retain_pot or has_retain_hand_power or has_pyramid) and (
-        non_ethereal_hand + effective_next_draw > 10
-    ):
-        retain_max = max(0, 10 - effective_next_draw)
-        parts.append(
-            f"HAND_CAP(hand={non_ethereal_hand}/10,next_draw={effective_next_draw},"
-            f"retain_max={retain_max})"
-        )
-    elif retained_hand > 0 and retained_hand + effective_next_draw_post_flush > 10:
-        free_slots = max(0, 10 - retained_hand)
-        parts.append(
-            f"HAND_CAP(retained={retained_hand}/10,"
-            f"next_draw={effective_next_draw_post_flush},free_slots={free_slots})"
-        )
-    if sadness_hand >= 2:
-        parts.append(f"SADNESS={sadness_hand}(RETAIN_UNPLAYABLE)")
 
     facing = _str(player.get("facing")).strip()
     if facing:
@@ -1027,118 +937,6 @@ def _fmt_combat_constraints(
     if aff_counts:
         aff_s = ",".join(f"{lbl}={cnt}" for lbl, cnt in aff_counts.items())
         parts.append(f"AFFLICTED_HAND({aff_s})")
-
-    enemies = [_as_dict(raw_en) for raw_en in _as_list(state.get("enemies"))]
-    exhaust_refs = [_str(r) for r in _as_list(_as_dict(state.get("piles")).get("exhaust"))]
-    has_exhausted_bombardment = any(
-        _str(_as_dict(objects.get(r)).get("definition_id")) == "CARD.BOMBARDMENT"
-        for r in exhaust_refs
-    )
-    wither_at_one = False
-    reattach_hps: list[int] = []
-    dampen_threats: list[tuple[str, int]] = []
-    queen_hp_pair: tuple[int, int] | None = None
-    amalgam_ehp: int | None = None
-    painful_stabs_attack = False
-    for en in enemies:
-        en_alive = en.get("alive") is not False
-        en_did = _str(en.get("definition_id"))
-        en_hp = _opt_int(en.get("hp"))
-        en_mhp = _opt_int(en.get("max_hp"))
-        en_blk = _opt_int(en.get("block")) or 0
-        if en_alive and en_hp is not None and en_hp > 0:
-            if en_did == "MONSTER.QUEEN" and en_mhp is not None:
-                queen_hp_pair = (en_hp, en_mhp)
-            elif en_did == "MONSTER.TORCH_HEAD_AMALGAM":
-                amalgam_ehp = en_hp + en_blk
-        if (
-            en_alive
-            and en_did == "MONSTER.MAGI_KNIGHT"
-            and _str(en.get("next_move_id")) == "DAMPEN_MOVE"
-            and en_hp is not None
-            and en_hp > 0
-        ):
-            dampen_threats.append((_str(en.get("ref")), en_hp + en_blk))
-        en_attacking = (
-            en_alive
-            and en_hp is not None
-            and en_hp > 0
-            and any(
-                (
-                    _as_dict(it).get("damage_per_hit") is not None
-                    or _as_dict(it).get("hits") is not None
-                    or _str(_as_dict(it).get("type")).lower() == "attack"
-                )
-                for it in _as_list(en.get("intents"))
-            )
-        )
-        for raw_p in _as_list(en.get("powers")):
-            p = _as_dict(raw_p)
-            pdid = _str(p.get("definition_id"))
-            pdisp = _opt_int(p.get("display_amount"))
-            pamt = pdisp if pdisp is not None else _opt_int(p.get("amount"))
-            if pdid == "POWER.WITHERING_PRESENCE_POWER" and pamt == 1:
-                wither_at_one = True
-            elif pdid == "POWER.REATTACH_POWER" and en_hp is not None:
-                reattach_hps.append(en_hp)
-            elif pdid == "POWER.SANDPIT_POWER" and pamt is not None and pamt > 0:
-                sandpit_amt = pamt if sandpit_amt is None else min(sandpit_amt, pamt)
-            elif (
-                pdid == "POWER.PAINFUL_STABS_POWER"
-                and pamt is not None
-                and pamt > 0
-                and en_attacking
-            ):
-                painful_stabs_attack = True
-    if wither_at_one:
-        tag = (
-            "WITHER_NEXT_PLAY(BOMBARDMENT_AUTO_PLAY)"
-            if has_exhausted_bombardment
-            else "WITHER_NEXT_PLAY"
-        )
-        parts.append(tag)
-    if queen_hp_pair is not None and amalgam_ehp is not None:
-        parts.append(
-            f"AMALGAM_ALIVE(queen_hp={queen_hp_pair[0]}/{queen_hp_pair[1]},"
-            f"amalgam_ehp={amalgam_ehp},amalgam_death_enrages_queen)"
-        )
-    if painful_stabs_attack:
-        parts.append("PAINFUL_STABS(unblocked_hit_adds_WOUND)")
-    for dref, dehp in dampen_threats:
-        parts.append(f"DAMPEN_NEXT({dref},EHP={dehp})")
-    if sandpit_amt is not None:
-        esc_hand = sum(
-            1
-            for r in hand_refs
-            if _str(_as_dict(objects.get(r)).get("definition_id")) == "CARD.FRANTIC_ESCAPE"
-        )
-        esc_total = esc_hand + sum(
-            1
-            for pname in ("draw", "discard")
-            for r in _as_list(piles_dict.get(pname))
-            if _str(_as_dict(objects.get(_str(r))).get("definition_id")) == "CARD.FRANTIC_ESCAPE"
-        )
-        parts.append(f"SANDPIT={sandpit_amt}(FORCE_KILL_AT_0,escapes={esc_hand}/{esc_total})")
-    if len(reattach_hps) >= 2:
-        downed = sum(1 for h in reattach_hps if h <= 0)
-        live = [h for h in reattach_hps if h > 0]
-        spread = (max(live) - min(live)) if len(live) >= 2 else 0
-        if downed > 0 or spread >= 20:
-            hp_s = "/".join(str(h) for h in reattach_hps)
-            parts.append(f"REATTACH_SYNC(downed={downed}/{len(reattach_hps)},hp={hp_s})")
-
-    focus_amt: int | None = None
-    bias_decay: int | None = None
-    for raw_p in _as_list(player.get("powers")):
-        p = _as_dict(raw_p)
-        pdid = _str(p.get("definition_id"))
-        if pdid == "POWER.FOCUS_POWER":
-            focus_amt = _opt_int(p.get("amount"))
-        elif pdid == "POWER.BIASED_COGNITION_POWER":
-            bias_decay = _opt_int(p.get("amount"))
-    if bias_decay is not None and bias_decay > 0:
-        cur_f = focus_amt if focus_amt is not None else 0
-        parts.append(f"DECAYING_FOCUS(focus={cur_f},-{bias_decay}/T)")
 
     if not parts:
         return ""
@@ -1363,49 +1161,6 @@ def _fmt_map_pool_summary(m: JsonObj) -> str:
         else:
             parts.append("hard_pool")
     return " ".join(parts)
-
-
-def _fmt_pre_boss_hp_math(
-    m: JsonObj,
-    prog: JsonObj,
-    player: JsonObj,
-    state: JsonObj,
-    objects: JsonObj,
-) -> str:
-    """Emit factual pre-boss Rest HP budget on final-act forks with an optional pre-boss Elite."""
-    act = _opt_int(prog.get("act"))
-    acts = _opt_int(prog.get("acts"))
-    if act is None or (acts is not None and act < acts) or (acts is None and act < 3):
-        return ""
-    legal = [_str(x) for x in _as_list(m.get("legal_destinations")) if x is not None]
-    if len(legal) < 2:
-        return ""
-    branch_lines = _fmt_map_branches(m)
-    has_pre_boss_elite = any(
-        "[elite]" in line and "next_rest=1 (pre_boss_only)" in line for line in branch_lines
-    )
-    has_non_elite_alt = any("[elite]" not in line for line in branch_lines)
-    if not (has_pre_boss_elite and has_non_elite_alt):
-        return ""
-    cur_hp = _opt_int(player.get("hp"))
-    max_hp = _opt_int(player.get("max_hp"))
-    if cur_hp is None or max_hp is None or max_hp <= 0:
-        return ""
-    relic_dids = {
-        _str(_as_dict(objects.get(_str(r))).get("definition_id"))
-        for r in _as_list(state.get("relics"))
-    }
-    if "RELIC.NIGHT_TERRORS" in relic_dids:
-        return ""
-    rest_heal = int(max_hp * 0.30) + (15 if "RELIC.REGAL_PILLOW" in relic_dids else 0)
-    post_max = max_hp + (5 if "RELIC.STONE_HUMIDIFIER" in relic_dids else 0)
-    post_heal = rest_heal + (5 if "RELIC.STONE_HUMIDIFIER" in relic_dids else 0)
-    cushion = max(0, (cur_hp + post_heal) - post_max)
-    hp_at_zero = min(post_max, cur_hp + post_heal)
-    return (
-        f"  PRE_BOSS_HP_MATH: cur={cur_hp}/{max_hp} rest=+{post_heal} "
-        f"(0-dmg_F48={hp_at_zero}/{post_max}, dmg_above_{cushion}_cuts_boss_HP_1for1)"
-    )
 
 
 def _fmt_map(
@@ -3586,43 +3341,7 @@ def render_reply(
             for raw in inactive:
                 lines.append(_fmt_enemy_line(_as_dict(raw)))
 
-        hittable_enemy_refs: set[str] = set()
-        has_any_impaled_enemy = False
-        for raw_e in _as_list(state.get("enemies")):
-            ed = _as_dict(raw_e)
-            if ed.get("alive") is False or ed.get("hittable") is False:
-                continue
-            eref = _str(ed.get("ref"))
-            if eref:
-                hittable_enemy_refs.add(eref)
-            if any(
-                _str(_as_dict(raw_p).get("definition_id")) == "POWER.IMPALED_POWER"
-                for raw_p in _as_list(ed.get("powers"))
-            ):
-                has_any_impaled_enemy = True
-        arrow_slots_list = _as_list(state.get("arrow_slots"))
-        has_player_impaled_enemy = any(
-            _str(_as_dict(raw_a).get("impaled_target_ref")) in hittable_enemy_refs
-            for raw_a in arrow_slots_list
-            if _str(_as_dict(raw_a).get("impaled_target_ref"))
-        )
-        if has_player_impaled_enemy:
-            has_any_impaled_enemy = True
-        elif not arrow_slots_list:
-            has_player_impaled_enemy = has_any_impaled_enemy
         piles = _as_dict(state.get("piles"))
-        has_wither_threat = any(
-            _as_dict(raw_e).get("alive") is not False
-            and any(
-                _str(_as_dict(raw_p).get("definition_id")) == "POWER.WITHERING_PRESENCE_POWER"
-                for raw_p in _as_list(_as_dict(raw_e).get("powers"))
-            )
-            for raw_e in _as_list(state.get("enemies"))
-        ) or any(
-            _str(_as_dict(objects.get(_str(ref))).get("definition_id")) == "CARD.WITHER"
-            for pname in ("hand", "draw", "discard")
-            for ref in _as_list(piles.get(pname))
-        )
         hand = [_str(r) for r in _as_list(piles.get("hand"))]
         lines.append(f"HAND ({len(hand)}):")
         for ref in hand:
@@ -3650,11 +3369,6 @@ def render_reply(
                     or is_stale_hand_def
                 )
             )
-            cdid = _str(ce.get("definition_id"))
-            needs_impaled_missing = (cdid == "CARD.NAIL" and not has_any_impaled_enemy) or (
-                cdid in ("CARD.WREST", "CARD.UPROOT", "CARD.RECALL")
-                and not has_player_impaled_enemy
-            )
             lines.append(
                 "  "
                 + _fmt_card_line(
@@ -3666,8 +3380,6 @@ def render_reply(
                     seen_defs,
                     force_text=should_show_text,
                     omit_text=bool(txt) and not should_show_text,
-                    no_impaled_arrow=needs_impaled_missing,
-                    wither_status_draw_loop=(has_wither_threat and cdid == "CARD.ITERATION"),
                 )
             )
             if txt and should_show_text:
@@ -3990,9 +3702,6 @@ def render_reply(
                     current_position=_str(prog.get("position")),
                 )
             )
-            pre_boss_hp_line = _fmt_pre_boss_hp_math(map_obj, prog, player, state, objects)
-            if pre_boss_hp_line:
-                lines.append(pre_boss_hp_line)
             last_map_topo_hash = topo_hash
             last_map_odds = cur_map_odds
         else:
@@ -4007,9 +3716,6 @@ def render_reply(
                 last_map_odds = ""
             if len(_as_list(map_obj.get("legal_destinations"))) >= 2:
                 lines.extend(_fmt_map_branches(map_obj))
-                pre_boss_hp_line = _fmt_pre_boss_hp_math(map_obj, prog, player, state, objects)
-                if pre_boss_hp_line:
-                    lines.append(pre_boss_hp_line)
 
     # Contextual guidance documents (priority-ordered, session-deduplicated; budget-deferred whole)
     guidance_items = _as_list(payload.get("guidance"))
@@ -4101,11 +3807,7 @@ def render_reply(
             force_combat_guidance = (
                 phase == "combat"
                 and (entering_combat_node or segment_start or full)
-                and (
-                    any(s in active_combat_ids for s in gsubjs)
-                    or is_untagged_combat_guide
-                    or gid.startswith("guides/card/")
-                )
+                and (any(s in active_combat_ids for s in gsubjs) or is_untagged_combat_guide)
             )
             if (
                 full
@@ -4128,10 +3830,7 @@ def render_reply(
                         and _str(state.get("screen")) == "event"
                         and gid.startswith(("guides/ancient/", "guides/event/"))
                     )
-                    or (
-                        phase == "combat"
-                        and (is_untagged_combat_guide or gid.startswith("guides/card/"))
-                    )
+                    or (phase == "combat" and is_untagged_combat_guide)
                 ):
                     gprio = 0
                 elif (segment_start or full) and gid.startswith("guides/character/"):

@@ -1642,130 +1642,63 @@ def test_clip_notes_aborts_on_busy_preread_and_tiny_budget_preserves_completed_w
         server3.shutdown()
 
 
-def test_combat_constraints_wither_reattach_focus_and_combat_card_guidance() -> None:
-    # 1. Wither=1 via display_amount (while static amount stays 6) + Decaying Focus
-    state_wither: JsonObj = {
-        "piles": {"hand": [], "exhaust": ["card:bomb"]},
+def test_generic_combat_constraints_only_surface_native_fields() -> None:
+    state: JsonObj = {
+        "piles": {
+            "hand": [f"c{i}" for i in range(8)],
+            "draw": [f"d{i}" for i in range(6)],
+            "exhaust": [],
+        },
+        "relics": ["rel-pyramid"],
+        "arrow_slots": [{"status": "away", "impaled_target_ref": "enemy:1"}],
         "enemies": [
             {
+                "ref": "enemy:1",
+                "definition_id": "MONSTER.QUEEN",
+                "alive": True,
                 "hp": 400,
+                "max_hp": 419,
                 "powers": [
                     {
                         "definition_id": "POWER.WITHERING_PRESENCE_POWER",
                         "amount": 6,
                         "display_amount": 1,
-                    }
+                    },
+                    {"definition_id": "POWER.SANDPIT_POWER", "amount": 2},
                 ],
-            }
+            },
+            {
+                "ref": "enemy:2",
+                "definition_id": "MONSTER.TORCH_HEAD_AMALGAM",
+                "alive": True,
+                "hp": 120,
+                "max_hp": 211,
+                "block": 10,
+                "powers": [],
+            },
         ],
     }
-    objects_wither: JsonObj = {"card:bomb": {"definition_id": "CARD.BOMBARDMENT"}}
-    player_bias: JsonObj = {
+    objects: JsonObj = {
+        "c0": {"affliction": {"name": "Bound", "definition_id": "AFFLICTION.BOUND"}},
+        "rel-pyramid": {"kind": "relic", "definition_id": "RELIC.RUNIC_PYRAMID"},
+    }
+    prog: JsonObj = {"room_type": "boss", "bosses_left": 2}
+    player: JsonObj = {
+        "facing": "right",
         "powers": [
             {"definition_id": "POWER.FOCUS_POWER", "amount": 4},
             {"definition_id": "POWER.BIASED_COGNITION_POWER", "amount": 1},
-        ]
-    }
-    line = _fmt_combat_constraints(state_wither, objects_wither, {}, player_bias)
-    assert "WITHER_NEXT_PLAY(BOMBARDMENT_AUTO_PLAY)" in line
-    assert "DECAYING_FOCUS(focus=4,-1/T)" in line
-
-    # Without Bombardment in exhaust, emit plain WITHER_NEXT_PLAY
-    line_plain = _fmt_combat_constraints(state_wither, {}, {}, {})
-    assert "WITHER_NEXT_PLAY" in line_plain
-    assert "BOMBARDMENT_AUTO_PLAY" not in line_plain
-
-    # When display_amount > 1, do not emit WITHER_NEXT_PLAY even if amount is present
-    state_wither_two: JsonObj = {
-        "piles": {"hand": [], "exhaust": []},
-        "enemies": [
-            {
-                "hp": 400,
-                "powers": [
-                    {
-                        "definition_id": "POWER.WITHERING_PRESENCE_POWER",
-                        "amount": 6,
-                        "display_amount": 2,
-                    }
-                ],
-            }
         ],
     }
-    assert "WITHER_NEXT_PLAY" not in _fmt_combat_constraints(state_wither_two, {}, {}, {})
-
-    # 2. Reattach sync when 1 segment is downed or HP spread >= 20
-    state_reattach: JsonObj = {
-        "piles": {"hand": [], "exhaust": []},
-        "enemies": [
-            {"hp": 0, "powers": [{"definition_id": "POWER.REATTACH_POWER", "amount": 1}]},
-            {"hp": 31, "powers": [{"definition_id": "POWER.REATTACH_POWER", "amount": 1}]},
-            {"hp": 30, "powers": [{"definition_id": "POWER.REATTACH_POWER", "amount": 1}]},
-        ],
-    }
-    line_reattach = _fmt_combat_constraints(state_reattach, {}, {}, {})
-    assert "REATTACH_SYNC(downed=1/3,hp=0/31/30)" in line_reattach
-
-    # 3. Promoted combat card guide re-emits on combat entry even if seen in an earlier run segment
-    combat_payload: JsonObj = {
-        "outcome": {"status": "completed"},
-        "state": {
-            "phase": "combat",
-            "screen": "combat",
-            "turn": 1,
-            "progress": {
-                "act": 3,
-                "acts": 3,
-                "floor": 48,
-                "position": "map:16:0",
-                "room_type": "boss",
-                "bosses_left": 2,
-            },
-            "player": {"hp": 60, "max_hp": 80, "block": 0, "resources": {"energy": 3}},
-            "piles": {"hand": ["card:bc"], "draw": [], "discard": [], "exhaust": []},
-            "enemies": [
-                {
-                    "ref": "enemy:1",
-                    "name": "Queen",
-                    "definition_id": "MONSTER.QUEEN",
-                    "hp": 419,
-                    "max_hp": 419,
-                    "block": 0,
-                    "intents": [],
-                    "powers": [],
-                }
-            ],
-            "potions": [],
-            "relics": [],
-        },
-        "encounter": {"name": "Queen", "definition_id": "ENCOUNTER.QUEEN_BOSS"},
-        "objects": {
-            "card:bc": {"definition_id": "CARD.BIASED_COGNITION", "name": "Biased Cognition"}
-        },
-        "guidance": [
-            {
-                "id": "guides/card/biased-cognition",
-                "name": "CARD.BIASED_COGNITION",
-                "subjects": [{"category": "card", "id": "CARD.BIASED_COGNITION"}],
-                "body": "Hold Biased Cognition for the finishing window in long Boss fights.",
-            }
-        ],
-    }
-    prior_cache: JsonObj = {
-        "game_instance_id": "g1",
-        "run_id": "r1",
-        "last_node": "map:15:0",
-        "seen_guidance": {
-            "guides/card/biased-cognition": "stale-or-matching",
-        },
-    }
-    rendered = _render_reply(
-        combat_payload,
-        prior_cache,
-        tool_name="combat_inspect",
-        full=False,
-        segment_start=True,
-    )
-    assert "guides/card/biased-cognition" in rendered
+    line = _fmt_combat_constraints(state, objects, prog, player)
+    assert "BOSSES_LEFT=2(NO_HEAL_BETWEEN_BOSSES)" in line
+    assert "HAND=8/10" in line
+    assert "FACING=right(rear_+50%)" in line
+    assert "ARROWS=0/1(SHOOT=0_DMG)" in line
+    assert "AFFLICTED_HAND(Bound(AFFLICTION.BOUND)=1)" in line
+    # Hardcoded single-object constraint tags must not be emitted.
+    for removed in ("WITHER_NEXT_PLAY", "SANDPIT=", "AMALGAM_ALIVE", "HAND_CAP(", "DECAYING_FOCUS"):
+        assert removed not in line
 
 
 def test_sts2_cli_surfaces_macro_fields_per_node_odds_and_enemy_recent_moves() -> None:
@@ -1930,294 +1863,8 @@ def test_sts2_cli_surfaces_macro_fields_per_node_odds_and_enemy_recent_moves() -
     assert "prev=" not in enemy_no_prev
 
 
-def test_factual_combat_constraints_hand_cap_sandpit_and_dampen_ehp() -> None:
-    combat = _combat_payload(mechanisms=[])
-    st = cast(JsonObj, combat["state"])
-    objs = cast(JsonObj, combat["objects"])
-    descs = cast(JsonObj, combat["descriptions"])
-    st["relics"] = ["rel-fiddle"]
-    objs["rel-fiddle"] = {"kind": "relic", "definition_id": "RELIC.FIDDLE", "name": "Fiddle"}
-    st["potions"] = ["pot-serum"]
-    objs["pot-serum"] = {
-        "kind": "potion",
-        "definition_id": "POTION.STABLE_SERUM",
-        "name": "Stable Serum",
-    }
-    cast(JsonObj, st["player"])["powers"] = []
-    st["enemies"] = [
-        {
-            "ref": "enemy-magi",
-            "name": "Magi Knight",
-            "definition_id": "MONSTER.MAGI_KNIGHT",
-            "hp": 40,
-            "max_hp": 89,
-            "block": 9,
-            "next_move_id": "DAMPEN_MOVE",
-            "intents": [{"type": "debuff"}],
-            "powers": [{"definition_id": "POWER.SANDPIT_POWER", "name": "Sandpit", "amount": 2}],
-        }
-    ]
-    hand_refs: list[str] = []
-    for idx in range(6):
-        ref = f"c-h-{idx}"
-        hand_refs.append(ref)
-        did = "CARD.FRANTIC_ESCAPE" if idx == 0 else f"CARD.TEST_{idx}"
-        objs[ref] = {
-            "kind": "card",
-            "definition_id": did,
-            "name": "Frantic Escape" if idx == 0 else f"Card{idx}",
-            "upgrades": 0,
-            "card_type": "status" if idx == 0 else "attack",
-            "rarity": "common",
-            "cost": {"energy": 1},
-            "keywords": [],
-        }
-        descs[ref] = "Effect."
-    draw_refs: list[str] = []
-    for idx in range(8):
-        dref = "c-draw-esc" if idx == 0 else f"c-draw-{idx}"
-        draw_refs.append(dref)
-        objs[dref] = {
-            "kind": "card",
-            "definition_id": "CARD.FRANTIC_ESCAPE" if idx == 0 else f"CARD.DRAW_{idx}",
-            "name": "Frantic Escape" if idx == 0 else f"Draw{idx}",
-            "upgrades": 0,
-            "card_type": "status" if idx == 0 else "attack",
-            "rarity": "common",
-            "cost": {"energy": 1},
-            "keywords": [],
-        }
-    cast(JsonObj, st["piles"])["hand"] = hand_refs
-    cast(JsonObj, st["piles"])["draw"] = draw_refs
-
-    out = _render_reply(combat, {}, tool_name="combat_inspect")
-    assert "HAND_CAP(hand=6/10,next_draw=7,retain_max=3)" in out
-    assert "DAMPEN_NEXT(enemy-magi,EHP=49)" in out
-    assert "SANDPIT=2(FORCE_KILL_AT_0,escapes=1/2)" in out
-
-    # Short draw+discard pile (1 card total) + 6 hand cannot overflow 10.
-    cast(JsonObj, st["piles"])["draw"] = ["c-draw-esc"]
-    out_short = _render_reply(combat, {}, tool_name="combat_inspect")
-    assert "HAND_CAP(" not in out_short
-
-
-def test_pre_boss_hp_math_emits_only_on_final_act_optional_pre_boss_elite() -> None:
-    payload = _base_run_payload(position="map:11:2", floor=45, screen="map")
-    st = cast(JsonObj, payload["state"])
-    cast(JsonObj, st["progress"])["act"] = 3
-    cast(JsonObj, st["progress"])["acts"] = 3
-    cast(JsonObj, st["player"])["hp"] = 62
-    cast(JsonObj, st["player"])["max_hp"] = 75
-    payload["map"] = {
-        "bosses": [{"name": "Aeonglass", "definition_id": "ENCOUNTER.AEONGLASS_BOSS"}],
-        "elite_pool": [],
-        "legal_destinations": ["map:12:1", "map:12:3"],
-        "nodes": [
-            {"position": "map:12:1", "room_type": "elite", "children": ["map:13:2"]},
-            {"position": "map:12:3", "room_type": "monster", "children": ["map:13:2"]},
-            {"position": "map:13:2", "room_type": "restsite", "children": ["map:14:2"]},
-            {"position": "map:14:2", "room_type": "boss", "children": []},
-        ],
-    }
-    rendered = _render_reply(payload, {}, full=True, tool_name="run_inspect")
-    expected_hp_math = (
-        "PRE_BOSS_HP_MATH: cur=62/75 rest=+22 (0-dmg_F48=75/75, dmg_above_9_cuts_boss_HP_1for1)"
-    )
-    assert expected_hp_math in rendered
-
-    # Must NOT emit in Act 2!
-    cast(JsonObj, st["progress"])["act"] = 2
-    rendered_a2 = _render_reply(payload, {}, full=True, tool_name="run_inspect")
-    assert "PRE_BOSS_HP_MATH:" not in rendered_a2
-
-
-def test_fool_impaled_zero_effect_and_retained_sadness_hand_cap() -> None:
-    combat = _combat_payload(mechanisms=[])
-    st = cast(JsonObj, combat["state"])
-    objs = cast(JsonObj, combat["objects"])
-    # Living unhittable enemy & dead enemy with ImpaledPower must both be ignored.
-    st["enemies"] = [
-        {
-            "ref": "enemy-live",
-            "name": "Living Foe",
-            "definition_id": "MONSTER.TEST_FOE",
-            "alive": True,
-            "hittable": True,
-            "hp": 50,
-            "max_hp": 50,
-            "block": 0,
-            "powers": [],
-            "intents": [],
-        },
-        {
-            "ref": "enemy-unhittable",
-            "name": "Unhittable Foe",
-            "definition_id": "MONSTER.TEST_FOE",
-            "alive": True,
-            "hittable": False,
-            "hp": 50,
-            "max_hp": 50,
-            "block": 0,
-            "powers": [{"definition_id": "POWER.IMPALED_POWER", "name": "Impaled", "amount": 1}],
-            "intents": [],
-        },
-        {
-            "ref": "enemy-dead",
-            "name": "Dead Foe",
-            "definition_id": "MONSTER.TEST_FOE",
-            "alive": False,
-            "hp": 0,
-            "max_hp": 50,
-            "block": 0,
-            "powers": [{"definition_id": "POWER.IMPALED_POWER", "name": "Impaled", "amount": 1}],
-            "intents": [],
-        },
-    ]
-    st["arrow_slots"] = [{"status": "retrieved", "impaled_target_ref": None}]
-    # Base draw = 5. With 6 retained cards + 3 normal cards + 2 in draw pile,
-    # post-flush draw pool = 2 + 3 = 5, so 6 + 5 = 11 > 10 triggers HAND_CAP!
-    hand_cards: list[tuple[str, str, str, str, list[str], bool]] = [
-        ("c-nail", "CARD.NAIL", "Nail", "attack", [], False),
-        ("c-wrest", "CARD.WREST", "Wrest", "skill", [], False),
-        ("c-uproot", "CARD.UPROOT", "Uproot", "skill", [], False),
-        ("c-bow", "CARD.BOW_SMACK", "Bow Smack", "attack", [], True),  # temp retain
-        ("c-sad-1", "CARD.SADNESS", "Sadness", "status", ["retain", "unplayable"], False),
-        ("c-sad-2", "CARD.SADNESS", "Sadness", "status", ["retain", "unplayable"], False),
-        (
-            "c-sad-hex",
-            "CARD.SADNESS",
-            "Sadness",
-            "status",
-            ["retain", "unplayable", "ethereal"],
-            False,
-        ),
-        ("c-ret-1", "CARD.RECALL", "Recall", "skill", ["retain", "exhaust"], False),
-        ("c-ret-2", "CARD.PROTECT", "Protect", "skill", ["retain"], False),
-        ("c-ret-3", "CARD.PERSEVERANCE", "Perseverance", "skill", ["retain"], False),
-    ]
-    hand_refs: list[str] = []
-    for cref, did, cname, ctype, kws, temp_ret in hand_cards:
-        hand_refs.append(cref)
-        card_obj: JsonObj = {
-            "kind": "card",
-            "definition_id": did,
-            "name": cname,
-            "upgrades": 0,
-            "card_type": ctype,
-            "rarity": "uncommon",
-            "cost": {"energy": 1},
-            "keywords": kws,
-        }
-        if temp_ret:
-            card_obj["should_retain_this_turn"] = True
-        objs[cref] = card_obj
-    draw_refs = ["c-draw-0", "c-draw-1"]
-    for dref in draw_refs:
-        objs[dref] = {
-            "kind": "card",
-            "definition_id": "CARD.STRIKE_FOOL",
-            "name": "Strike",
-            "upgrades": 0,
-            "card_type": "attack",
-            "rarity": "basic",
-            "cost": {"energy": 1},
-            "keywords": [],
-        }
-    cast(JsonObj, st["piles"])["hand"] = hand_refs
-    cast(JsonObj, st["piles"])["draw"] = draw_refs
-
-    out = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
-    nail_line = next(line for line in out.splitlines() if "c-nail |" in line)
-    wrest_line = next(line for line in out.splitlines() if "c-wrest |" in line)
-    uproot_line = next(line for line in out.splitlines() if "c-uproot |" in line)
-    recall_line = next(line for line in out.splitlines() if "c-ret-1 |" in line)
-    bow_line = next(line for line in out.splitlines() if "c-bow |" in line)
-    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in nail_line
-    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in wrest_line
-    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in uproot_line
-    assert "[NO_IMPALED_ARROW: 0_EFFECT]" in recall_line
-    assert "[NO_IMPALED_ARROW: 0_EFFECT]" not in bow_line
-    # 6 retained (2 non-ethereal Sadness + 3 Retain + 1 temp-retain Bow) + 5 post-flush draw = 11
-    assert "HAND_CAP(retained=6/10,next_draw=5,free_slots=4)" in out
-    # Hexed Ethereal Sadness is excluded, so SADNESS=2 (not 3).
-    assert "SADNESS=2(RETAIN_UNPLAYABLE)" in out
-
-    # Once arrow_slots impales the hittable living enemy, [NO_IMPALED_ARROW: 0_EFFECT] disappears.
-    st["arrow_slots"] = [{"status": "away", "impaled_target_ref": "enemy-live"}]
-    out_imp = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
-    assert "[NO_IMPALED_ARROW: 0_EFFECT]" not in out_imp
-
-
-def test_boss_redline_constraints_and_neow_guidance_priority_under_overflow() -> None:
-    # 1. Queen + Amalgam alive, Test Subject Painful Stabs attacking, Iteration vs Withering.
-    combat = _combat_payload(mechanisms=[])
-    st = cast(JsonObj, combat["state"])
-    objs = cast(JsonObj, combat["objects"])
-    st["enemies"] = [
-        {
-            "ref": "e-queen",
-            "name": "Queen",
-            "definition_id": "MONSTER.QUEEN",
-            "alive": True,
-            "hp": 226,
-            "max_hp": 419,
-            "block": 0,
-            "powers": [],
-            "intents": [{"type": "attack", "damage_per_hit": 16, "hits": 3}],
-        },
-        {
-            "ref": "e-amalgam",
-            "name": "Torch Head Amalgam",
-            "definition_id": "MONSTER.TORCH_HEAD_AMALGAM",
-            "alive": True,
-            "hp": 18,
-            "max_hp": 199,
-            "block": 10,
-            "powers": [],
-            "intents": [{"type": "attack", "damage_per_hit": 20, "hits": 1}],
-        },
-        {
-            "ref": "e-ts",
-            "name": "Test Subject",
-            "definition_id": "MONSTER.TEST_SUBJECT",
-            "alive": True,
-            "hp": 212,
-            "max_hp": 212,
-            "block": 0,
-            "powers": [
-                {
-                    "definition_id": "POWER.PAINFUL_STABS_POWER",
-                    "name": "Painful Stabs",
-                    "amount": 1,
-                },
-                {
-                    "definition_id": "POWER.WITHERING_PRESENCE_POWER",
-                    "name": "Withering",
-                    "amount": 6,
-                    "display_amount": 4,
-                },
-            ],
-            "intents": [{"type": "attack", "damage_per_hit": 11, "hits": 3}],
-        },
-    ]
-    objs["c-iter"] = {
-        "kind": "card",
-        "definition_id": "CARD.ITERATION",
-        "name": "Iteration",
-        "upgrades": 1,
-        "card_type": "power",
-        "rarity": "uncommon",
-        "cost": {"energy": 1},
-        "keywords": [],
-    }
-    cast(JsonObj, st["piles"])["hand"] = ["c-iter"]
-    out = _render_reply(combat, {}, full=True, tool_name="combat_inspect")
-    assert "AMALGAM_ALIVE(queen_hp=226/419,amalgam_ehp=28,amalgam_death_enrages_queen)" in out
-    assert "PAINFUL_STABS(unblocked_hit_adds_WOUND)" in out
-    iter_line = next(line for line in out.splitlines() if "c-iter |" in line)
-    assert "[STATUS_DRAW_TRIGGER: CARD.WITHER]" in iter_line
-
-    # 2. Real HTTP guidance shape (id/name/body only, NO subjects field):
+def test_neow_guidance_priority_under_overflow() -> None:
+    # Real HTTP guidance shape (id/name/body only, NO subjects field):
     # active-screen EVENT.NEOW must outrank guides/character/* under max_bytes overflow.
     run_payload = _base_run_payload(position="map:0:0", floor=1, screen="event")
     rst = cast(JsonObj, run_payload["state"])
