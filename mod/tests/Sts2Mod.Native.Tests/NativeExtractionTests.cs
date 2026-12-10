@@ -3423,4 +3423,89 @@ public sealed class NativeExtractionTests
             return Task.CompletedTask;
         }
     }
+
+    [Fact]
+    public void DeathBodyRetainingPowers_ExposeEnginePowerClearingAndFailClosedOnFlippedOverrides()
+    {
+        NativeTestBootstrap.EnsureModelDb();
+
+        const string expectedClearLine =
+            "On owner death (after death hooks): clears all powers on owner except those that survive owner death (marked 'Removed on owner death: no') or are protected by a combat listener";
+
+        // Standalone powers that keep the owner's body in combat on death.
+        foreach (var powerType in new[]
+        {
+            typeof(ReattachPower),
+            typeof(DieForYouPower),
+        })
+        {
+            var (text, gaps) = PowerMechanismReader.Describe(powerType, includeMultiplayerScale: false);
+            Assert.Empty(gaps);
+            Assert.NotNull(text);
+            Assert.Contains("Removed from combat on death: if event target=owner: no", text!, StringComparison.Ordinal);
+            Assert.Contains(expectedClearLine, text!, StringComparison.Ordinal);
+            Assert.Contains("Removed on owner death: no", text!, StringComparison.Ordinal);
+        }
+
+        // Monster-bound death-transition powers (WaterfallGiant/SteamEruptionPower and TestSubject/AdaptablePower)
+        // inline their power hooks in monster context and must expose the exact clearing rule to the model.
+        foreach (var (monsterType, expectedPowerId) in new[]
+        {
+            (typeof(WaterfallGiant), "POWER.STEAM_ERUPTION_POWER"),
+            (typeof(TestSubject), "POWER.ADAPTABLE_POWER"),
+        })
+        {
+            var monster = (MonsterModel)ModelDb.GetById<MonsterModel>(ModelDb.GetId(monsterType)).ToMutable();
+            monster.SetUpForCombat();
+            var (monsterText, monsterGaps, _, _) = EnemyMechanismReader.DescribeWithPowers(monster);
+            Assert.Empty(monsterGaps);
+            Assert.NotNull(monsterText);
+            Assert.Contains(expectedPowerId, monsterText!, StringComparison.Ordinal);
+            Assert.Contains("Removed from combat on death: if event target=owner: no", monsterText!, StringComparison.Ordinal);
+            Assert.Contains(expectedClearLine, monsterText!, StringComparison.Ordinal);
+            Assert.Contains("Removed on owner death: no", monsterText!, StringComparison.Ordinal);
+        }
+
+        // IllusionPower defines its own ShouldPowerBeRemovedOnDeath filter and must not emit the generic clear line.
+        var (illusionText, illusionGaps) = PowerMechanismReader.Describe(typeof(IllusionPower), includeMultiplayerScale: false);
+        Assert.Empty(illusionGaps);
+        Assert.NotNull(illusionText);
+        Assert.Contains("removes permanent debuffs (keeping buffs and temporary powers)", illusionText!, StringComparison.Ordinal);
+        Assert.DoesNotContain(expectedClearLine, illusionText!, StringComparison.Ordinal);
+
+        // MinionPower does not keep its owner in combat on death and must not emit the body-retained clearing line.
+        var (minionText, minionGaps) = PowerMechanismReader.Describe(typeof(MinionPower), includeMultiplayerScale: false);
+        Assert.Empty(minionGaps);
+        Assert.NotNull(minionText);
+        Assert.Contains("Removed on owner death: no", minionText!, StringComparison.Ordinal);
+        Assert.DoesNotContain(expectedClearLine, minionText!, StringComparison.Ordinal);
+
+        // A Reattach-shaped power whose overrides are flipped must fail closed instead of claiming body/power retention.
+        var (flippedText, flippedGaps) = PowerMechanismReader.Describe(typeof(SyntheticFlippedReattachPower), includeMultiplayerScale: false);
+        Assert.NotEmpty(flippedGaps);
+        Assert.Null(flippedText);
+    }
+
+    private sealed class SyntheticFlippedReattachPower : PowerModel
+    {
+        public override PowerType Type => PowerType.Buff;
+        public override PowerStackType StackType => PowerStackType.Single;
+
+        public async Task DoReattach()
+        {
+            await CreatureCmd.Heal(Owner, Amount);
+        }
+
+        public override Task AfterDeath(PlayerChoiceContext choiceContext, Creature creature, CardModel? source, bool wasRemovalPrevented, float deathAnimLength)
+        {
+            if (!wasRemovalPrevented && creature == Owner && creature.Monster is DecimillipedeSegment seg)
+                Owner.Monster!.SetMoveImmediate(seg.DeadState);
+            return Task.CompletedTask;
+        }
+
+        public override bool ShouldAllowHitting(Creature creature) => creature != Owner;
+        public override bool ShouldCreatureBeRemovedFromCombatAfterDeath(Creature creature) => true;
+        public override bool ShouldPowerBeRemovedAfterOwnerDeath() => true;
+        public override bool ShouldOwnerDeathTriggerFatal() => true;
+    }
 }

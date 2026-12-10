@@ -382,7 +382,17 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             if (rendered is null)
                 Gap($"{type.Name}.{query.Name}");
             else if (rendered.Count != 0)
+            {
                 targetLines.Add($"{powerPrefix}{QueryLabel(query.Name)}: {string.Join("; ", rendered)}");
+                if (power
+                    && query.Name == "ShouldCreatureBeRemovedFromCombatAfterDeath"
+                    && rendered.Any(outcome => outcome.Equals("no", StringComparison.Ordinal)
+                        || outcome.EndsWith(": no", StringComparison.Ordinal))
+                    && FindOverride(type, "ShouldPowerBeRemovedOnDeath") is null)
+                {
+                    targetLines.Add($"{powerPrefix}On owner death (after death hooks): clears all powers on owner except those that survive owner death (marked 'Removed on owner death: no') or are protected by a combat listener");
+                }
+            }
         }
 
         foreach (var unhandled in UnhandledHookOverrides(dispatchedOverrides ?? NativeHookDispatch.Overrides(type), handledSlots))

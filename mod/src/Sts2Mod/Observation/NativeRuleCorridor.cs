@@ -540,8 +540,6 @@ internal sealed partial class NativeRuleText
         {
             handled.Add("AfterDeath");
             handled.Add("ShouldAllowHitting");
-            handled.Add("ShouldCreatureBeRemovedFromCombatAfterDeath");
-            handled.Add("ShouldPowerBeRemovedAfterOwnerDeath");
             handled.Add("ShouldOwnerDeathTriggerFatal");
             lines.AddRange(reattachLines);
         }
@@ -557,14 +555,21 @@ internal sealed partial class NativeRuleText
             || power.GetMethod("DoReattach", Declared) is not { } reattach
             || Body(death) is not { Incomplete: false } deathBody
             || Body(allowHit) is not { Incomplete: false }
-            || Body(keepBody) is not { Incomplete: false }
-            || Body(fatal) is not { Incomplete: false }
+            || Body(fatal) is not { Incomplete: false } fatalBody
             || Body(reattach) is not { Incomplete: false } reattachBody)
             return false;
 
+        var keptBodyOutcomes = ReadQuery(keepBody);
+        if (keptBodyOutcomes is null
+            || !keptBodyOutcomes.Any(outcome => outcome.Equals("no", StringComparison.Ordinal)
+                || outcome.EndsWith(": no", StringComparison.Ordinal)))
+            return false;
+
+        var fatalChecksOtherSegments = fatalBody.Returns.Any(ret =>
+            ret.Value is Call { Method.Name: "AreAllOtherSegmentsDead" });
         var setsMove = deathBody.Calls.Any(s => s.Call.Method.Name == "SetMoveImmediate");
         var healsStacks = reattachBody.Calls.Any(s => s.Call.Method.DeclaringType == typeof(CreatureCmd) && s.Call.Method.Name == nameof(CreatureCmd.Heal));
-        if (!setsMove || !healsStacks)
+        if (!fatalChecksOtherSegments || !setsMove || !healsStacks)
             return false;
 
         lines.Add($"{prefix}On owner death: if death was not prevented: owner remains in combat and becomes untargetable while reviving; if another teammate with {PowerLabel(power)} is still alive, immediately forces next move to reattach and heal stacks HP (combat ends and Fatal triggers only when all segments with {PowerLabel(power)} are dead simultaneously)");
