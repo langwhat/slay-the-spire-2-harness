@@ -121,7 +121,7 @@ The launcher exits when the run ends. Ctrl-C, SIGTERM, or an unexpected game exi
 
 ## Troubleshooting
 
-- **Mod fails to load or build.** Confirm Steam is switched to the `public-beta` branch and the installed game version is **v0.114.0** (`Properties -> Game Versions & Betas`). Verify both `sts2agent.dll` and `mod_manifest.json` sit inside `<SlayTheSpire2>/mods/sts2agent/` (see [mod/README.md](../mod/README.md) for default Windows, macOS, and Linux paths).
+- **Mod fails to load or build.** Confirm Steam is switched to the `public-beta` branch and the installed game version is **v0.115.0** (`Properties -> Game Versions & Betas`). Verify both `sts2agent.dll` and `mod_manifest.json` sit inside `<SlayTheSpire2>/mods/sts2agent/` (see [mod/README.md](../mod/README.md) for default Windows, macOS, and Linux paths).
 - **Backend cannot reach `http://127.0.0.1:17877` while the game is running.** First check the game log for `[sts2agent] Listening on http://127.0.0.1:17877/`. If you use a system HTTP/SOCKS proxy (Clash, Clash Verge, Surge, etc.), make sure `127.0.0.1` and `localhost` are in your proxy bypass list (`NO_PROXY=127.0.0.1,localhost`), otherwise local Mod traffic may be hijacked by the proxy.
 - **Port `17877` is already in use.** Set `STS2AGENT_PORT=<port>` in the game's environment and pass `--mod-url http://127.0.0.1:<port>` to `uv run sts2 start`.
 - **`check-config` rejects `.env` with `Unknown setting name`.** Any `LLM_*` or `STS2_*` key in `.env` must be a supported variable from [configuration.md](configuration.md); remove typos or retired keys. Also remember `LLM_AUTH` defaults to `api-key` for `messages` and `bearer` for `responses` / `chat-completions`.

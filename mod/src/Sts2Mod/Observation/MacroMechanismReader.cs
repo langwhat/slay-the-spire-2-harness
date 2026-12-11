@@ -143,5 +143,5 @@ internal static class MacroMechanismReader
     }
 
     public static string FoolMelodiesRule()
-        => "Fool melodies: Wah, Cho, and Ki tags are recorded in Combat state melodies when a card play with that tag starts this turn (counting replays and auto-plays) and reset at turn end. Effects counting melodies this turn count distinct activated tags (0-3).";
+        => "Fool melodies: Wah, Cho, and Ki tags are recorded in Combat state melodies when a card play with that tag starts this turn (counting replays and auto-plays) and clear at turn end or when a card effect removes all active melodies. Effects counting melodies count currently held distinct activated tags (0-3).";
 }

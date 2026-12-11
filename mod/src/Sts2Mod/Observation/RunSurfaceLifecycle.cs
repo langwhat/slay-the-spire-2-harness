@@ -320,7 +320,7 @@ internal static class RunSurfaceLifecycle
                 break;
             case NEventRoom:
                 var events = RunManager.Instance.EventSynchronizer;
-                if (events.Events.Count > 0)
+                if (events.Events.Any())
                     RegisterEvent(events.GetLocalEvent());
                 break;
             case NCardRewardSelectionScreen screen:
@@ -532,7 +532,7 @@ internal static class RunEventBeginRegistrationPatch
 {
     private static void Postfix(MegaCrit.Sts2.Core.Multiplayer.Game.EventSynchronizer __instance)
     {
-        if (__instance.Events.Count > 0)
+        if (__instance.Events.Any())
             RunSurfaceLifecycle.RegisterEvent(__instance.GetLocalEvent());
     }
 }
@@ -542,7 +542,7 @@ internal static class RunEventResumeRegistrationPatch
 {
     private static void Postfix(MegaCrit.Sts2.Core.Multiplayer.Game.EventSynchronizer __instance)
     {
-        if (__instance.Events.Count > 0)
+        if (__instance.Events.Any())
             RunSurfaceLifecycle.RegisterEvent(__instance.GetLocalEvent());
     }
 }

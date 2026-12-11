@@ -2190,8 +2190,10 @@ internal static class EventMechanismReader
                 {
                     try
                     {
-                        var progress = MegaCrit.Sts2.Core.Saves.SaveManager.Instance?.Progress;
-                        if (progress is not null && progressGetter.Invoke(progress, null) is int currentVal)
+                        object? target = progressGetter.DeclaringType == typeof(MegaCrit.Sts2.Core.Unlocks.UnlockState)
+                            ? activeEvent.Owner?.UnlockState
+                            : MegaCrit.Sts2.Core.Saves.SaveManager.Instance?.Progress;
+                        if (target is not null && progressGetter.Invoke(target, null) is int currentVal)
                             currentProgress = currentVal;
                     }
                     catch
@@ -2268,7 +2270,7 @@ internal static class EventMechanismReader
             if (value is Operation
                 {
                     Operator: "rem",
-                    Left: Call { Method: MethodInfo m, Receiver: Call { Method.Name: "get_Progress" } },
+                    Left: Call { Method: MethodInfo m, Receiver: Call { Method.Name: "get_Progress" or "get_UnlockState" } },
                     Right: Constant { Data: int mod },
                 }
                 && mod == expectedMod

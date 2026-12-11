@@ -41,7 +41,7 @@ All 72 runs used the default minimal mode and played from start to the game's ow
 ### Requirements
 
 - Python 3.12+ and [uv](https://docs.astral.sh/uv/).
-- **Slay the Spire 2 v0.114.0** on Steam's `public-beta` branch with the [`sts2agent` Mod](mod/README.md) installed. This repository ships no game assemblies; building the Mod from source requires the **.NET 9 SDK** and local game files on Windows, macOS, or Linux (on Windows, run `dotnet build mod/src/Sts2Mod/Sts2Mod.csproj -c Release`).
+- **Slay the Spire 2 v0.115.0** on Steam's `public-beta` branch with the [`sts2agent` Mod](mod/README.md) installed. This repository ships no game assemblies; building the Mod from source requires the **.NET 9 SDK** and local game files on Windows, macOS, or Linux (on Windows, run `dotnet build mod/src/Sts2Mod/Sts2Mod.csproj -c Release`).
 - A model endpoint speaking **OpenAI Responses**, **Chat Completions**, or **Anthropic Messages** (official or compatible proxy). External driving needs no model credentials.
 - Both ordinary GUI play and isolated headless runs work on macOS, Windows, and Linux.
 

@@ -2330,7 +2330,7 @@ public sealed class NativeExtractionTests
     {
         public override PowerType Type => PowerType.Buff;
         public override PowerStackType StackType => PowerStackType.Counter;
-        public override decimal ModifyHpLostBeforeOstyLate(Creature target, decimal amount, ValueProp props, Creature? dealer, CardModel? cardSource)
+        public override decimal ModifyHpLostBeforeOstyLate(Creature target, decimal amount, ValueProp props, Creature? dealer, CardModel? cardSource, DamagePreviewTiming timing)
         {
             if (target != Owner || amount == 0m)
                 return amount;
@@ -2342,7 +2342,7 @@ public sealed class NativeExtractionTests
     {
         public override PowerType Type => PowerType.Debuff;
         public override PowerStackType StackType => PowerStackType.Counter;
-        public override decimal ModifyHpLostBeforeOstyLate(Creature target, decimal amount, ValueProp props, Creature? dealer, CardModel? cardSource)
+        public override decimal ModifyHpLostBeforeOstyLate(Creature target, decimal amount, ValueProp props, Creature? dealer, CardModel? cardSource, DamagePreviewTiming timing)
         {
             if (target != Owner)
                 return amount;
@@ -2356,7 +2356,7 @@ public sealed class NativeExtractionTests
     {
         public override PowerType Type => PowerType.Debuff;
         public override PowerStackType StackType => PowerStackType.Counter;
-        public override decimal ModifyHpLostBeforeOstyLate(Creature target, decimal amount, ValueProp props, Creature? dealer, CardModel? cardSource)
+        public override decimal ModifyHpLostBeforeOstyLate(Creature target, decimal amount, ValueProp props, Creature? dealer, CardModel? cardSource, DamagePreviewTiming timing)
         {
             if (target != Owner)
                 return amount;
@@ -2433,9 +2433,9 @@ public sealed class NativeExtractionTests
         Assert.Contains("Card replay: plays owned", extracted[nameof(KiVersePower)], StringComparison.Ordinal);
         Assert.Contains("Wah", extracted[nameof(KiVersePower)], StringComparison.Ordinal);
         Assert.Contains("Cho", extracted[nameof(KiVersePower)], StringComparison.Ordinal);
-        Assert.Contains("first Cho-tagged card play this turn", extracted[nameof(SongPathPower)], StringComparison.Ordinal);
-        Assert.Contains("first Ki-tagged card play this turn", extracted[nameof(TunePower)], StringComparison.Ordinal);
-        Assert.Contains("first Wah-tagged card play this turn", extracted[nameof(ViolentChordPower)], StringComparison.Ordinal);
+        Assert.Contains("gains the Cho Melody", extracted[nameof(SongPathPower)], StringComparison.Ordinal);
+        Assert.Contains("gains the Ki Melody", extracted[nameof(TunePower)], StringComparison.Ordinal);
+        Assert.Contains("gains the Wah Melody", extracted[nameof(ViolentChordPower)], StringComparison.Ordinal);
         Assert.Contains("After an arrow impales a target", extracted[nameof(ExplosiveArrowsPower)], StringComparison.Ordinal);
         Assert.Contains("After an arrow is dislodged", extracted[nameof(Twine)], StringComparison.Ordinal);
         Assert.Contains("After an arrow is dislodged", extracted[nameof(YahPower)], StringComparison.Ordinal);

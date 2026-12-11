@@ -1223,11 +1223,11 @@ internal sealed class GameObserver(
     private ImmutableArray<MelodyTag>? ObserveMelodies(Player player, Creature actor)
     {
         var melodies = ImmutableArray.CreateBuilder<MelodyTag>(3);
-        if (MelodyCmd.PlayedWahThisTurn(player))
+        if (MelodyCmd.HasWahMelody(player))
             melodies.Add(MelodyTag.Wah);
-        if (MelodyCmd.PlayedChoThisTurn(player))
+        if (MelodyCmd.HasChoMelody(player))
             melodies.Add(MelodyTag.Cho);
-        if (MelodyCmd.PlayedKiThisTurn(player))
+        if (MelodyCmd.HasKiMelody(player))
             melodies.Add(MelodyTag.Ki);
         if (melodies.Count == 0 && player.Character is not Fool)
             return null;
@@ -1827,7 +1827,7 @@ internal sealed class GameObserver(
         && NEventRoom.Instance is { } eventRoom
         && GodotObject.IsInstanceValid(eventRoom)
         && eventRoom.IsInsideTree()
-        && RunManager.Instance.EventSynchronizer.Events.Count > 0
+        && RunManager.Instance.EventSynchronizer.Events.Any()
         && NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true };
 
     private SelectionView? ObserveRunSelection()
@@ -2310,7 +2310,7 @@ internal sealed class GameObserver(
     private EventView? ObserveEvent(bool publishControls)
     {
         var sync = RunManager.Instance.EventSynchronizer;
-        if (sync.Events.Count == 0)
+        if (!sync.Events.Any())
             return null;
 
         var native = sync.GetLocalEvent();

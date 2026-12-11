@@ -882,6 +882,7 @@ internal static class EndTurnPreviewReader
                     ValueProp.Move,
                     dealer: null,
                     cardSource: null,
+                    DamagePreviewTiming.None,
                     HpLossHookPhase.All,
                     out var ostyHpLostModifiers);
                 foreach (var modifier in ostyHpLostModifiers)
@@ -915,6 +916,7 @@ internal static class EndTurnPreviewReader
             ValueProp.Move,
             dealer: null,
             cardSource: null,
+            DamagePreviewTiming.None,
             HpLossHookPhase.All,
             out var hpLostModifiers);
         foreach (var modifier in hpLostModifiers)
@@ -1758,6 +1760,7 @@ internal static class EndTurnPreviewReader
             ValueProp.Unpowered,
             actor,
             cardSource: null,
+            DamagePreviewTiming.None,
             HpLossHookPhase.All,
             out _);
         return modifiedHpLoss > 100m;
@@ -1866,6 +1869,7 @@ internal static class EndTurnPreviewReader
             poisonProps,
             dealer: null,
             cardSource: null,
+            DamagePreviewTiming.Poison,
             HpLossHookPhase.All,
             out var hpLostModifiers);
         if (hpLostModifiers.Any())
@@ -2072,6 +2076,7 @@ internal static class EndTurnPreviewReader
             ValueProp.Unpowered,
             actor,
             cardSource: null,
+            DamagePreviewTiming.None,
             HpLossHookPhase.All,
             out var hpLostModifiers);
         if (hpLostModifiers.Any() || (int)decimal.Truncate(modifiedHpLoss) != perHit)

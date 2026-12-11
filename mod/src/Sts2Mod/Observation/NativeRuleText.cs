@@ -1819,10 +1819,10 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         var generic = call.Method.IsGenericMethod ? call.Method.GetGenericArguments()[0] : null;
 
         if (IsPresentationCall(call.Method)
-            || (type == typeof(MelodyCmd) && effect is nameof(MelodyCmd.IsFirstPlayThisTurn)
-                or nameof(MelodyCmd.PlayedWahThisTurn) or nameof(MelodyCmd.PlayedChoThisTurn)
-                or nameof(MelodyCmd.PlayedKiThisTurn) or nameof(MelodyCmd.PlayedThisTurn)
-                or nameof(MelodyCmd.MelodiesThisTurn)))
+            || (type == typeof(MelodyCmd) && effect is nameof(MelodyCmd.IsFirstPlayOfMelody)
+                or nameof(MelodyCmd.HasWahMelody) or nameof(MelodyCmd.HasChoMelody)
+                or nameof(MelodyCmd.HasKiMelody) or nameof(MelodyCmd.HasMelody)
+                or nameof(MelodyCmd.MelodyCount)))
         {
             recognized = false;
             return null;

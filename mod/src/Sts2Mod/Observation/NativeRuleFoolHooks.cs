@@ -35,6 +35,20 @@ internal sealed partial class NativeRuleText
                 handled.Add("AfterAttack");
                 lines.Add(quietusLine);
             }
+            if (ReadDislikeYouHooks(type, prefix, out var dislikeLine))
+            {
+                handled.Add("BeforeAttack");
+                handled.Add("ModifyDamageMultiplicative");
+                handled.Add("AfterAttack");
+                lines.Add(dislikeLine);
+            }
+            if (ReadAllMelodiesCompletionPowerHooks(type, prefix, out var lullabyLine))
+            {
+                handled.Add("AfterApplied");
+                handled.Add("BeforeSideTurnStart");
+                handled.Add("AfterCardPlayed");
+                lines.Add(lullabyLine);
+            }
             if (ReadEncoreHooks(type, prefix, out var encoreLine))
             {
                 handled.Add("AfterApplied");
@@ -93,7 +107,11 @@ internal sealed partial class NativeRuleText
             }
             if (ReadShowOffDeathHook(type, prefix, out var showOffLine))
             {
+                handled.Add("AfterArrowShot");
+                handled.Add("BeforeAttack");
                 handled.Add("AfterDeath");
+                handled.Add("AfterAttack");
+                handled.Add("AfterCardPlayed");
                 lines.Add(showOffLine);
             }
             if (ReadTuneHook(type, prefix, out var tuneLine))
@@ -114,6 +132,12 @@ internal sealed partial class NativeRuleText
                 handled.Add("BeforeHandDraw");
                 lines.Add(ocarinaLine);
             }
+            if (ReadAllMelodiesCompletionRelicHooks(type, prefix, out var batonLine))
+            {
+                handled.Add("BeforeSideTurnStart");
+                handled.Add("AfterCardPlayed");
+                lines.Add(batonLine);
+            }
         }
     }
 
@@ -125,35 +149,35 @@ internal sealed partial class NativeRuleText
 
         if (value is Call { Method.DeclaringType: var decl, Method.Name: var name, Arguments: var args } && decl == typeof(MelodyCmd))
         {
-            if (name == nameof(MelodyCmd.IsFirstPlayThisTurn) && args.Length == 2
+            if (name == nameof(MelodyCmd.IsFirstPlayOfMelody) && args.Length == 2
                 && Numeric(args[1]) is { } rawTag && Enum.IsDefined(typeof(CardTag), (int)rawTag))
             {
                 var tag = (CardTag)(int)rawTag;
                 return expected
-                    ? $"this is the first {tag}-tagged card play this turn"
-                    : $"this is not the first {tag}-tagged card play this turn";
+                    ? $"this play gains the {tag} Melody"
+                    : $"this play does not newly gain the {tag} Melody";
             }
             var melodyTag = name switch
             {
-                nameof(MelodyCmd.PlayedWahThisTurn) => (CardTag?)CardTag.Wah,
-                nameof(MelodyCmd.PlayedChoThisTurn) => CardTag.Cho,
-                nameof(MelodyCmd.PlayedKiThisTurn) => CardTag.Ki,
+                nameof(MelodyCmd.HasWahMelody) => (CardTag?)CardTag.Wah,
+                nameof(MelodyCmd.HasChoMelody) => CardTag.Cho,
+                nameof(MelodyCmd.HasKiMelody) => CardTag.Ki,
                 _ => null,
             };
             if (melodyTag is { } playedTag && args.Length == 1 && ValueText(args[0]) is { } who)
             {
                 return expected
-                    ? $"{who} has played a {playedTag}-tagged card this turn"
-                    : $"{who} has not played a {playedTag}-tagged card this turn";
+                    ? $"{who} has a {playedTag} Melody"
+                    : $"{who} does not have a {playedTag} Melody";
             }
-            if (name == nameof(MelodyCmd.PlayedThisTurn) && args.Length == 2
+            if (name == nameof(MelodyCmd.HasMelody) && args.Length == 2
                 && ValueText(args[0]) is { } pWho
                 && Numeric(args[1]) is { } rawPlayedTag && Enum.IsDefined(typeof(CardTag), (int)rawPlayedTag))
             {
                 var pTag = (CardTag)(int)rawPlayedTag;
                 return expected
-                    ? $"{pWho} has played a {pTag}-tagged card this turn"
-                    : $"{pWho} has not played a {pTag}-tagged card this turn";
+                    ? $"{pWho} has a {pTag} Melody"
+                    : $"{pWho} does not have a {pTag} Melody";
             }
         }
 
@@ -162,9 +186,9 @@ internal sealed partial class NativeRuleText
 
     private string? FoolCombatValue(Value value)
     {
-        if (value is Call { Method.DeclaringType: var decl, Method.Name: nameof(MelodyCmd.MelodiesThisTurn), Arguments: [var playerArg] }
+        if (value is Call { Method.DeclaringType: var decl, Method.Name: nameof(MelodyCmd.MelodyCount), Arguments: [var playerArg] }
             && decl == typeof(MelodyCmd) && ValueText(playerArg) is { } who)
-            return $"distinct Melody tags (Wah/Cho/Ki) played by {who} this turn";
+            return $"active Melody tags (Wah/Cho/Ki) held by {who}";
 
         if (value is Field { Member.DeclaringType: var fieldDecl, Member.Name: "owner" }
             && fieldDecl == typeof(ArrowSlot))
@@ -886,10 +910,13 @@ internal sealed partial class NativeRuleText
             && s.Call.Arguments[0] is Call { Method.Name: "GetTeammatesOf" }
             && TryExtractDelegatePredicate(s.Call, out var pred) && pred is not null
             && IsLivingTeammatePlayersPredicate(pred, mustExcludeOwner: false));
-        if (gainStep is null || teammatesWhere is null || !HasEnemySideCheck(gainStep.Conditions, "target"))
+        if (gainStep is null || teammatesWhere is null)
             return false;
 
-        line = $"{prefix}On enemy death: each living player teammate (including owner) gains stacks Energy";
+        var trigger = HasEnemySideCheck(gainStep.Conditions, "target")
+            ? "On enemy death"
+            : "On any creature death";
+        line = $"{prefix}{trigger}: each living player teammate (including owner) gains stacks Energy";
         return true;
     }
 
@@ -1024,6 +1051,91 @@ internal sealed partial class NativeRuleText
         return true;
     }
 
+    private bool ReadDislikeYouHooks(Type power, string prefix, out string line)
+    {
+        line = "";
+        if (FindOverride(power, "BeforeAttack") is not { } before
+            || FindOverride(power, "ModifyDamageMultiplicative") is not { } mult
+            || FindOverride(power, "AfterAttack") is not { } after
+            || Body(before) is not { Incomplete: false } beforeBody
+            || Body(mult) is not { Incomplete: false } multBody
+            || Body(after) is not { Incomplete: false } afterBody)
+            return false;
+
+        var cmdStep = beforeBody.FieldSteps.FirstOrDefault(step => InternalDataField(step.Assignment.Target)?.FieldType == typeof(AttackCommand)
+            && step.Assignment.Assigned is Input { Name: "command" });
+        var cmdField = cmdStep is not null ? InternalDataField(cmdStep.Assignment.Target) : null;
+        var removeStep = afterBody.Calls.FirstOrDefault(step => step.Call.Method.DeclaringType == typeof(PowerCmd)
+            && step.Call.Method.Name == nameof(PowerCmd.Remove)
+            && step.Call.Arguments is [Input { Name: "this" }]);
+        var nonNeutralReturns = multBody.Returns.Where(ret => Numeric(ret.Value) != 1m).ToArray();
+        if (cmdStep is null || cmdField is null || removeStep is null || nonNeutralReturns.Length == 0)
+            return false;
+
+        var beforeChecksTarget = cmdStep.Conditions.Any(c =>
+            IsEquality(NormalizeCondition(c), true, out var l, out var r)
+            && ((l is Call { Method.Name: "get_SingleTarget", Receiver: Input { Name: "command" } } && IsOwner(r))
+                || (r is Call { Method.Name: "get_SingleTarget", Receiver: Input { Name: "command" } } && IsOwner(l))));
+        var beforeFlags = ExtractRequiredValuePropFlags(cmdStep.Conditions);
+        var multFlags = nonNeutralReturns.Select(r => ExtractRequiredValuePropFlags(r.Conditions)).ToArray();
+        var removeChecksRecordedCmd = removeStep.Conditions.Any(c =>
+            IsEquality(NormalizeCondition(c), true, out var l, out var r)
+            && ((l is Input { Name: "command" } && r is Field rf && Equals(InternalDataField(rf), cmdField))
+                || (r is Input { Name: "command" } && l is Field lf && Equals(InternalDataField(lf), cmdField))));
+        if (!beforeChecksTarget || !HasPoweredAttackCheck(cmdStep.Conditions)
+            || beforeFlags is null || !beforeFlags.Contains(ValueProp.FromArrow)
+            || multFlags.Any(f => f is null || !f.Contains(ValueProp.FromArrow))
+            || !removeChecksRecordedCmd)
+            return false;
+
+        line = $"{prefix}Next powered arrow attack taken: increases incoming damage per hit by +stacks% (multiplicative) on the next powered arrow attack targeting owner, then removes this power after that attack resolves";
+        return true;
+    }
+
+    private bool ReadAllMelodiesCompletionPowerHooks(Type power, string prefix, out string line)
+    {
+        line = "";
+        if (FindOverride(power, "AfterCardPlayed") is not { } played
+            || Body(played) is not { Incomplete: false } body)
+            return false;
+
+        var checksAllMelodies = body.Calls.Any(s =>
+            s.Call.Method.DeclaringType == typeof(MelodyCmd)
+            && s.Call.Method.Name == nameof(MelodyCmd.AllMelodiesCompletion));
+        var blockStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(CreatureCmd)
+            && s.Call.Method.Name == nameof(CreatureCmd.GainBlock));
+        if (!checksAllMelodies || blockStep is null)
+            return false;
+
+        line = $"{prefix}After each owned card play resolves: when owner completes all 3 distinct Melody tags (Wah/Cho/Ki) (once per completion each turn): owner gains stacks Block";
+        return true;
+    }
+
+    private bool ReadAllMelodiesCompletionRelicHooks(Type relic, string prefix, out string line)
+    {
+        line = "";
+        if (FindOverride(relic, "AfterCardPlayed") is not { } played
+            || Body(played) is not { Incomplete: false } body)
+            return false;
+
+        var checksAllMelodies = body.Calls.Any(s =>
+            s.Call.Method.DeclaringType == typeof(MelodyCmd)
+            && s.Call.Method.Name == nameof(MelodyCmd.AllMelodiesCompletion));
+        var applyStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(PowerCmd)
+            && s.Call.Method.Name == nameof(PowerCmd.Apply)
+            && s.Call.Method.IsGenericMethod);
+        if (!checksAllMelodies || applyStep is null)
+            return false;
+
+        var appliedPower = applyStep.Call.Method.GetGenericArguments()[0];
+        _powers.Add(appliedPower);
+        var amount = Numeric(Argument(applyStep.Call, "amount")) ?? 1m;
+        line = $"{prefix}After each owned card play resolves: when owner completes all 3 distinct Melody tags (Wah/Cho/Ki) (once per completion each turn): apply {amount:0.##} {PowerLabel(appliedPower)} to owner";
+        return true;
+    }
+
     private bool ReadShowOffDeathHook(Type power, string prefix, out string line)
     {
         line = "";
@@ -1039,6 +1151,15 @@ internal sealed partial class NativeRuleText
             && s.Call.Arguments is [Input { Name: "this" }]);
         if (increaseAim is null || !removesSelf || !HasEnemySideCheck(increaseAim.Conditions, "target"))
             return false;
+
+        var tracksNextShot = FindOverride(power, "AfterArrowShot") is not null
+            && FindOverride(power, "BeforeAttack") is not null
+            && FindOverride(power, "AfterAttack") is not null;
+        if (tracksNextShot)
+        {
+            line = $"{prefix}Tracks owner's next arrow shot: if that shot kills an enemy (fatal death), permanently increase the source {ModelLabel(typeof(ShowOff))} card's {ModelLabel(typeof(AimPower))} by stacks and remove this power; otherwise remove this power after that shot resolves";
+            return true;
+        }
 
         var checksFatal = increaseAim.Conditions.Any(c =>
             NormalizeCondition(c) is { Expected: true, Value: Call { Method.Name: nameof(Enumerable.All) } allCall }
@@ -1079,7 +1200,7 @@ internal sealed partial class NativeRuleText
             if (c.Expected && c.Value is Call
                 {
                     Method.DeclaringType: var decl,
-                    Method.Name: nameof(MelodyCmd.IsFirstPlayThisTurn),
+                    Method.Name: nameof(MelodyCmd.IsFirstPlayOfMelody),
                     Arguments: [_, var tagArg],
                 }
                 && decl == typeof(MelodyCmd)

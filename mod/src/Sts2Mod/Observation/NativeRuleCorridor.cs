@@ -747,11 +747,19 @@ internal sealed partial class NativeRuleText
             && Argument(applyStep.Call, "amount") is Call { Method.Name: "op_Implicit", Arguments: [Operation { Operator: "mul", Left: var ml, Right: var mr }] }
             && ((IsStackAmount(ml) && mr is not Constant) || (IsStackAmount(mr) && ml is not Constant));
         var checksPetDedup = body.FieldSteps.Any(f => f.Assignment.Target.Member.Name == "petHit");
-        if (applyStep is null || !multipliesByHits || !checksPetDedup)
+        var checksNonPetPredicate = body.Calls.Any(s =>
+            TryExtractDelegatePredicate(s.Call, out var pred) && pred is not null
+            && Body(pred) is { Incomplete: false } predBody
+            && predBody.Calls.Any(c => c.Call.Method.Name == "get_UnblockedDamage")
+            && predBody.Calls.Any(c => c.Call.Method.Name == "get_IsPet"));
+        if (applyStep is null || !multipliesByHits || (!checksPetDedup && !checksNonPetPredicate))
             return false;
 
         _powers.Add(typeof(StrengthPower));
-        line = $"{prefix}Once after the entire attack resolves: if attacker=owner and target side≠owner's side and attack is a powered attack: for each hit in the attack that deals nonzero unblocked damage to an opponent (ignoring a pet owner's hit when their pet was also hit by that hit), accumulate stacks {PowerLabel(typeof(StrengthPower))} and apply the total (stacks × qualifying hits) once to owner";
+        var qualifier = checksNonPetPredicate
+            ? "to a non-pet opponent (pets do not trigger it)"
+            : "to an opponent (ignoring a pet owner's hit when their pet was also hit by that hit)";
+        line = $"{prefix}Once after the entire attack resolves: if attacker=owner and target side≠owner's side and attack is a powered attack: for each hit in the attack that deals nonzero unblocked damage {qualifier}, accumulate stacks {PowerLabel(typeof(StrengthPower))} and apply the total (stacks × qualifying hits) once to owner";
         return true;
     }
 

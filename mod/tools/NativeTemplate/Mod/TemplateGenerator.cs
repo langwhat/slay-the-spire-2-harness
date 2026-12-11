@@ -101,7 +101,7 @@ public static class TemplateGenerator
                 saves.Progress.GetOrCreateEncounterStats(boss.Id);
 
             // An Ironclad loss increments the profile's run count without granting ascension progress.
-            saves.Progress.GetOrCreateCharacterStats(ModelDb.GetId<Ironclad>()).TotalLosses = 1;
+            saves.Progress.GetOrCreateCharacterStats(ModelDb.GetId<Ironclad>()).StandardStats.TotalLosses = 1;
 
             saves.SetFtuesEnabled(false);
             saves.MarkFtueAsComplete(NAcceptTutorialsFtue.id);
@@ -112,7 +112,7 @@ public static class TemplateGenerator
             saves.SaveProfile();
 
             var progressRead = saves.InitProgressData();
-            if (progressRead.Status != ReadSaveStatus.Success || saves.Progress.NumberOfRuns != 1)
+            if (progressRead.Status != ReadSaveStatus.Success || saves.Progress.GetTotalNumberOfRuns() != 1)
                 throw new InvalidOperationException("Saved native progress must load with exactly one recorded run.");
 
             var unlockState = saves.GenerateUnlockStateFromProgress();
@@ -154,7 +154,7 @@ public static class TemplateGenerator
                     .Select(character => character.Id.ToString())
                     .ToArray(),
                 ascension_total = saves.GetAggregateAscensionProgress(),
-                runs = saves.Progress.NumberOfRuns,
+                runs = saves.Progress.GetTotalNumberOfRuns(),
                 bosses_seen = bosses.Select(boss => boss.Id.ToString()).Order(StringComparer.Ordinal).ToArray(),
                 history = saves.GetRunHistoryCount(),
                 has_run = saves.HasRunSave,
@@ -176,7 +176,7 @@ public static class TemplateGenerator
     private static void RequireClean(SaveManager saves)
     {
         RequireNoRunFiles(saves);
-        if (saves.Progress.NumberOfRuns != 0 || saves.Progress.EncounterStats.Count != 0)
+        if (saves.Progress.GetTotalNumberOfRuns() != 0 || saves.Progress.EncounterStats.Count != 0)
             throw new InvalidOperationException("Template generation requires a clean profile without run or encounter stats.");
     }
 
