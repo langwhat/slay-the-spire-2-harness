@@ -686,12 +686,18 @@ public sealed record PublicMapNode(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public MapOdds? Odds { get; init; }
 }
 
+public sealed record UnknownEventPool(ImmutableArray<NamedDefinition> EligibleEvents)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public NamedDefinition? ForcedOverride { get; init; }
+}
+
 public sealed record PublicMap(
     ImmutableArray<NamedDefinition> Bosses,
     ImmutableArray<PublicMapNode> Nodes)
 {
     public ImmutableArray<string>? LegalDestinations { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<NamedDefinition>? ElitePool { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public UnknownEventPool? UnknownEventPool { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<string>? ElitesFoughtThisAct { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? NormalCombatsThisAct { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? WeakEncountersInAct { get; init; }

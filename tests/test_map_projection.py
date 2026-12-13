@@ -483,3 +483,136 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
     planned_context.append_task(RunActInput(), obs)
     planned_rendered = json.loads(planned_context.model_input()[-1].text)["observation"]["map"]
     assert "branch_summaries" not in planned_rendered
+
+
+def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None:
+    from test_mod_client import RUN
+
+    from sts2_harness.client.models import RunScreen, RunState
+    from sts2_harness.context import RunActInput
+    from sts2_harness.execution.reason_display import ReasonDisplaySanitizer
+
+    raw_with_unknown = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"}],'
+        '"unknown_event_pool":{'
+        '"eligible_events":[{"name":"脑蛭","definition_id":"EVENT.BRAIN_LEECH"}],'
+        '"forced_override":{"name":"战争史官雷皮","definition_id":"EVENT.WAR_HISTORIAN_REPY"}'
+        '},"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"unknown","children":["map:2:0"],'
+        '"odds":{"monster":0.1,"elite":0,"event":0.85,"shop":0.03,"treasure":0.02}},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    progress = Progress(acts=3, act=3, floor=34, position="map:0:0", room_type="ancient")
+
+    # Emitted when choosing destinations on MAP and at least one '?' room remains reachable.
+    view = json.loads(project_map(raw_with_unknown, progress, None).to_json())
+    assert view["unknown_event_pool"] == {
+        "eligible_events": [{"name": "脑蛭", "definition_id": "EVENT.BRAIN_LEECH"}],
+        "forced_override": {
+            "name": "战争史官雷皮",
+            "definition_id": "EVENT.WAR_HISTORIAN_REPY",
+        },
+    }
+
+    # Omit forced_override cleanly when absent OR explicit null on the wire.
+    raw_without_override = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"}],'
+        '"unknown_event_pool":{'
+        '"eligible_events":[{"name":"脑蛭","definition_id":"EVENT.BRAIN_LEECH"}]'
+        '},"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"unknown","children":["map:2:0"],'
+        '"odds":{"monster":0.1,"elite":0,"event":0.85,"shop":0.03,"treasure":0.02}},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    view_without_override = json.loads(project_map(raw_without_override, progress, None).to_json())
+    assert "forced_override" not in view_without_override["unknown_event_pool"]
+
+    raw_null_override = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"}],'
+        '"unknown_event_pool":{'
+        '"eligible_events":[{"name":"脑蛭","definition_id":"EVENT.BRAIN_LEECH"}],'
+        '"forced_override":null'
+        '},"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"unknown","children":["map:2:0"],'
+        '"odds":{"monster":0.1,"elite":0,"event":0.85,"shop":0.03,"treasure":0.02}},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    view_null_override = json.loads(project_map(raw_null_override, progress, None).to_json())
+    assert "forced_override" not in view_null_override["unknown_event_pool"]
+
+    # Omitted when travel is blocked (legal_destinations is None or empty).
+    blocked_none = raw_with_unknown.model_copy(update={"legal_destinations": None})
+    assert "unknown_event_pool" not in json.loads(
+        project_map(blocked_none, progress, None).to_json()
+    )
+    blocked_empty = raw_with_unknown.model_copy(update={"legal_destinations": ()})
+    assert "unknown_event_pool" not in json.loads(
+        project_map(blocked_empty, progress, None).to_json()
+    )
+
+    # Omitted when legal_destinations restricts travel to a branch with no '?'
+    # even if a sibling '?' exists.
+    sibling_inaccessible = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"}],'
+        '"unknown_event_pool":{'
+        '"eligible_events":[{"name":"脑蛭","definition_id":"EVENT.BRAIN_LEECH"}]'
+        '},"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0","map:1:1"]},'
+        '{"position":"map:1:0","room_type":"monster","children":["map:2:0"]},'
+        '{"position":"map:1:1","room_type":"unknown","children":["map:2:0"],'
+        '"odds":{"monster":0.1,"elite":0,"event":0.85,"shop":0.03,"treasure":0.02}},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    assert "unknown_event_pool" not in json.loads(
+        project_map(sibling_inaccessible, progress, None).to_json()
+    )
+
+    # End-to-end Run Context gating: emitted on MAP, omitted on non-map screens
+    # even when legal_destinations remains populated.
+    base_obs = Observation.model_validate_json(RUN)
+    assert isinstance(base_obs.state, RunState)
+    map_obs = base_obs.model_copy(
+        update={
+            "map": raw_with_unknown,
+            "state": base_obs.state.model_copy(
+                update={"screen": RunScreen.MAP, "progress": progress}
+            ),
+        }
+    )
+    context = Context(DecisionOwner.RUN)
+    context.append_task(RunActInput(), map_obs)
+    rendered_map = json.loads(context.model_input()[-1].text)["observation"]["map"]
+    assert rendered_map["unknown_event_pool"]["eligible_events"][0]["definition_id"] == (
+        "EVENT.BRAIN_LEECH"
+    )
+    assert rendered_map["unknown_event_pool"]["forced_override"]["definition_id"] == (
+        "EVENT.WAR_HISTORIAN_REPY"
+    )
+
+    for non_map_screen in (RunScreen.SHOP, RunScreen.SELECTION, RunScreen.EVENT, RunScreen.REST):
+        non_map_obs = map_obs.model_copy(
+            update={
+                "map": raw_with_unknown,
+                "state": map_obs.state.model_copy(update={"screen": non_map_screen}),
+            }
+        )
+        non_map_context = Context(DecisionOwner.RUN)
+        non_map_context.append_task(RunActInput(), non_map_obs)
+        rendered_non_map = json.loads(non_map_context.model_input()[-1].text)["observation"]["map"]
+        assert "unknown_event_pool" not in rendered_non_map
+
+    sanitizer = ReasonDisplaySanitizer()
+    sanitizer.observe(map_obs)
+    assert (
+        sanitizer.sanitize(
+            "Route to unknown room for EVENT.WAR_HISTORIAN_REPY and EVENT.BRAIN_LEECH"
+        )
+        == "Route to unknown room for 战争史官雷皮 and 脑蛭"
+    )

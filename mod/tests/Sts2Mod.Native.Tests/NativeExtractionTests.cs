@@ -111,6 +111,8 @@ internal static class NativeTestBootstrap
                 {
                     ["ABYSSAL_BATHS.pages.ALL.options.LINGER.title"] = "Linger",
                     ["ABYSSAL_BATHS.pages.ALL.options.LINGER.description"] = "Linger",
+                    ["LUMINOUS_CHOIR.title"] = "Luminous Choir",
+                    ["WAR_HISTORIAN_REPY.title"] = "War Historian Repy",
                 },
                 _ => [],
             }));
@@ -134,6 +136,7 @@ internal static class NativeTestBootstrap
                     || typeof(EventModel).IsAssignableFrom(t)
                     || typeof(EncounterModel).IsAssignableFrom(t)
                     || typeof(CharacterModel).IsAssignableFrom(t)
+                    || typeof(ActModel).IsAssignableFrom(t)
                     || typeof(CardPoolModel).IsAssignableFrom(t)
                     || typeof(RelicPoolModel).IsAssignableFrom(t)
                     || typeof(PotionPoolModel).IsAssignableFrom(t))))
@@ -1113,7 +1116,12 @@ public sealed class NativeExtractionTests
         var (aimText, aimGaps) = PowerMechanismReader.Describe(typeof(AimPower), true);
         Assert.Empty(aimGaps);
         Assert.Contains("ValueProp.FromArrow", aimText!, StringComparison.Ordinal);
+        Assert.Contains("after enchantment multipliers, before combat multipliers and block", aimText!, StringComparison.Ordinal);
         Assert.Contains("CARD.HEAVY_SHOT", aimText!, StringComparison.Ordinal);
+
+        var (vigorText, vigorGaps) = PowerMechanismReader.Describe(typeof(VigorPower), true);
+        Assert.Empty(vigorGaps);
+        Assert.Contains("after enchantment multipliers, before combat multipliers and block", vigorText!, StringComparison.Ordinal);
 
         var (suckText, suckGaps) = PowerMechanismReader.Describe(typeof(SuckPower), true);
         Assert.Empty(suckGaps);

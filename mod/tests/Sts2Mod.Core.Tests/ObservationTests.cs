@@ -350,6 +350,60 @@ public sealed class ObservationTests
         Assert.Equal(
             "Gain 3 star.",
             SemanticText.Plain("Gain 3[img]res://star_icon.png[/img].", "eng"));
+        Assert.Equal(
+            "\u83b7\u5f971\u70b9\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u83b7\u5f971\u70b9[img]res://energy_colorless.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u83b7\u5f97\u4e00\u70b9\u8f89\u661f\u3002",
+            SemanticText.Plain("\u83b7\u5f97\u4e00\u70b9[img]res://star_icon.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u7372\u5f972\u9ede\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u7372\u5f972\u9ede[img]res://energy_colorless.png[/img]\u3002", "zht"));
+        Assert.Equal(
+            "\u83b7\u5f97X\u70b9\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u83b7\u5f97X\u70b9[img]res://energy_colorless.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u83b7\u5f97x\u70b9\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u83b7\u5f97x\u70b9[img]res://energy_colorless.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u83b7\u5f97\u96f6\u70b9\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u83b7\u5f97\u96f6\u70b9[img]res://energy_colorless.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u83b7\u5f97\u3007\u70b9\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u83b7\u5f97\u3007\u70b9[img]res://energy_colorless.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u83b7\u5f97\u4e00\u767e\u70b9\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u83b7\u5f97\u4e00\u767e\u70b9[img]res://energy_colorless.png[/img]\u3002", "zhs"));
+        Assert.Equal(
+            "\u7372\u5f97\u5169\u9ede\u80fd\u91cf\u3002",
+            SemanticText.Plain("\u7372\u5f97\u5169\u9ede[img]res://energy_colorless.png[/img]\u3002", "zht"));
+        Assert.Equal(
+            "Gain 1\u70b91 energy.",
+            SemanticText.Plain("Gain 1\u70b9[img]res://energy_colorless.png[/img].", "eng"));
+        Assert.Equal(
+            "\u4e00\u70b92 \u80fd\u91cf",
+            SemanticText.Plain("\u4e00\u70b9[img]res://energy_colorless.png[/img][img]res://energy_colorless.png[/img]", "zhs"));
+
+        var mapWithPool = new PublicMap(
+            [new NamedDefinition("Queen", "ENCOUNTER.QUEEN_BOSS")],
+            [new PublicMapNode("map:0:0", "unknown", [])])
+        {
+            UnknownEventPool = new UnknownEventPool([new NamedDefinition("Brain Leech", "EVENT.BRAIN_LEECH")])
+            {
+                ForcedOverride = new NamedDefinition("War Historian Repy", "EVENT.WAR_HISTORIAN_REPY"),
+            },
+        };
+        using var mapWithPoolDoc = JsonDocument.Parse(JsonContract.Serialize(mapWithPool));
+        var poolEl = mapWithPoolDoc.RootElement.GetProperty("unknown_event_pool");
+        Assert.Equal("EVENT.BRAIN_LEECH", poolEl.GetProperty("eligible_events")[0].GetProperty("definition_id").GetString());
+        Assert.Equal("Brain Leech", poolEl.GetProperty("eligible_events")[0].GetProperty("name").GetString());
+        Assert.Equal("EVENT.WAR_HISTORIAN_REPY", poolEl.GetProperty("forced_override").GetProperty("definition_id").GetString());
+
+        var mapWithoutPool = new PublicMap(
+            [new NamedDefinition("Queen", "ENCOUNTER.QUEEN_BOSS")],
+            [new PublicMapNode("map:0:0", "monster", [])]);
+        using var mapWithoutPoolDoc = JsonDocument.Parse(JsonContract.Serialize(mapWithoutPool));
+        Assert.False(mapWithoutPoolDoc.RootElement.TryGetProperty("unknown_event_pool", out _));
 
         Assert.Equal("Open shop", NativeInteractionLabels.Operation("eng", InteractionOperation.OpenShop));
         Assert.Equal("\u6253\u5f00\u5546\u5e97", NativeInteractionLabels.Operation("zhs", InteractionOperation.OpenShop));

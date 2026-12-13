@@ -45,6 +45,7 @@ class MapView(SemanticValue):
     branch_summaries: dict[str, BranchSummary] | MISSING = MISSING
     stretches: tuple[StretchView, ...]
     unknown_odds: native.MapOdds | dict[str, dict[str, native.MapOdds | None]] | None
+    unknown_event_pool: native.UnknownEventPool | MISSING = MISSING
     plan: tuple[str, ...] | None
 
 
@@ -452,8 +453,31 @@ def _branch_summaries(
     }
 
 
+def _has_reachable_unknown_from_legal(
+    nodes: dict[str, native.MapNode],
+    legal_destinations: tuple[str, ...] | None,
+) -> bool:
+    if not legal_destinations:
+        return False
+    seen: set[str] = set()
+    pending = list(legal_destinations)
+    while pending:
+        pos = pending.pop()
+        if pos in seen or pos not in nodes:
+            continue
+        seen.add(pos)
+        if nodes[pos].room_type == MapRoom.UNKNOWN:
+            return True
+        pending.extend(nodes[pos].children)
+    return False
+
+
 def project_map(
-    public_map: native.PublicMap, progress: native.Progress, plan: RoutePlan | None
+    public_map: native.PublicMap,
+    progress: native.Progress,
+    plan: RoutePlan | None,
+    *,
+    allow_unknown_event_pool: bool = True,
 ) -> MapView:
     graph = split_stretches(public_map)
     nodes = {node.position: node for node in public_map.nodes}
@@ -539,6 +563,15 @@ def project_map(
             for stretch in visible
         ),
         unknown_odds=summary,
+        unknown_event_pool=(
+            public_map.unknown_event_pool
+            if (
+                allow_unknown_event_pool
+                and public_map.unknown_event_pool is not MISSING
+                and _has_reachable_unknown_from_legal(nodes, public_map.legal_destinations)
+            )
+            else MISSING
+        ),
         plan=projected_plan,
     )
 

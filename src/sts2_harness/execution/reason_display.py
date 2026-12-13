@@ -141,6 +141,12 @@ class ReasonDisplaySanitizer:
         if public_map.elite_pool is not MISSING:
             for elite in public_map.elite_pool:
                 self._record_definition(elite.definition_id, elite.name)
+        if public_map.unknown_event_pool is not MISSING:
+            for event in public_map.unknown_event_pool.eligible_events:
+                self._record_definition(event.definition_id, event.name)
+            forced = public_map.unknown_event_pool.forced_override
+            if isinstance(forced, native.NamedDefinition):
+                self._record_definition(forced.definition_id, forced.name)
 
     def observe(self, observation: native.Observation) -> None:
         if (

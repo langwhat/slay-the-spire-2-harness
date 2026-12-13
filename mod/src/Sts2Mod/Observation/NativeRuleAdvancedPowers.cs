@@ -703,7 +703,7 @@ internal sealed partial class NativeRuleText
 
         var attackKind = fromArrow ? "powered arrow attack (ValueProp.FromArrow)" : "powered attack";
         var header = fromArrow ? "Next powered arrow attack bonus" : "Next powered attack bonus";
-        line = $"{prefix}{header}: adds +stacks damage per hit (before multipliers and block){cardBonusNote} to owner's first {attackKind}, then subtracts the stacks present when that attack started after the entire attack resolves";
+        line = $"{prefix}{header}: adds +stacks damage per hit (after enchantment multipliers, before combat multipliers and block){cardBonusNote} to owner's first {attackKind}, then subtracts the stacks present when that attack started after the entire attack resolves";
         return true;
     }
 

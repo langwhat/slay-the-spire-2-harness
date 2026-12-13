@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    field_validator,
     model_validator,
 )
 
@@ -774,11 +775,22 @@ class MapOdds(WireModel):
         return self
 
 
+class UnknownEventPool(WireModel):
+    eligible_events: tuple[NamedDefinition, ...]
+    forced_override: NamedDefinition | MISSING = MISSING
+
+    @field_validator("forced_override", mode="before")
+    @classmethod
+    def _normalize_null_forced_override(cls, value: object) -> object:
+        return MISSING if value is None else value
+
+
 class PublicMap(WireModel):
     bosses: tuple[NamedDefinition, ...]
     nodes: tuple[MapNode, ...]
     legal_destinations: tuple[Nonempty, ...] | None
     elite_pool: tuple[NamedDefinition, ...] | MISSING = MISSING
+    unknown_event_pool: UnknownEventPool | MISSING = MISSING
     elites_fought_this_act: tuple[Nonempty, ...] = ()
     normal_combats_this_act: Annotated[int, Field(ge=0)] | None = None
     weak_encounters_in_act: Annotated[int, Field(ge=0)] | None = None

@@ -47,7 +47,9 @@ public static partial class SemanticText
             }
             else
             {
-                var hasAmount = AmountBefore().IsMatch(result.ToString());
+                var prefix = result.ToString();
+                var hasAmount = AmountBefore().IsMatch(prefix)
+                                || (count == 1 && language is "zhs" or "zht" && CjkMeasureAmountBefore().IsMatch(prefix));
                 if (!hasAmount)
                     result.Append(count).Append(' ');
                 else if (result.Length > 0 && !char.IsWhiteSpace(result[^1]) && language is not ("zhs" or "zht" or "jpn" or "kor"))
@@ -133,4 +135,7 @@ public static partial class SemanticText
 
     [GeneratedRegex(@"(?:\d+(?:[.,]\d+)?|(?<![A-Za-z\p{N}_])[xX])\s*$")]
     private static partial Regex AmountBefore();
+
+    [GeneratedRegex(@"(?:\d+(?:[.,]\d+)?|(?<![A-Za-z\p{N}_])[xX]|[零〇一二两兩三四五六七八九十百千万萬亿億]+)\s*[点點]\s*$")]
+    private static partial Regex CjkMeasureAmountBefore();
 }

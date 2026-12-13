@@ -443,7 +443,17 @@ class RunDelivery:
             and not post_boss
         ):
             try:
-                projected = _json(project_map(source.map, state.progress, self.route_plan))
+                projected = _json(
+                    project_map(
+                        source.map,
+                        state.progress,
+                        self.route_plan,
+                        allow_unknown_event_pool=(
+                            isinstance(state, native.RunState)
+                            and state.screen is native.RunScreen.MAP
+                        ),
+                    )
+                )
                 if self.elites_fought is not None:
                     projected["elites_fought"] = [_json(elite) for elite in self.elites_fought]
                 sections["map_stretches"] = projected.pop("stretches")

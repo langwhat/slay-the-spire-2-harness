@@ -6,11 +6,14 @@ using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Relics;
+using MegaCrit.Sts2.Core.Hooks;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Acts;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Characters;
+using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Models.Modifiers;
 using MegaCrit.Sts2.Core.Models.Monsters;
 using MegaCrit.Sts2.Core.Models.Powers;
@@ -22,6 +25,9 @@ using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Runs.History;
+using MegaCrit.Sts2.Core.Timeline;
+using MegaCrit.Sts2.Core.Timeline.Epochs;
+using MegaCrit.Sts2.Core.Unlocks;
 using Sts2Mod.Core.Observation;
 using Sts2Mod.Observation;
 using Xunit;
@@ -343,6 +349,194 @@ public sealed class TrackAFixesTests
         Assert.Equal("enemy_1", single.Target);
         Assert.NotEqual(baseRendered.Text, single.Text);
         Assert.Contains("6", single.Text, StringComparison.Ordinal); // 4 * 1.5 = 6
+    }
+
+    [Fact]
+    public void MapObserver_CaptureUnknownEventPool_PreservesStateFiltersVisitedEpochsAndDetectsForcedOverride()
+    {
+        var act1Overgrowth = (ActModel)RuntimeHelpers.GetUninitializedObject(typeof(Overgrowth));
+        var act1Underdocks = (ActModel)RuntimeHelpers.GetUninitializedObject(typeof(Underdocks));
+        var act2Hive = (ActModel)RuntimeHelpers.GetUninitializedObject(typeof(Hive));
+        var act3Glory = (ActModel)RuntimeHelpers.GetUninitializedObject(typeof(Glory));
+        var (run, player) = CreateOfflineRun(act: act1Overgrowth);
+
+        static UnlockState CreateUnlockState(int numberOfRuns = 10, params string[] epochIds)
+        {
+            var state = (UnlockState)RuntimeHelpers.GetUninitializedObject(typeof(UnlockState));
+            typeof(UnlockState).GetField("_unlockedEpochIds", Hidden)!.SetValue(state, new HashSet<string>(epochIds));
+            typeof(UnlockState).GetField("_encountersSeen", Hidden)!.SetValue(state, new HashSet<ModelId>());
+            typeof(UnlockState).GetField("<NumberOfRuns>k__BackingField", Hidden)!.SetValue(state, numberOfRuns);
+            return state;
+        }
+
+        var allEventEpochs = CreateUnlockState(10, EpochModel.AllEpochIds.ToArray());
+        var noEventEpochs = CreateUnlockState(
+            10,
+            EpochModel.AllEpochIds
+                .Where(id => id != EpochModel.GetId<Event1Epoch>()
+                             && id != EpochModel.GetId<Event2Epoch>()
+                             && id != EpochModel.GetId<Event3Epoch>())
+                .ToArray());
+
+        typeof(RunState).GetField("<Acts>k__BackingField", Hidden)!.SetValue(run, (IReadOnlyList<ActModel>)[act1Overgrowth, act2Hive, act3Glory]);
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, allEventEpochs);
+        typeof(Player).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(player, allEventEpochs);
+        typeof(RunState).GetField("_visitedEventIds", Hidden)!.SetValue(run, new HashSet<ModelId>());
+        typeof(RunState).GetField("<SharedRelicGrabBag>k__BackingField", Hidden)!.SetValue(run, new RelicGrabBag(refreshAllowed: false));
+
+        var playerCreature = new Creature(player, 80, 80);
+        typeof(Player).GetField("<Creature>k__BackingField", Hidden)!.SetValue(player, playerCreature);
+        typeof(Player).GetField("_gold", Hidden)!.SetValue(player, 200);
+
+        var dequesField = typeof(RelicGrabBag).GetField("_deques", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        // Disallowed single-player MassiveScroll: snapshot returns false while preserving the deque entry (native HasAvailableRelics removes it).
+        var disallowedOnlyBag = new RelicGrabBag(refreshAllowed: false);
+        disallowedOnlyBag.Populate([ModelDb.Relic<MassiveScroll>()], new Rng(5));
+        typeof(Player).GetField("<RelicGrabBag>k__BackingField", Hidden)!.SetValue(player, disallowedOnlyBag);
+        var disallowedBefore = ((Dictionary<RelicRarity, List<RelicModel>>)dequesField.GetValue(disallowedOnlyBag)!)
+            .Values.Sum(list => list.Count);
+        Assert.Equal(1, disallowedBefore);
+        Assert.False(MapObserver.HasAvailableRelicsReadOnly(disallowedOnlyBag, run));
+        var poolWithoutAllowedRelics = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(poolWithoutAllowedRelics);
+        Assert.DoesNotContain(poolWithoutAllowedRelics!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+        var disallowedAfter = ((Dictionary<RelicRarity, List<RelicModel>>)dequesField.GetValue(disallowedOnlyBag)!)
+            .Values.Sum(list => list.Count);
+        Assert.Equal(1, disallowedAfter);
+
+        // Mixed bag with disallowed MassiveScroll + allowed Vajra: LuminousChoir is eligible and _deques stays untouched.
+        var grabBag = new RelicGrabBag(refreshAllowed: false);
+        grabBag.Populate([ModelDb.Relic<MassiveScroll>(), ModelDb.Relic<Vajra>()], new Rng(7));
+        typeof(Player).GetField("<RelicGrabBag>k__BackingField", Hidden)!.SetValue(player, grabBag);
+        var rawDeques = (Dictionary<RelicRarity, List<RelicModel>>)dequesField.GetValue(grabBag)!;
+        var dequesBefore = rawDeques.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToList());
+
+        var pool = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(pool);
+        Assert.Null(pool!.ForcedOverride);
+        Assert.NotEmpty(pool.EligibleEvents);
+
+        // Deterministic ASCII sort order by DefinitionId and exact localized Name (not ID fallback).
+        var ids = pool.EligibleEvents.Select(ev => ev.DefinitionId).ToArray();
+        var sortedIds = ids.OrderBy(id => id, StringComparer.Ordinal).ToArray();
+        Assert.Equal(sortedIds, ids);
+        var choir = Assert.Single(pool.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+        Assert.Equal("Luminous Choir", choir.Name);
+
+        var dequesAfter = (Dictionary<RelicRarity, List<RelicModel>>)dequesField.GetValue(grabBag)!;
+        Assert.Equal(dequesBefore.Count, dequesAfter.Count);
+        foreach (var (rarityKey, listBefore) in dequesBefore)
+            Assert.Equal(listBefore, dequesAfter[rarityKey]);
+
+        // Gold gating: with 0 gold, LuminousChoir must be excluded.
+        typeof(Player).GetField("_gold", Hidden)!.SetValue(player, 0);
+        var lowGoldPool = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(lowGoldPool);
+        Assert.DoesNotContain(lowGoldPool!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+        typeof(Player).GetField("_gold", Hidden)!.SetValue(player, 200);
+
+        // Visited exclusion + exhaustion omits the ordinary pool (matching native RoomSet non-rescan semantics).
+        var visitedSet = (HashSet<ModelId>)typeof(RunState).GetField("_visitedEventIds", Hidden)!.GetValue(run)!;
+        var firstId = pool.EligibleEvents[0].DefinitionId;
+        visitedSet.Add(ModelId.Deserialize(firstId));
+        var afterOneVisited = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(afterOneVisited);
+        Assert.DoesNotContain(afterOneVisited!.EligibleEvents, ev => ev.DefinitionId == firstId);
+
+        foreach (var ev in pool.EligibleEvents)
+            visitedSet.Add(ModelId.Deserialize(ev.DefinitionId));
+        Assert.Null(MapObserver.CaptureUnknownEventPool(run));
+        visitedSet.Clear();
+
+        // Real epoch gating across acts that actually carry Event1/Event2/Event3Epoch events.
+        // Event1Epoch -> EVENT.TRASH_HEAP (Underdocks, requires player Gold >= 100).
+        typeof(RunState).GetField("<Acts>k__BackingField", Hidden)!.SetValue(run, (IReadOnlyList<ActModel>)[act1Underdocks, act2Hive, act3Glory]);
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 0);
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, allEventEpochs);
+        Assert.Contains(MapObserver.CaptureUnknownEventPool(run)!.EligibleEvents, ev => ev.DefinitionId == "EVENT.TRASH_HEAP");
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, noEventEpochs);
+        Assert.DoesNotContain(MapObserver.CaptureUnknownEventPool(run)!.EligibleEvents, ev => ev.DefinitionId == "EVENT.TRASH_HEAP");
+
+        // Event3Epoch -> EVENT.COLORFUL_PHILOSOPHERS (Hive).
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 1);
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, allEventEpochs);
+        Assert.Contains(MapObserver.CaptureUnknownEventPool(run)!.EligibleEvents, ev => ev.DefinitionId == "EVENT.COLORFUL_PHILOSOPHERS");
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, noEventEpochs);
+        Assert.DoesNotContain(MapObserver.CaptureUnknownEventPool(run)!.EligibleEvents, ev => ev.DefinitionId == "EVENT.COLORFUL_PHILOSOPHERS");
+
+        // Event2Epoch -> EVENT.REFLECTIONS (Glory).
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 2);
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, allEventEpochs);
+        Assert.Contains(MapObserver.CaptureUnknownEventPool(run)!.EligibleEvents, ev => ev.DefinitionId == "EVENT.REFLECTIONS");
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, noEventEpochs);
+        Assert.DoesNotContain(MapObserver.CaptureUnknownEventPool(run)!.EligibleEvents, ev => ev.DefinitionId == "EVENT.REFLECTIONS");
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, allEventEpochs);
+
+        // Generic ForcedOverride via LanternKey: null in Act 1, localized EVENT.WAR_HISTORIAN_REPY in Act 3,
+        // and still retained with empty EligibleEvents if ordinary Act 3 events are exhausted.
+        var lanternKey = (CardModel)ModelDb.Card<LanternKey>().ToMutable();
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(lanternKey, player);
+        player.Deck.AddInternal(lanternKey);
+        typeof(Player).GetField("_runPiles", Hidden)!.SetValue(player, new[] { player.Deck });
+
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 0);
+        var act1WithKey = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(act1WithKey);
+        Assert.Null(act1WithKey!.ForcedOverride);
+
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 2);
+        var act3WithKey = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(act3WithKey);
+        Assert.NotNull(act3WithKey!.ForcedOverride);
+        Assert.Equal("EVENT.WAR_HISTORIAN_REPY", act3WithKey.ForcedOverride!.DefinitionId);
+        Assert.Equal("War Historian Repy", act3WithKey.ForcedOverride.Name);
+        Assert.NotEmpty(act3WithKey.EligibleEvents);
+
+        foreach (var ev in act3WithKey.EligibleEvents)
+            visitedSet.Add(ModelId.Deserialize(ev.DefinitionId));
+        var act3ExhaustedWithKey = MapObserver.CaptureUnknownEventPool(run);
+        Assert.NotNull(act3ExhaustedWithKey);
+        Assert.Empty(act3ExhaustedWithKey!.EligibleEvents);
+        Assert.Equal("EVENT.WAR_HISTORIAN_REPY", act3ExhaustedWithKey.ForcedOverride!.DefinitionId);
+    }
+
+    [Fact]
+    public void MapObserver_CaptureUnknownRoomOdds_MirrorsFirstRunOverridesAndDeadlyEventsTreasureIncrement()
+    {
+        var (run, _) = CreateOfflineRun();
+        var firstRunUnlock = (UnlockState)RuntimeHelpers.GetUninitializedObject(typeof(UnlockState));
+        typeof(UnlockState).GetField("_unlockedEpochIds", Hidden)!.SetValue(firstRunUnlock, new HashSet<string>());
+        typeof(UnlockState).GetField("_encountersSeen", Hidden)!.SetValue(firstRunUnlock, new HashSet<ModelId>());
+        typeof(UnlockState).GetField("<NumberOfRuns>k__BackingField", Hidden)!.SetValue(firstRunUnlock, 0);
+        typeof(RunState).GetField("<UnlockState>k__BackingField", Hidden)!.SetValue(run, firstRunUnlock);
+
+        var unknownNode = new MapPoint(0, 1) { PointType = MapPointType.Unknown };
+        unknownNode.AddChildPoint(new MapPoint(0, 2) { PointType = MapPointType.Monster });
+
+        // First two '?' rooms on NumberOfRuns == 0 force Event; third forces Monster; fourth falls back to normal odds.
+        var firstOdds = MapObserver.CaptureUnknownRoomOdds(run, unknownNode, isImmediateDestination: true);
+        Assert.Equal(1m, firstOdds.Event);
+        Assert.Equal(0m, firstOdds.Monster);
+
+        run.AppendToMapPointHistory(MapPointType.Unknown, RoomType.Event, null);
+        var secondOdds = MapObserver.CaptureUnknownRoomOdds(run, unknownNode, isImmediateDestination: true);
+        Assert.Equal(1m, secondOdds.Event);
+
+        run.AppendToMapPointHistory(MapPointType.Unknown, RoomType.Event, null);
+        var thirdOdds = MapObserver.CaptureUnknownRoomOdds(run, unknownNode, isImmediateDestination: true);
+        Assert.Equal(1m, thirdOdds.Monster);
+        Assert.Equal(0m, thirdOdds.Event);
+
+        run.AppendToMapPointHistory(MapPointType.Unknown, RoomType.Monster, null);
+        var fourthOdds = MapObserver.CaptureUnknownRoomOdds(run, unknownNode, isImmediateDestination: true);
+        Assert.True(fourthOdds.Event > 0m && fourthOdds.Event < 1m);
+        Assert.True(fourthOdds.Monster > 0m && fourthOdds.Monster < 1m);
+
+        // Verify DeadlyEvents doubles unrolled Treasure increment (+4 percentage points vs 2% base).
+        typeof(RunState).GetField("<Modifiers>k__BackingField", Hidden)!.SetValue(run, new ModifierModel[] { new DeadlyEvents() });
+        var treasureIncrement = Hook.ModifyOddsIncreaseForUnrolledRoomType(run, RoomType.Treasure, 0.02f);
+        Assert.Equal(0.04f, treasureIncrement, precision: 5);
     }
 
     [Fact]
