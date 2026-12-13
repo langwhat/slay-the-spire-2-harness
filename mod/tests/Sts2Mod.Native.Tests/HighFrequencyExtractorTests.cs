@@ -463,6 +463,142 @@ public sealed class HighFrequencyExtractorTests
         Assert.Contains("Cook", AssertRelicClean(typeof(MeatCleaver)), StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void FakeMerchant_ExtractsUnconditionalCombatClosedInventoryAndRewards()
+    {
+        var encounter = ModelDb.Encounter<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>();
+        Assert.Equal(300, encounter.MinGoldReward);
+        Assert.Equal(300, encounter.MaxGoldReward);
+
+        var expected =
+            $"Using {NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Potions.FoulPotion))} "
+            + "from the event screen (while the shop inventory is closed) immediately starts event combat "
+            + $"({NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter))}). "
+            + $"Victory normally awards {encounter.MinGoldReward} Gold, a card reward, a chance of a potion, "
+            + $"{NativeRuleText.ModelLabel(typeof(FakeMerchantsRug))}, and any remaining stocked shop relics.";
+
+        var (directText, directGap) = EventMechanismReader.DescribeFakeMerchant(typeof(FakeMerchant));
+        Assert.True(directGap is null, $"Unexpected FakeMerchant gap: {directGap} | text: {directText}");
+        var fakeMerchant = (FakeMerchant)ModelDb.Event<FakeMerchant>().ToMutable();
+        var (liveText, liveCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+            fakeMerchant,
+            [],
+            isFakeMerchant: true);
+        Assert.Equal(MechanismCompleteness.Complete, liveCompleteness);
+        Assert.Equal(expected, liveText);
+
+        var (probeText, probeGaps) = EventMechanismReader.DescribeEventTypeForProbe(typeof(FakeMerchant));
+        Assert.Empty(probeGaps);
+        Assert.Equal(expected, probeText);
+        Assert.Equal(liveText, probeText);
+    }
+
+    [Fact]
+    public void FakeMerchant_DegradesToNonCompleteOnUnresolvedOrStructuralMismatches()
+    {
+        // 1. Potion parameter without GetFoulPotionMerchantTarget -> unresolved inventory check.
+        var (missingTargetText, missingTargetGap) =
+            EventMechanismReader.DescribeFakeMerchant(typeof(SyntheticFakeMerchantMissingTargetMethod));
+        Assert.NotNull(missingTargetGap);
+        Assert.Contains("unresolved-inventory-check", missingTargetGap!, StringComparison.Ordinal);
+        Assert.NotNull(missingTargetText);
+        Assert.DoesNotContain("while the shop inventory is closed", missingTargetText!, StringComparison.Ordinal);
+
+        var missingTargetEvent = new SyntheticFakeMerchantMissingTargetMethod();
+        using (MechanismCompatibility.OverrideForTesting(true))
+        {
+            var (compatText, compatCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+                missingTargetEvent,
+                [],
+                isFakeMerchant: true);
+            Assert.Equal(MechanismCompleteness.Partial, compatCompleteness);
+            Assert.NotNull(compatText);
+        }
+
+        using (MechanismCompatibility.OverrideForTesting(false))
+        {
+            var (strictText, strictCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+                missingTargetEvent,
+                [],
+                isFakeMerchant: true);
+            Assert.Equal(MechanismCompleteness.Unavailable, strictCompleteness);
+            Assert.Null(strictText);
+        }
+
+        // 2. Conditional combat entry -> rejected with gap and never Complete.
+        var (conditionalText, conditionalGap) =
+            EventMechanismReader.DescribeFakeMerchant(typeof(SyntheticFakeMerchantConditionalCombat));
+        Assert.Null(conditionalText);
+        Assert.Equal("conditional-or-missing-combat-entry", conditionalGap);
+        using (MechanismCompatibility.OverrideForTesting(true))
+        {
+            var (_, conditionalCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+                new SyntheticFakeMerchantConditionalCombat(),
+                [],
+                isFakeMerchant: true);
+            Assert.NotEqual(MechanismCompleteness.Complete, conditionalCompleteness);
+        }
+
+        // 3. Unrecognized reward Add on the combat reward list -> flagged with gap and degraded to Partial.
+        var (extraAddText, extraAddGap) =
+            EventMechanismReader.DescribeFakeMerchant(typeof(SyntheticFakeMerchantUnrecognizedRewardAdd));
+        Assert.NotNull(extraAddGap);
+        Assert.Contains("unrecognized-reward-add", extraAddGap!, StringComparison.Ordinal);
+        Assert.NotNull(extraAddText);
+        using (MechanismCompatibility.OverrideForTesting(true))
+        {
+            var (_, extraAddCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+                new SyntheticFakeMerchantUnrecognizedRewardAdd(),
+                [],
+                isFakeMerchant: true);
+            Assert.Equal(MechanismCompleteness.Partial, extraAddCompleteness);
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantMissingTargetMethod : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FirePotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!)
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantConditionalCombat : EventModel
+    {
+        public bool Flag { get; set; }
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            if (Flag)
+                EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>([], false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantUnrecognizedRewardAdd : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+                new GoldReward(50, Owner!)
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
     private static string AssertRelicClean(Type relicType)
     {
         var (text, gaps) = RelicMechanismReader.Describe(relicType);

@@ -2,6 +2,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Reflection;
+using System.Reflection.Emit;
 using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Ascension;
@@ -12,6 +13,8 @@ using MegaCrit.Sts2.Core.Factories;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
 using Sts2Mod.Core.Observation;
@@ -219,8 +222,23 @@ internal static class EventMechanismReader
             // against the live activeEvent instance so stateful events (e.g. AbyssalBaths) stay fresh.
             var lines = new List<string>();
             var gapCount = 0;
-            if (isFakeMerchant && DescribeFakeMerchant(eventType) is { } merchantLine)
-                lines.Add(merchantLine);
+            if (isFakeMerchant)
+            {
+                var (merchantLine, merchantGap) = DescribeFakeMerchant(eventType);
+                if (merchantGap is not null)
+                {
+                    gapCount++;
+                    var gapKey = $"{eventId}:FoulPotionThrown:{merchantGap}";
+                    if (LoggedGaps.TryAdd(gapKey, 0))
+                        PushWarning($"[sts2agent] Unresolved native event rule for {gapKey}");
+                    if (compat && merchantLine is not null)
+                        lines.Add(merchantLine);
+                }
+                else if (merchantLine is not null)
+                {
+                    lines.Add(merchantLine);
+                }
+            }
 
             if (!activeEvent.IsFinished && activeEvent is not MegaCrit.Sts2.Core.Models.Events.TheArchitect)
             {
@@ -288,8 +306,16 @@ internal static class EventMechanismReader
     {
         var gaps = new HashSet<string>(StringComparer.Ordinal);
         var lines = new List<string>();
-        if (eventType.Name == "FakeMerchant" && DescribeFakeMerchant(eventType) is { } fm)
-            lines.Add(fm);
+        var describedFakeMerchant = false;
+        if (eventType.Name == "FakeMerchant")
+        {
+            var (fmLine, fmGap) = DescribeFakeMerchant(eventType);
+            if (fmLine is not null)
+                lines.Add(fmLine);
+            if (fmGap is not null)
+                gaps.Add($"FoulPotionThrown/{fmGap}");
+            describedFakeMerchant = true;
+        }
 
         var canonical = ModelDb.GetByIdOrNull<EventModel>(ModelDb.GetId(eventType))
             ?? Activator.CreateInstance(eventType, nonPublic: true) as EventModel;
@@ -300,7 +326,8 @@ internal static class EventMechanismReader
         {
             if (method.ReturnType != typeof(Task)
                 || method.IsSpecialName
-                || method.Name is "BeforeEventStarted" or "AfterEventStarted" or "Resume")
+                || method.Name is "BeforeEventStarted" or "AfterEventStarted" or "Resume"
+                || (describedFakeMerchant && method.Name == "FoulPotionThrown"))
             {
                 continue;
             }
@@ -319,37 +346,311 @@ internal static class EventMechanismReader
         return (lines.Count > 0 ? string.Join("\n", lines) : null, gaps);
     }
 
-    private static string? DescribeFakeMerchant(Type eventType)
+    private enum ClosedInventoryCheck
     {
-        var method = eventType.GetMethod("FoulPotionThrown", DeclaredInstance);
-        if (method is null)
-            return null;
-
-        var body = NativeRuleBody.Read(method);
-        if (body.Incomplete)
-            return null;
-
-        var checksRelicStocked = body.Calls.Any(step =>
-            step.Call.Method.Name == "EnterCombatWithoutExitingEvent"
-            && step.Conditions.Any(cond => cond is { Expected: true, Value: Call { Method.Name: "get_IsStocked",
-                Receiver: Call { Method.Name: "get_Current",
-                    Receiver: Call { Method.Name: "GetEnumerator",
-                        Receiver: Call { Method.Name: "get_RelicEntries" } } } } }));
-        var checksOpenInventory = body.Calls.Any(step =>
-            step.Call.Method.Name == "get_IsOpen"
-            && step.Call.Method.DeclaringType?.Name == "NMerchantInventory");
-        if (!checksRelicStocked)
-            return null;
-
-        var foulPotionType = method.GetParameters().FirstOrDefault()?.ParameterType;
-        var potionLabel = foulPotionType is not null && typeof(PotionModel).IsAssignableFrom(foulPotionType)
-            ? NativeRuleText.ModelLabel(foulPotionType)
-            : "Foul Potion";
-        var inventoryClause = checksOpenInventory
-            ? " (either from the event screen or while its shop inventory is open)"
-            : "";
-        return $"Using {potionLabel} when at least one shop relic is still stocked{inventoryClause} immediately starts event combat.";
+        Required,
+        NotRequired,
+        Unresolved,
     }
+
+    internal static (string? Text, string? Gap) DescribeFakeMerchant(Type eventType)
+    {
+        var foulPotionMethods = eventType.GetMethods(DeclaredInstance)
+            .Where(m => m.Name == "FoulPotionThrown"
+                && m.ReturnType == typeof(Task)
+                && m.GetParameters() is [{ ParameterType: var pt }]
+                && typeof(PotionModel).IsAssignableFrom(pt))
+            .ToList();
+        if (foulPotionMethods.Count != 1)
+            return (null, "unresolved-foul-potion-method");
+
+        var method = foulPotionMethods[0];
+        var body = ReadBody(method);
+        if (body.Incomplete)
+            return (null, "incomplete-foul-potion-body");
+
+        var combatSteps = body.Calls
+            .Where(step => step.Call.Method.Name == "EnterCombatWithoutExitingEvent")
+            .ToList();
+        var returnedTerminals = body.Terminals.Where(t => t.Returned).ToList();
+        var combatIndices = combatSteps.Select(s => s.Index).ToHashSet();
+        var entersCombatUnconditionally = combatSteps.Count > 0
+            && returnedTerminals.Count > 0
+            && returnedTerminals.All(t => t.Visited.Any(v => combatIndices.Contains(v.Index)));
+        if (!entersCombatUnconditionally)
+            return (null, "conditional-or-missing-combat-entry");
+
+        var encounterTypes = combatSteps
+            .Select(step => step.Call.Method.IsGenericMethod
+                ? step.Call.Method.GetGenericArguments().FirstOrDefault(t => typeof(EncounterModel).IsAssignableFrom(t))
+                : null)
+            .Distinct()
+            .ToList();
+        if (encounterTypes.Count != 1 || encounterTypes[0] is not { } encounterType)
+            return (null, "unresolved-combat-encounter");
+
+        var encounter = ModelDb.GetByIdOrNull<EncounterModel>(ModelDb.GetId(encounterType))
+            ?? Activator.CreateInstance(encounterType, nonPublic: true) as EncounterModel;
+        if (encounter is null)
+            return (null, "unresolved-encounter-model");
+
+        var foulPotionType = method.GetParameters()[0].ParameterType;
+        var potionLabel = NativeRuleText.ModelLabel(foulPotionType);
+        var encounterLabel = NativeRuleText.ModelLabel(encounterType);
+
+        var gaps = new List<string>();
+        var closedCheck = CheckClosedInventoryForFakeMerchant(foulPotionType);
+        if (closedCheck == ClosedInventoryCheck.Unresolved)
+            gaps.Add("unresolved-inventory-check");
+
+        // Verify exact extra rewards passed into EnterCombatWithoutExitingEvent<T>(extraRewards, ...).
+        var rewardListRefs = combatSteps
+            .Select(step => step.Call.Arguments.Length > 0 ? step.Call.Arguments[0] : null)
+            .ToList();
+        var rewardListCtors = rewardListRefs
+            .Select(v => v is Call { Method: ConstructorInfo { DeclaringType: var lt } ctor }
+                && lt is not null && typeof(ICollection<Reward>).IsAssignableFrom(lt)
+                ? ctor
+                : null)
+            .ToList();
+
+        var fixedRelicTypes = new List<Type>();
+        var rewardsStockedRelics = false;
+        if (rewardListCtors.All(c => c is not null) && rewardListCtors.Distinct().Count() == 1)
+        {
+            var addSteps = body.Calls
+                .Where(step => step.Call.Method.Name == "Add"
+                    && step.Call.Arguments.Length == 1
+                    && rewardListRefs.Any(r => ReferenceEquals(step.Call.Receiver, r)))
+                .ToList();
+
+            foreach (var addStep in addSteps)
+            {
+                var arg = addStep.Call.Arguments[0];
+                if (TryExtractFixedRelicRewardType(arg, out var fixedRelicType))
+                {
+                    var isUnconditionalAdd = returnedTerminals.All(t => t.Visited.Any(v => v.Index == addStep.Index));
+                    if (!isUnconditionalAdd)
+                    {
+                        gaps.Add("conditional-fixed-relic-reward");
+                        continue;
+                    }
+                    if (!fixedRelicTypes.Contains(fixedRelicType))
+                        fixedRelicTypes.Add(fixedRelicType);
+                    continue;
+                }
+
+                if (IsStockedShopRelicRewardAdd(addStep))
+                {
+                    rewardsStockedRelics = true;
+                    continue;
+                }
+
+                gaps.Add("unrecognized-reward-add");
+            }
+        }
+        else if (rewardListRefs.Any(v => v is not null && v is not Constant { Data: null } && v is not Call { Method.Name: "Empty" }))
+        {
+            gaps.Add("ambiguous-reward-list");
+        }
+
+        var victoryRewards = new List<string>();
+        if (encounter.ShouldGiveRewards && encounter.RoomType is RoomType.Monster or RoomType.Elite)
+        {
+            var minGold = encounter.MinGoldReward;
+            var maxGold = encounter.MaxGoldReward;
+            if (maxGold > 0)
+            {
+                victoryRewards.Add(minGold == maxGold
+                    ? $"{minGold} Gold"
+                    : $"{minGold}-{maxGold} Gold");
+            }
+            victoryRewards.Add("a card reward");
+            victoryRewards.Add("a chance of a potion");
+            if (encounter.RoomType == RoomType.Elite)
+                victoryRewards.Add("a relic reward");
+        }
+        foreach (var relicType in fixedRelicTypes)
+            victoryRewards.Add(NativeRuleText.ModelLabel(relicType));
+        if (rewardsStockedRelics)
+            victoryRewards.Add("any remaining stocked shop relics");
+
+        var inventoryClause = closedCheck == ClosedInventoryCheck.Required
+            ? " from the event screen (while the shop inventory is closed)"
+            : "";
+        var combatSentence = $"Using {potionLabel}{inventoryClause} immediately starts event combat ({encounterLabel}).";
+        var rewardSentence = victoryRewards.Count > 0
+            ? $" Victory normally awards {FormatEnglishList(victoryRewards)}."
+            : "";
+        var text = combatSentence + rewardSentence;
+        return (text, gaps.Count > 0 ? string.Join(",", gaps.Distinct(StringComparer.Ordinal)) : null);
+    }
+
+    private static bool TryExtractFixedRelicRewardType(Value arg, out Type relicType)
+    {
+        relicType = null!;
+        if (arg is not Call { Method: ConstructorInfo { DeclaringType: var rewardType }, Arguments.Length: >= 1 } ctor
+            || rewardType != typeof(RelicReward))
+        {
+            return false;
+        }
+
+        var modelArg = ctor.Arguments[0];
+        if (modelArg is Call { Method.Name: "ToMutable", Receiver: { } unwrapped })
+            modelArg = unwrapped;
+
+        if (modelArg is Call
+            {
+                Method: { DeclaringType: var declaring, Name: "Relic", IsGenericMethod: true } relicMethod
+            }
+            && declaring == typeof(ModelDb))
+        {
+            var candidate = relicMethod.GetGenericArguments()[0];
+            if (typeof(RelicModel).IsAssignableFrom(candidate))
+            {
+                relicType = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsStockedShopRelicRewardAdd(Step addStep)
+    {
+        if (addStep.Call.Arguments[0] is not Call
+            {
+                Method: ConstructorInfo { DeclaringType: var rewardType },
+                Arguments:
+                [
+                    Call
+                    {
+                        Method.Name: "get_Model",
+                        Receiver: Call
+                        {
+                            Method.Name: "get_Current",
+                            Receiver: Call
+                            {
+                                Method.Name: "GetEnumerator",
+                                Receiver: Call { Method.Name: "get_RelicEntries" }
+                            }
+                        }
+                    },
+                    ..
+                ]
+            }
+            || rewardType != typeof(RelicReward))
+        {
+            return false;
+        }
+
+        return addStep.Conditions.Any(cond => cond is
+        {
+            Expected: true,
+            Value: Call
+            {
+                Method.Name: "get_IsStocked",
+                Receiver: Call
+                {
+                    Method.Name: "get_Current",
+                    Receiver: Call
+                    {
+                        Method.Name: "GetEnumerator",
+                        Receiver: Call { Method.Name: "get_RelicEntries" }
+                    }
+                }
+            }
+        });
+    }
+
+    private static ClosedInventoryCheck CheckClosedInventoryForFakeMerchant(Type foulPotionType)
+    {
+        var targetMethods = foulPotionType
+            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+            .Where(m => m.Name == "GetFoulPotionMerchantTarget"
+                && m.GetParameters() is [{ ParameterType: var rt }]
+                && typeof(AbstractRoom).IsAssignableFrom(rt))
+            .ToList();
+        if (targetMethods.Count != 1 || targetMethods[0].GetMethodBody() is null)
+            return ClosedInventoryCheck.Unresolved;
+
+        var instructions = NativeRuleBody.ReadOriginalInstructions(targetMethods[0]);
+        var labelToIndex = new Dictionary<Label, int>();
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            foreach (var label in instructions[i].labels)
+                labelToIndex[label] = i;
+        }
+
+        var buttonIndices = new List<int>();
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            if (instructions[i].operand is MethodBase { Name: "get_MerchantButton", DeclaringType.Name: "NFakeMerchant" })
+                buttonIndices.Add(i);
+        }
+        if (buttonIndices.Count != 1)
+            return ClosedInventoryCheck.Unresolved;
+
+        var buttonIdx = buttonIndices[0];
+        var fakeInventoryIdx = -1;
+        for (var i = buttonIdx - 1; i >= 0; i--)
+        {
+            if (instructions[i].operand is MethodBase { Name: "get_Inventory", DeclaringType.Name: "NFakeMerchant" })
+            {
+                fakeInventoryIdx = i;
+                break;
+            }
+        }
+        if (fakeInventoryIdx < 0)
+            return ClosedInventoryCheck.NotRequired;
+
+        var openChecks = new List<int>();
+        for (var i = fakeInventoryIdx + 1; i < buttonIdx; i++)
+        {
+            if (instructions[i].operand is MethodBase { Name: "get_IsOpen", DeclaringType.Name: "NMerchantInventory" })
+                openChecks.Add(i);
+        }
+        if (openChecks.Count == 0)
+            return ClosedInventoryCheck.NotRequired;
+        if (openChecks.Count != 1)
+            return ClosedInventoryCheck.Unresolved;
+
+        var openIdx = openChecks[0];
+        if (openIdx + 1 >= instructions.Count)
+            return ClosedInventoryCheck.Unresolved;
+
+        var branch = instructions[openIdx + 1];
+        if ((branch.opcode == OpCodes.Brtrue || branch.opcode == OpCodes.Brtrue_S)
+            && branch.operand is Label skipLabel
+            && labelToIndex.TryGetValue(skipLabel, out var skipDest)
+            && skipDest > buttonIdx)
+        {
+            return ClosedInventoryCheck.Required;
+        }
+
+        if ((branch.opcode == OpCodes.Brfalse || branch.opcode == OpCodes.Brfalse_S)
+            && branch.operand is Label enterLabel
+            && labelToIndex.TryGetValue(enterLabel, out var enterDest)
+            && enterDest <= buttonIdx
+            && openIdx + 2 < instructions.Count
+            && (instructions[openIdx + 2].opcode == OpCodes.Br || instructions[openIdx + 2].opcode == OpCodes.Br_S)
+            && instructions[openIdx + 2].operand is Label fallthroughSkip
+            && labelToIndex.TryGetValue(fallthroughSkip, out var fallthroughDest)
+            && fallthroughDest > buttonIdx)
+        {
+            return ClosedInventoryCheck.Required;
+        }
+
+        return ClosedInventoryCheck.Unresolved;
+    }
+
+    private static string FormatEnglishList(IReadOnlyList<string> items) => items.Count switch
+    {
+        0 => string.Empty,
+        1 => items[0],
+        2 => $"{items[0]} and {items[1]}",
+        _ => $"{string.Join(", ", items.Take(items.Count - 1))}, and {items[^1]}",
+    };
 
     private static bool IsSimpleAncientRelicPick(MethodInfo method)
     {
