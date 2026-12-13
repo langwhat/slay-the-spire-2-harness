@@ -15,7 +15,7 @@ internal sealed partial class NativeRuleText
     // It skips AfterDamageReceived when a hit killed its receiver and they are still dead.
     private const string AfterEachReceivedHit = "After each hit resolves (including fully blocked hits; skip a lethal hit if its target stays dead)";
 
-    private Effect? ReadGeneratedCard(Call call)
+    private Effect? ReadGeneratedCard(Call call, MethodInfo? caller = null)
     {
         var pileNum = Numeric(Argument(call, "newPileType"));
         if (pileNum is null)
@@ -81,7 +81,211 @@ internal sealed partial class NativeRuleText
             return new Effect($"generate {factoryCount} {poolDesc} card(s) (duplicates allowed) into {Possessive(factoryRecipient)} {pileLabel}{overflowNote}");
         }
 
+        // CardSelectCmd.FromChooseACardScreen(CardFactory.GetDistinctForCombat / GetForCombat(...)) (e.g. Toolbox)
+        if (cardArg is Call { Method.Name: "GetResult", Receiver: Call { Method.Name: "GetAwaiter", Receiver: Call { Method.DeclaringType: var selDecl, Method.Name: "FromChooseACardScreen" } selCall } }
+            && selDecl == typeof(MegaCrit.Sts2.Core.Commands.CardSelectCmd)
+            && Argument(selCall, "cards") is { } offeredCards
+            && UnwrapCardFactoryCall(offeredCards, out _) is { Method.DeclaringType.Name: "CardFactory", Method.Name: "GetDistinctForCombat" or "GetForCombat" } offeredFactory
+            && offeredFactory.Arguments.Length >= 3
+            && ValueText(offeredFactory.Arguments[0]) is { } selRecipient
+            && ValueText(offeredFactory.Arguments[2]) is { } selCount
+            && DescribeCardFactoryPool(offeredFactory.Arguments[1]) is { } selPoolDesc)
+        {
+            var canSkipArg = Argument(selCall, "canSkip");
+            bool canSkip;
+            if (canSkipArg is null)
+                canSkip = false;
+            else if (TryTruth(canSkipArg, out var skipVal))
+                canSkip = skipVal;
+            else
+                return null;
+            var verb = canSkip ? "may choose" : "choose";
+            var poolKind = offeredFactory.Method.Name == "GetDistinctForCombat"
+                ? $"up to {selCount} distinct {selPoolDesc} card(s)"
+                : $"{selCount} {selPoolDesc} card(s) (duplicates allowed)";
+            return new Effect($"{verb} 1 of {poolKind} and add it to {Possessive(selRecipient)} {pileLabel}{overflowNote}");
+        }
+
+        // List<CardModel> populated in a loop with CreateCard<T>(owner) (e.g. BlessedAntler, RadiantPearl)
+        if (caller is not null
+            && cardArg is Call { Method: ConstructorInfo { DeclaringType: { IsGenericType: true } listType } } listCtor
+            && listType.GetGenericTypeDefinition() == typeof(List<>)
+            && listType.GetGenericArguments()[0] == typeof(CardModel)
+            && DescribeLoopPopulatedCardList(caller, listCtor, out var loopCardType, out var loopCountText, out var loopRecipient))
+        {
+            return new Effect($"add {loopCountText} {ModelLabel(loopCardType!)} to {Possessive(loopRecipient!)} {pileLabel}{overflowNote}", AddedCard: loopCardType);
+        }
+
         return null;
+    }
+
+    private bool DescribeLoopPopulatedCardList(MethodInfo caller, Call listCtor, out Type? cardType, out string? countText, out string? recipient)
+    {
+        cardType = null;
+        countText = null;
+        recipient = null;
+        var body = Body(caller);
+        if (body.Incomplete)
+            return false;
+
+        // Locate the final delivery call consuming this listCtor so we can verify every Add runs unconditionally
+        // relative to the delivery call (rejecting conditional Adds inside or outside the loop).
+        var deliveryStep = body.Calls.FirstOrDefault(s =>
+            s.Call.Method.DeclaringType == typeof(MegaCrit.Sts2.Core.Commands.CardPileCmd)
+            && s.Call.Method.Name is "AddGeneratedCardsToCombat" or "AddGeneratedCardToCombat"
+            && s.Call.Arguments.Any(a => ReferenceEquals(a, listCtor)));
+        if (deliveryStep is null)
+            return false;
+
+        // Fail closed if any non-Add mutating call (Remove, Clear, AddRange, Insert, etc.) touches the list.
+        var allListCalls = body.Calls
+            .Where(s => ReferenceEquals(s.Call.Receiver, listCtor)
+                && s.Call.Method.DeclaringType is { IsGenericType: true } dt
+                && dt.GetGenericTypeDefinition() == typeof(List<>))
+            .ToArray();
+        if (allListCalls.Length == 0 || allListCalls.Any(s => s.Call.Method.Name != nameof(List<CardModel>.Add) || s.Call.Arguments.Length != 1))
+            return false;
+
+        Type? resolvedCard = null;
+        string? resolvedRecipient = null;
+        Loop? sharedLoop = null;
+        var sawLoop = false;
+        var firstLoopSet = false;
+        foreach (var addStep in allListCalls)
+        {
+            if (addStep.Index >= deliveryStep.Index)
+                return false;
+            if (addStep.Call.Arguments[0] is Call { Method: { Name: "CreateCard", IsGenericMethod: true } create, Arguments: [var player] }
+                && create.DeclaringType == typeof(ICombatState)
+                && typeof(CardModel).IsAssignableFrom(create.GetGenericArguments()[0])
+                && ValueText(player) is { } who)
+            {
+                var ct = create.GetGenericArguments()[0];
+                if (resolvedCard is not null && (resolvedCard != ct || resolvedRecipient != who))
+                    return false;
+                resolvedCard = ct;
+                resolvedRecipient = who;
+            }
+            else
+            {
+                return false;
+            }
+
+            var stepLoop = body.Loops.FirstOrDefault(l => addStep.Index >= l.Start && addStep.Index <= l.End);
+            if (!firstLoopSet)
+            {
+                sharedLoop = stepLoop;
+                sawLoop = stepLoop is not null;
+                firstLoopSet = true;
+            }
+            else if (stepLoop != sharedLoop)
+            {
+                // Fail closed on mixed looped/non-looped or multi-loop card list population.
+                return false;
+            }
+
+            // Every condition on this Add must either be implied by the delivery call's own guards
+            // or be the enclosing loop's induction bound; fail closed on conditional Adds (e.g. 3 or 6).
+            foreach (var cond in addStep.Conditions)
+            {
+                if (stepLoop is not null && IsLoopBoundTest(cond, stepLoop))
+                    continue;
+                if (ConditionsImply(deliveryStep.Conditions, [cond]))
+                    continue;
+                return false;
+            }
+        }
+        if (resolvedCard is null || resolvedRecipient is null)
+            return false;
+
+        var distinctAddSites = allListCalls.Select(s => s.Index).Distinct().Count();
+        if (sawLoop && sharedLoop is not null)
+        {
+            if (distinctAddSites == 1 && ValueText(sharedLoop.Count) is { } lc)
+            {
+                cardType = resolvedCard;
+                countText = lc;
+                recipient = resolvedRecipient;
+                return true;
+            }
+            if (Numeric(sharedLoop.Count) is { } numLoops && numLoops > 0m && numLoops == decimal.Truncate(numLoops))
+            {
+                cardType = resolvedCard;
+                countText = Number(numLoops * distinctAddSites);
+                recipient = resolvedRecipient;
+                return true;
+            }
+            return false;
+        }
+
+        // Non-looped list: verify every Add site runs unconditionally on the same path (single epoch).
+        var totalDirectAdds = allListCalls.GroupBy(s => (s.Epoch, s.Index)).Count();
+        if (totalDirectAdds > 0)
+        {
+            cardType = resolvedCard;
+            countText = totalDirectAdds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            recipient = resolvedRecipient;
+            return true;
+        }
+        return false;
+    }
+
+    private string? DescribeDisplayAmountGetter(MethodInfo displayGetter)
+    {
+        if (_displayAmountStack.Count >= 4 || !_displayAmountStack.Add(displayGetter))
+            return null;
+        try
+        {
+            var body = Body(displayGetter);
+            if (body.Incomplete || body.Returns.Count == 0 || body.Writes.Count > 0 || body.FieldSteps.Count > 0
+                || body.Calls.Any(s => !IsPureReadCall(s.Call.Method)))
+                return null;
+            if (body.Returns.Count == 1 && body.Returns[0].Conditions.Length == 0)
+                return ValueText(body.Returns[0].Value);
+
+            // ONLY collapse multi-return getters when every omitted path is provably a null-guard fallback
+            // (e.g. Owner.Player?.PlayerCombatState?.TurnNumber ?? 0). Fail closed on arbitrary conditional branches.
+            var nonFallback = new List<string>();
+            foreach (var ret in body.Returns)
+            {
+                var isNullFallback = ret.Conditions.Any(IsNullFallbackCondition);
+                if (isNullFallback)
+                {
+                    // Fallback must return zero/default ONLY (never collapse non-zero constants like `Owner.Player == null ? 7 : 2`).
+                    var isZeroDefault = ret.Value is Constant { Data: 0 or 0m or false or null }
+                        || ret.Value is Call { Method.Name: "GetValueOrDefault", Arguments.Length: 0 };
+                    if (!isZeroDefault)
+                        return null;
+                    continue;
+                }
+                if (ValueText(ret.Value) is not { } text)
+                    return null;
+                if (!nonFallback.Contains(text, StringComparer.Ordinal))
+                    nonFallback.Add(text);
+            }
+            return nonFallback.Count == 1 ? nonFallback[0] : null;
+        }
+        finally
+        {
+            _displayAmountStack.Remove(displayGetter);
+        }
+    }
+
+    private static bool IsNullFallbackCondition(Test test)
+    {
+        var expr = test.Value;
+        var expected = test.Expected;
+        while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
+        {
+            expr = inner;
+            expected = !expected;
+        }
+        // Null check: `x == null` (expected=false on bare ref, or ceq(x, null) with expected=true).
+        if (!expected && expr is Call { Method.Name: "get_Player" or "get_PlayerCombatState" or "get_Owner" or "get_CombatState" })
+            return true;
+        if (expected && expr is Operation { Operator: "ceq", Left: Call { Method.Name: "get_Player" or "get_PlayerCombatState" or "get_Owner" or "get_CombatState" }, Right: Constant { Data: null } })
+            return true;
+        return false;
     }
 
     private static Call? UnwrapCardFactoryCall(Value? value, out bool takesSingle)
@@ -166,7 +370,8 @@ internal sealed partial class NativeRuleText
             current = source;
         }
         var poolName = current is Call { Method.Name: "GetUnlockedCards", Receiver: Call { Method: { Name: "CardPool", IsGenericMethod: true } cp } }
-            ? HumanizeLower(cp.GetGenericArguments()[0].Name.Replace("CardPool", "", StringComparison.Ordinal))
+            && cp.DeclaringType == typeof(ModelDb)
+            ? ModelLabel(cp.GetGenericArguments()[0])
             : current is Call { Method.Name: "GetUnlockedCards", Receiver: Call { Method.Name: "get_CardPool" } }
                 ? "unlocked character"
                 : null;

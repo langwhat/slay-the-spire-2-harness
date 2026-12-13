@@ -165,6 +165,7 @@ internal sealed partial class NativeRuleText
             ReadCrossCharHooks(type, powerPrefix, preHandled, targetLines);
             ReadPlayerResourceHooks(type, powerPrefix, preHandled, targetLines);
             ReadPowerReceptionHooks(type, powerPrefix, preHandled, targetLines);
+            ReadMacroHooks(type, powerPrefix, preHandled, targetLines);
             foreach (var name in preHandled)
             {
                 if (FindOverride(type, name) is { } preMethod)
@@ -279,7 +280,32 @@ internal sealed partial class NativeRuleText
             }
         }
 
-        foreach (var unhandled in UnhandledHookOverrides(dispatchedOverrides ?? NativeHookDispatch.Overrides(type), handledSlots))
+        var allUnhandled = UnhandledHookOverrides(dispatchedOverrides ?? NativeHookDispatch.Overrides(type), handledSlots).ToArray();
+        if (isRelic
+            && (targetLines.Count > 0 || usedFallback || allUnhandled.Any(u => u.Name != "AfterObtained"))
+            && FindOverride(type, "AfterObtained") is { } obtainedHook
+            && handledSlots.Add(obtainedHook.GetBaseDefinition()))
+        {
+            var prevHook = _activeHookName;
+            _activeHookName = "AfterObtained";
+            try
+            {
+                var beforeCount = targetLines.Count;
+                AppendHookEffectsWithFallback(obtainedHook, null, powerPrefix, "On obtaining this relic", targetLines, ref usedFallback);
+                if (targetLines.Count == beforeCount + 1)
+                {
+                    var line = targetLines[^1];
+                    targetLines.RemoveAt(targetLines.Count - 1);
+                    targetLines.Insert(0, line);
+                }
+            }
+            finally
+            {
+                _activeHookName = prevHook;
+            }
+        }
+
+        foreach (var unhandled in allUnhandled.Where(u => !handledSlots.Contains(u.GetBaseDefinition())))
         {
             Gap($"{unhandled.DeclaringType?.Name}.{unhandled.Name}");
             var timing = MechanismCompatibility.HumanizeHookTiming(unhandled.Name);

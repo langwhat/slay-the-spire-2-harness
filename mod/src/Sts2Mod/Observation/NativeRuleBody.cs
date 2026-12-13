@@ -172,14 +172,14 @@ internal sealed class NativeRuleBody
         }
     }
 
-    public static NativeRuleBody Read(MethodBase method)
+    public static NativeRuleBody Read(MethodBase method, bool assumeCombatInProgress = true)
     {
         var body = new NativeRuleBody();
-        body.ReadMethod(method);
+        body.ReadMethod(method, assumeCombatInProgress);
         return body;
     }
 
-    private void ReadMethod(MethodBase original)
+    private void ReadMethod(MethodBase original, bool assumeCombatInProgress)
     {
         if (original.ContainsGenericParameters || original.IsGenericMethodDefinition)
         {
@@ -540,7 +540,7 @@ internal sealed class NativeRuleBody
                             continue;
                         }
                     }
-                    if (TryTruth(condition, out var truth, isMonsterMove))
+                    if (TryTruth(condition, out var truth, isMonsterMove, assumeCombatInProgress))
                     {
                         if (truth == expected)
                             path.Index = destination;
@@ -1366,7 +1366,7 @@ internal sealed class NativeRuleBody
         return new Operation(branch, path.Pop(), right);
     }
 
-    internal static bool TryTruth(Value value, out bool truth, bool allowMoveTargetsPlayer = false)
+    internal static bool TryTruth(Value value, out bool truth, bool allowMoveTargetsPlayer = false, bool assumeCombatInProgress = true)
     {
         // Async dispatch compares arithmetic over the constant initial state.
         if (value is Operation { Right: { } comparedRight } compared)
@@ -1403,8 +1403,8 @@ internal sealed class NativeRuleBody
                 when dread.DeclaringType == typeof(AscensionHelper):
                 truth = AscensionHelper.IsDread();
                 return true;
-            // The rules describe a combat in progress.
-            case Call { Method: { Name: "IsLiveCombat" or "get_IsInProgress" } live } when live.DeclaringType is { } combat
+            // Combat hooks run during an active combat; acquisition hooks (AfterObtained) may run either in or out of combat.
+            case Call { Method: { Name: "IsLiveCombat" or "get_IsInProgress" } live } when assumeCombatInProgress && live.DeclaringType is { } combat
                 && (typeof(ICombatState).IsAssignableFrom(combat) || combat == typeof(CombatManager)):
                 truth = true;
                 return true;

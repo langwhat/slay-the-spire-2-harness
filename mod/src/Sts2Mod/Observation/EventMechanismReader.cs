@@ -738,6 +738,8 @@ internal static class EventMechanismReader
         Dictionary<string, int>? localPropertyEnumBindings = propertyEnumBindings is not null
             ? new Dictionary<string, int>(propertyEnumBindings, StringComparer.Ordinal)
             : null;
+        // Track pre-obtain property setters bound to the EXACT newly instantiated mutable relic reference.
+        List<(Value RelicInstance, string PropertyName, string ValueText, int SetterIndex)>? localRelicInitializers = null;
 
         foreach (var group in body.Calls.GroupBy(s => (s.Epoch, s.Index))
             .OrderBy(g => (g.Key.Epoch, g.Max(s => s.Order), g.Key.Index)))
@@ -843,6 +845,22 @@ internal static class EventMechanismReader
                     continue;
                 }
                 return (null, $"conditional-effect:{declaring?.Name}.{name}");
+            }
+
+            // Track strictly unconditional initial property assignments on a freshly instantiated mutable relic
+            // bound by exact instance identity (ReferenceEquals) to a later unconditional RelicCmd.Obtain.
+            if (isUnconditional
+                && declaring is not null && typeof(RelicModel).IsAssignableFrom(declaring)
+                && name.StartsWith("set_", StringComparison.Ordinal)
+                && call.Arguments.Length == 1
+                && call.Receiver is not null
+                && IsUnconditionalPreObtainRelicSetter(call, group.Key.Index, body, activeEvent, bindings, closureTarget, out var initInstance, out var initVal))
+            {
+                localRelicInitializers ??= [];
+                if (localRelicInitializers.Any(x => ReferenceEquals(x.RelicInstance, initInstance) && x.PropertyName == name[4..]))
+                    return (null, $"conflicting-relic-setter:{declaring.Name}.{name}");
+                localRelicInitializers.Add((initInstance!, name[4..], initVal!, group.Key.Index));
+                continue;
             }
 
             if (declaring == activeEvent.GetType() && call.Method is MethodInfo helper && helper != method)
@@ -1117,6 +1135,14 @@ internal static class EventMechanismReader
                         {
                             steps.Add($"add {NativeRuleText.ModelLabel(cardType)} directly to deck");
                         }
+                        else if (TryDescribeAddedCardArray(addedArg) is { } arrayCardDesc)
+                        {
+                            steps.Add($"add {arrayCardDesc} directly to deck");
+                        }
+                        else if (MentionsCreateCard(addedArg) && !ValueUsesRng(addedArg))
+                        {
+                            return (null, "unresolved-deck-card");
+                        }
                         else
                         {
                             steps.Add("add card(s) directly to deck");
@@ -1210,9 +1236,20 @@ internal static class EventMechanismReader
                     else if (TryResolveLiveBoundRelic(activeEvent, relicArg, bindings, closureTarget) is { } liveRelicType)
                     {
                         localRelics?.Add(liveRelicType);
+                        var initSuffix = "";
+                        if (localRelicInitializers is not null && relicArg is not null)
+                        {
+                            var unwrappedObtain = UnwrapRelicCastOnly(relicArg);
+                            var props = localRelicInitializers
+                                .Where(x => ReferenceEquals(x.RelicInstance, unwrappedObtain) && x.SetterIndex < group.Key.Index)
+                                .Select(x => $"{x.PropertyName}={x.ValueText}")
+                                .ToArray();
+                            if (props.Length > 0)
+                                initSuffix = $" ({string.Join(", ", props)})";
+                        }
                         steps.Add(relicCount > 1
-                            ? $"obtain {relicCount} copies of {NativeRuleText.ModelLabel(liveRelicType)} directly"
-                            : $"obtain {NativeRuleText.ModelLabel(liveRelicType)} directly");
+                            ? $"obtain {relicCount} copies of {NativeRuleText.ModelLabel(liveRelicType)}{initSuffix} directly"
+                            : $"obtain {NativeRuleText.ModelLabel(liveRelicType)}{initSuffix} directly");
                     }
                     else if (TryResolveStaticRelicPool(activeEvent.GetType(), relicArg, bindings, out var poolRelics))
                     {
@@ -1276,9 +1313,18 @@ internal static class EventMechanismReader
                     var encType = generic is not null && typeof(EncounterModel).IsAssignableFrom(generic)
                         ? generic
                         : FindEncounterInCall(call);
+                    var extraRewardsArg = FindExtraRewardsArgument(call);
+                    var rewardSuffix = "";
+                    if (extraRewardsArg is not null && !IsEmptyOrNullRewardCollection(extraRewardsArg))
+                    {
+                        if (DescribeBoundCombatExtraRewards(method, body, extraRewardsArg, group.Key.Index, hasUpgradedCardReward) is not { } boundRewards)
+                            return (null, "unresolved-combat-extra-rewards");
+                        if (boundRewards.Length > 0)
+                            rewardSuffix = $" with extra rewards: {boundRewards}";
+                    }
                     steps.Add(encType is not null
-                        ? $"enter event combat ({NativeRuleText.ModelLabel(encType)})"
-                        : "enter event combat");
+                        ? $"enter event combat ({NativeRuleText.ModelLabel(encType)}){rewardSuffix}"
+                        : $"enter event combat{rewardSuffix}");
                     continue;
                 }
                 return (null, $"unresolved-event-call:{name}");
@@ -1356,6 +1402,13 @@ internal static class EventMechanismReader
         var name = call.Method.Name;
         if (NativeRuleText.IsPresentationCall(call.Method)
             || declaring?.Namespace is "System.Runtime.CompilerServices" or "System.Threading.Tasks"
+            || (declaring == typeof(System.Runtime.InteropServices.CollectionsMarshal)
+                && name is "SetCount" or "AsSpan"
+                && call.Method.IsGenericMethod
+                && call.Method.GetGenericArguments() is [var cmElem] && cmElem == typeof(Reward))
+            || (declaring == typeof(CancellationTokenSource) && name == nameof(CancellationTokenSource.Cancel)
+                && call.Receiver is Field { Member: var ctsField } && ctsField.DeclaringType == eventType
+                && IsPresentationCtsField(eventType, ctsField))
             || declaring == typeof(Enumerable)
             || declaring == typeof(Array)
             || declaring == typeof(LocString)
@@ -1677,6 +1730,18 @@ internal static class EventMechanismReader
                     : (hasUpgradedCardReward ? "upgraded card reward" : "card reward");
                 if (!kinds.Contains(cardLabel))
                     kinds.Add(cardLabel);
+            }
+            else if (dt == "SpecialCardReward")
+            {
+                var specialCardType = step.Call.Arguments.FirstOrDefault() is Call { Method: { Name: "CreateCard", IsGenericMethod: true } cm }
+                    && typeof(CardModel).IsAssignableFrom(cm.GetGenericArguments()[0])
+                    ? cm.GetGenericArguments()[0]
+                    : null;
+                var specialLabel = specialCardType is not null
+                    ? $"special card reward ({NativeRuleText.ModelLabel(specialCardType)})"
+                    : "special card reward";
+                if (!kinds.Contains(specialLabel))
+                    kinds.Add(specialLabel);
             }
             else if (dt == "RelicReward")
             {
@@ -2157,10 +2222,574 @@ internal static class EventMechanismReader
         Call { Method: { Name: "Card", IsGenericMethod: true } lookup } when lookup.DeclaringType == typeof(ModelDb)
             => lookup.GetGenericArguments()[0],
         Call { Method: { Name: "CreateCard", IsGenericMethod: true } create }
-            when typeof(CardModel).IsAssignableFrom(create.GetGenericArguments()[0])
+            when create.DeclaringType is { } cd
+                && (typeof(ICardScope).IsAssignableFrom(cd) || typeof(MegaCrit.Sts2.Core.Combat.ICombatState).IsAssignableFrom(cd))
+                && typeof(CardModel).IsAssignableFrom(create.GetGenericArguments()[0])
             => create.GetGenericArguments()[0],
+        Call { Method.Name: "CreateCard", Arguments: [var cardModelArg, ..] } createNonGeneric
+            when createNonGeneric.Method.DeclaringType is { } cd2
+                && (typeof(ICardScope).IsAssignableFrom(cd2) || typeof(MegaCrit.Sts2.Core.Combat.ICombatState).IsAssignableFrom(cd2))
+            => ExtractSingleCardType(cardModelArg),
         _ => null,
     };
+
+    private static string? TryDescribeAddedCardArray(Value? value)
+    {
+        if (value is not ArrayValue { Elements.Length: > 0 } arr)
+            return null;
+        var resolved = new List<Type>(arr.Elements.Length);
+        foreach (var elem in arr.Elements)
+        {
+            if (ExtractSingleCardType(elem) is not { } elemType)
+                return null;
+            resolved.Add(elemType);
+        }
+        if (resolved.Distinct().Count() == 1)
+            return resolved.Count == 1
+                ? NativeRuleText.ModelLabel(resolved[0])
+                : $"{resolved.Count} {NativeRuleText.ModelLabel(resolved[0])}";
+        return string.Join(", ", resolved.Select(NativeRuleText.ModelLabel));
+    }
+
+    private static bool MentionsCreateCard(Value? value) => value switch
+    {
+        null => false,
+        Call { Method.Name: "CreateCard" } => true,
+        ArrayValue arr => arr.Elements.Any(MentionsCreateCard),
+        Call c => MentionsCreateCard(c.Receiver) || c.Arguments.Any(MentionsCreateCard),
+        Operation o => MentionsCreateCard(o.Left) || MentionsCreateCard(o.Right),
+        Field f => MentionsCreateCard(f.Receiver),
+        _ => false,
+    };
+
+    private static Value UnwrapRelicCastOnly(Value value)
+    {
+        while (value is Operation { Operator: "castclass" or "isinst", Left: var inner })
+            value = inner;
+        return value;
+    }
+
+    private static bool IsUnconditionalPreObtainRelicSetter(
+        Call setterCall,
+        int setterIndex,
+        NativeRuleBody body,
+        EventModel activeEvent,
+        IReadOnlyDictionary<string, Value>? bindings,
+        object? closureTarget,
+        out Value? relicInstance,
+        out string? resolvedValue)
+    {
+        relicInstance = null;
+        resolvedValue = null;
+        var unwrapped = UnwrapRelicCastOnly(setterCall.Receiver!);
+        // Receiver must be a freshly created mutable relic (ModelDb.Relic<T>().ToMutable()).
+        if (unwrapped is not Call { Method.Name: "ToMutable" })
+            return false;
+        if (TryResolveLiveBoundRelic(activeEvent, unwrapped, bindings, closureTarget) is null)
+            return false;
+        // Must be passed by exact instance identity to a later strictly unconditional RelicCmd.Obtain in the same method,
+        // with every execution of that Obtain site receiving the exact same instance (rejects conditional/two-instance obtains).
+        var laterObtainSites = body.Calls
+            .Where(s => s.Index > setterIndex
+                && s.Call.Method.DeclaringType == typeof(RelicCmd)
+                && s.Call.Method.Name == nameof(RelicCmd.Obtain)
+                && s.Call.Arguments.Length >= 1
+                && ReferenceEquals(UnwrapRelicCastOnly(s.Call.Arguments[0]), unwrapped))
+            .Select(s => (s.Epoch, s.Index))
+            .Distinct()
+            .ToArray();
+        if (laterObtainSites.Length != 1)
+            return false;
+        var obtainSite = laterObtainSites[0];
+        if (body.Terminals.Count == 0 || !body.Terminals.All(t => t.Visited.Contains(obtainSite)))
+            return false;
+        if (!body.Calls.Where(s => (s.Epoch, s.Index) == obtainSite).All(s =>
+                s.Call.Arguments.Length >= 1 && ReferenceEquals(UnwrapRelicCastOnly(s.Call.Arguments[0]), unwrapped)))
+            return false;
+        if (setterCall.Method is not MethodInfo setterInfo || !IsPureSimpleRelicPropertySetter(setterInfo))
+            return false;
+        if (ResolveEventAmount(activeEvent, setterCall.Arguments[0], bindings) is not { } valText)
+            return false;
+        relicInstance = unwrapped;
+        resolvedValue = valText;
+        return true;
+    }
+
+    private static bool IsPureSimpleRelicPropertySetter(MethodInfo setter)
+    {
+        if (setter.GetParameters() is not [{ Name: { } valueParam }])
+            return false;
+        var sb = ReadBody(setter);
+        if (sb.Incomplete || sb.Writes.Count > 0)
+            return false;
+        var dt = setter.DeclaringType;
+        static bool IsSetterValueInput(Value v, string pName)
+            => v is Input { Name: var n } && n == pName
+                || (v is Call { Method.DeclaringType: var md, Method.Name: "op_Implicit", Arguments: [Input { Name: var n2 }] }
+                    && md == typeof(decimal) && n2 == pName);
+
+        return sb.FieldSteps.All(fs =>
+                fs.Assignment.Target.Member.DeclaringType == dt
+                && IsSetterValueInput(fs.Assignment.Assigned, valueParam))
+            && sb.Calls.All(s =>
+            {
+                var m = s.Call.Method;
+                if (m.DeclaringType == typeof(RelicModel) || m.DeclaringType == typeof(AbstractModel)
+                    || m.Name is "AssertMutable" or "InvokeDisplayAmountChanged")
+                    return true;
+                if (m.DeclaringType == typeof(decimal) && m.Name == "op_Implicit")
+                    return true;
+                if (m.DeclaringType?.Namespace == "MegaCrit.Sts2.Core.Localization.DynamicVars")
+                {
+                    if (m.Name.StartsWith("get_", StringComparison.Ordinal))
+                        return true;
+                    if (m.Name == "set_BaseValue" && s.Call.Arguments is [var baseValArg]
+                        && IsSetterValueInput(baseValArg, valueParam))
+                        return true;
+                }
+                return false;
+            });
+    }
+
+    private static bool IsPresentationCtsField(Type eventType, FieldInfo ctsField)
+    {
+        // Prove across ALL methods (and nested async state machines / lambdas) of eventType that ctsField is:
+        // 1) created only inside AfterEventStarted via `new CancellationTokenSource()` (or cleared to null),
+        // 2) never has `.Token` accessed or `.Register(...)` called or passed out as an argument,
+        // 3) only ever called for `Cancel()`, `Dispose()`, or `get_IsCancellationRequested()` inside pure presentation methods.
+        var afterStarted = eventType.GetMethod("AfterEventStarted", DeclaredInstance);
+        if (afterStarted is null)
+            return false;
+
+        var sawCreationInAfterStarted = false;
+        foreach (var candidateMethod in EnumerateAllTypeAndNestedMethods(eventType))
+        {
+            if (candidateMethod.GetMethodBody() is null)
+                continue;
+            var insts = NativeRuleBody.ReadOriginalInstructions(candidateMethod);
+            var labelToIndex = new Dictionary<Label, int>();
+            for (var li = 0; li < insts.Count; li++)
+            {
+                foreach (var lbl in insts[li].labels)
+                    labelToIndex[lbl] = li;
+            }
+            var readsCancellationRequested = false;
+            for (var i = 0; i < insts.Count; i++)
+            {
+                var op = insts[i].opcode;
+                if (!Equals(insts[i].operand, ctsField))
+                    continue;
+                if (op == OpCodes.Ldflda)
+                    return false;
+                if (op == OpCodes.Stfld)
+                {
+                    var isNullStore = i > 0 && insts[i - 1].opcode == OpCodes.Ldnull;
+                    var isCtorStore = i > 0 && insts[i - 1].opcode == OpCodes.Newobj
+                        && insts[i - 1].operand is ConstructorInfo ci
+                        && ci.DeclaringType == typeof(CancellationTokenSource)
+                        && ci.GetParameters().Length == 0;
+                    if (isCtorStore && IsMethodOrStateMachineOf(candidateMethod, afterStarted))
+                    {
+                        sawCreationInAfterStarted = true;
+                        continue;
+                    }
+                    if (isNullStore)
+                        continue;
+                    return false;
+                }
+                if (op == OpCodes.Ldfld)
+                {
+                    // Allow null-conditional `_cts?.Cancel()` (`dup; brtrue target; pop; br ...; target: callvirt Cancel`)
+                    // or direct `Cancel()` / `Dispose()` / `get_IsCancellationRequested()`.
+                    var j = i + 1;
+                    while (j < insts.Count && insts[j].opcode == OpCodes.Dup)
+                        j++;
+                    if (j < insts.Count && (insts[j].opcode == OpCodes.Brtrue || insts[j].opcode == OpCodes.Brtrue_S)
+                        && insts[j].operand is Label trueTarget && labelToIndex.TryGetValue(trueTarget, out var trueIdx))
+                    {
+                        j = trueIdx;
+                    }
+                    else if (j < insts.Count && (insts[j].opcode == OpCodes.Brfalse || insts[j].opcode == OpCodes.Brfalse_S))
+                    {
+                        j++;
+                    }
+                    if (j < insts.Count && insts[j].operand is MethodBase called
+                        && called.DeclaringType == typeof(CancellationTokenSource))
+                    {
+                        if (called.Name is nameof(CancellationTokenSource.Cancel) or nameof(CancellationTokenSource.Dispose))
+                            continue;
+                        if (called.Name == "get_IsCancellationRequested")
+                        {
+                            readsCancellationRequested = true;
+                            continue;
+                        }
+                    }
+                    return false;
+                }
+                return false;
+            }
+
+            if (readsCancellationRequested && !IsPurePresentationAsyncLoop(candidateMethod, eventType))
+                return false;
+        }
+        return sawCreationInAfterStarted;
+    }
+
+    private static IEnumerable<MethodBase> EnumerateAllTypeAndNestedMethods(Type rootType)
+    {
+        const BindingFlags AllMethods = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        foreach (var m in rootType.GetMethods(AllMethods))
+            yield return m;
+        foreach (var c in rootType.GetConstructors(AllMethods))
+            yield return c;
+        foreach (var nested in rootType.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            foreach (var nm in EnumerateAllTypeAndNestedMethods(nested))
+                yield return nm;
+        }
+    }
+
+    private static bool IsMethodOrStateMachineOf(MethodBase candidate, MethodInfo target)
+    {
+        if (candidate == target)
+            return true;
+        var sm = target.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>()?.StateMachineType;
+        return sm is not null && candidate.DeclaringType == sm && candidate.Name == "MoveNext";
+    }
+
+    private static bool IsPurePresentationAsyncLoop(MethodBase method, Type eventType)
+    {
+        foreach (var inst in NativeRuleBody.ReadOriginalInstructions(method))
+        {
+            if (inst.operand is not MethodBase called)
+                continue;
+            var dt = called.DeclaringType;
+            var name = called.Name;
+            if (dt == typeof(CancellationTokenSource) && name == "get_IsCancellationRequested")
+                continue;
+            if (dt == typeof(CancellationToken) && name.Contains("Register", StringComparison.Ordinal))
+                return false;
+            if (dt is not null && dt.Namespace == typeof(CreatureCmd).Namespace)
+            {
+                var allowed = (dt == typeof(CreatureCmd) && name == "TriggerAnim")
+                    || dt.Name is "Cmd" or "VfxCmd" or "SfxCmd" or "TalkCmd" or "ThinkCmd";
+                if (!allowed)
+                    return false;
+            }
+            if (dt == eventType && !name.StartsWith("get_", StringComparison.Ordinal))
+                return false;
+        }
+        return true;
+    }
+
+    private static Value? FindExtraRewardsArgument(Call enterCombatCall)
+    {
+        var parameters = enterCombatCall.Method.GetParameters();
+        for (var i = 0; i < parameters.Length && i < enterCombatCall.Arguments.Length; i++)
+        {
+            var pt = parameters[i].ParameterType;
+            if (typeof(IEnumerable<Reward>).IsAssignableFrom(pt))
+                return enterCombatCall.Arguments[i];
+        }
+        return null;
+    }
+
+    private static bool IsEmptyOrNullRewardCollection(Value arg)
+    {
+        if (arg is Constant { Data: null })
+            return true;
+        if (arg is Call { Method.DeclaringType: var ad, Method.Name: nameof(Array.Empty) } && ad == typeof(Array))
+            return true;
+        return false;
+    }
+
+    private static string? DescribeBoundCombatExtraRewards(
+        MethodInfo method,
+        NativeRuleBody body,
+        Value extraRewardsArg,
+        int enterCombatIndex,
+        bool hasUpgradedCardReward)
+    {
+        if (extraRewardsArg is not Call { Method: ConstructorInfo { DeclaringType: { IsGenericType: true } listType } } listCtor
+            || listType.GetGenericTypeDefinition() != typeof(List<>)
+            || listType.GetGenericArguments()[0] != typeof(Reward))
+        {
+            return null;
+        }
+
+        // Collect EVERY call touching this exact listCtor before enterCombatIndex; reject Clear/Remove/Insert/AddRange
+        // or any unknown mutation on the list.
+        var listTouches = body.Calls
+            .Where(s => s.Index < enterCombatIndex
+                && (ReferenceEquals(s.Call.Receiver, listCtor)
+                    || s.Call.Arguments.Any(a => ReferenceEquals(a, listCtor))))
+            .ToArray();
+
+        var directAdds = new List<Step>();
+        var setCountSteps = new List<Step>();
+        var asSpanSteps = new List<Step>();
+        foreach (var touch in listTouches)
+        {
+            var m = touch.Call.Method;
+            if (ReferenceEquals(touch.Call.Receiver, listCtor)
+                && m.DeclaringType == listType
+                && m.Name == nameof(List<Reward>.Add)
+                && touch.Call.Arguments.Length == 1)
+            {
+                directAdds.Add(touch);
+                continue;
+            }
+            if (m.DeclaringType == typeof(System.Runtime.InteropServices.CollectionsMarshal)
+                && m.Name == "SetCount"
+                && touch.Call.Arguments.Length == 2
+                && ReferenceEquals(touch.Call.Arguments[0], listCtor)
+                && touch.Call.Arguments[1] is Constant { Data: int })
+            {
+                setCountSteps.Add(touch);
+                continue;
+            }
+            if (m.DeclaringType == typeof(System.Runtime.InteropServices.CollectionsMarshal)
+                && m.Name == "AsSpan"
+                && touch.Call.Arguments.Length == 1
+                && ReferenceEquals(touch.Call.Arguments[0], listCtor))
+            {
+                asSpanSteps.Add(touch);
+                continue;
+            }
+            // Any other call touching listCtor (Clear, Remove, AddRange, helper passing list, etc.) fails closed.
+            return null;
+        }
+
+        // Fail closed on mixed collection-expression (SetCount/AsSpan) + direct Add initialization.
+        if (directAdds.Count > 0 && (setCountSteps.Count > 0 || asSpanSteps.Count > 0))
+            return null;
+
+        // Case 1: explicit unconditional List<Reward>.Add(...) calls on this exact listCtor instance.
+        if (directAdds.Count > 0)
+        {
+            if (body.Terminals.Count == 0)
+                return null;
+            var labels = new List<string>();
+            foreach (var addStep in directAdds.OrderBy(s => (s.Epoch, s.Index)))
+            {
+                if (!body.Terminals.All(t => t.Visited.Contains((addStep.Epoch, addStep.Index))))
+                    return null;
+                if (DescribeSingleRewardCtorValue(addStep.Call.Arguments[0], hasUpgradedCardReward) is not { } rl)
+                    return null;
+                labels.Add(rl);
+            }
+            return FormatRewardListSummary(labels);
+        }
+
+        // Case 2: Roslyn C# 12 collection-expression lowered to CollectionsMarshal.SetCount(list, N) + AsSpan(list) + span[i] = new Reward(...).
+        if (setCountSteps.Count != 1 || asSpanSteps.Count != 1)
+            return null;
+        var setCountStep = setCountSteps[0];
+        var asSpanStep = asSpanSteps[0];
+        if (asSpanStep.Index <= setCountStep.Index || body.Terminals.Count == 0
+            || !body.Terminals.All(t => t.Visited.Contains((setCountStep.Epoch, setCountStep.Index)))
+            || !body.Terminals.All(t => t.Visited.Contains((asSpanStep.Epoch, asSpanStep.Index))))
+        {
+            return null;
+        }
+
+        var expectedCount = (int)((Constant)setCountStep.Call.Arguments[1]).Data!;
+        if (expectedCount == 0)
+            return "";
+        if (expectedCount < 0)
+            return null;
+
+        // Verify the exact Span<Reward> local slot, consecutive element indices (0..expectedCount-1),
+        // and Reward constructors written into that exact span between AsSpan and EnterCombatWithoutExitingEvent.
+        var insts = NativeRuleBody.ReadOriginalInstructions(method);
+        if (asSpanStep.Index + 1 >= insts.Count || !TryGetStlocSlot(insts[asSpanStep.Index + 1], out var spanSlot))
+            return null;
+
+        var spanRewardSteps = new List<string>();
+        int? counterSlot = null;
+        var nextExpectedIndex = 0;
+        var limit = Math.Min(enterCombatIndex, insts.Count);
+        for (var i = asSpanStep.Index + 2; i < limit; i++)
+        {
+            // Track Roslyn's `int num = 0;` counter initialization before first span[num] store.
+            if (counterSlot is null && i > asSpanStep.Index + 2
+                && insts[i - 1].opcode == OpCodes.Ldc_I4_0
+                && TryGetStlocSlot(insts[i], out var initSlot) && initSlot != spanSlot)
+            {
+                counterSlot = initSlot;
+                continue;
+            }
+            if (insts[i].opcode != OpCodes.Stind_Ref)
+                continue;
+
+            var newObjIdx = i - 1;
+            if (newObjIdx <= asSpanStep.Index || insts[newObjIdx].opcode != OpCodes.Newobj
+                || insts[newObjIdx].operand is not ConstructorInfo rewardCtor
+                || !typeof(Reward).IsAssignableFrom(rewardCtor.DeclaringType))
+            {
+                return null;
+            }
+
+            // Walk back to the Span<Reward>.get_Item(int) feeding this stind.ref and prove it targets `spanSlot` at `nextExpectedIndex`.
+            var getItemIdx = -1;
+            for (var k = newObjIdx - 1; k > asSpanStep.Index; k--)
+            {
+                if (insts[k].opcode == OpCodes.Stind_Ref)
+                    break;
+                if (insts[k].operand is MethodBase mb && mb.Name == "get_Item"
+                    && mb.DeclaringType is { IsGenericType: true } sdt
+                    && sdt.GetGenericTypeDefinition() == typeof(Span<>)
+                    && sdt.GetGenericArguments()[0] == typeof(Reward))
+                {
+                    getItemIdx = k;
+                    break;
+                }
+            }
+            if (getItemIdx < asSpanStep.Index + 3)
+                return null;
+            if (!TryGetLdlocaSlot(insts[getItemIdx - 2], out var targetSpanSlot) || targetSpanSlot != spanSlot)
+                return null;
+
+            // Index at getItemIdx - 1 must match either constant `nextExpectedIndex` or the sequential counter local.
+            var idxInst = insts[getItemIdx - 1];
+            if (TryGetLdcI4(idxInst, out var constIdx))
+            {
+                if (constIdx != nextExpectedIndex)
+                    return null;
+            }
+            else if (counterSlot is not null && TryGetLdlocSlot(idxInst, out var usedCounter) && usedCounter == counterSlot)
+            {
+                // For nextExpectedIndex > 0, verify the counter was incremented by 1 since the previous store.
+                if (nextExpectedIndex > 0 && !WasCounterIncrementedSincePreviousStore(insts, asSpanStep.Index + 2, getItemIdx - 1, counterSlot.Value, nextExpectedIndex))
+                    return null;
+            }
+            else
+            {
+                return null;
+            }
+
+            var ctorStep = body.Calls.FirstOrDefault(s => s.Index == newObjIdx);
+            if (ctorStep is null)
+                return null;
+            if (DescribeSingleRewardCtorValue(ctorStep.Call, hasUpgradedCardReward) is not { } rl)
+                return null;
+            spanRewardSteps.Add(rl);
+            nextExpectedIndex++;
+        }
+
+        if (spanRewardSteps.Count != expectedCount)
+            return null;
+
+        return FormatRewardListSummary(spanRewardSteps);
+    }
+
+    private static bool TryGetStlocSlot(HarmonyLib.CodeInstruction inst, out int slot)
+    {
+        if (inst.opcode == OpCodes.Stloc_0) { slot = 0; return true; }
+        if (inst.opcode == OpCodes.Stloc_1) { slot = 1; return true; }
+        if (inst.opcode == OpCodes.Stloc_2) { slot = 2; return true; }
+        if (inst.opcode == OpCodes.Stloc_3) { slot = 3; return true; }
+        if ((inst.opcode == OpCodes.Stloc_S || inst.opcode == OpCodes.Stloc) && inst.operand is LocalBuilder lb) { slot = lb.LocalIndex; return true; }
+        if ((inst.opcode == OpCodes.Stloc_S || inst.opcode == OpCodes.Stloc) && inst.operand is LocalVariableInfo lvi) { slot = lvi.LocalIndex; return true; }
+        if ((inst.opcode == OpCodes.Stloc_S || inst.opcode == OpCodes.Stloc) && inst.operand is int idx) { slot = idx; return true; }
+        if ((inst.opcode == OpCodes.Stloc_S || inst.opcode == OpCodes.Stloc) && inst.operand is byte b) { slot = b; return true; }
+        slot = -1;
+        return false;
+    }
+
+    private static bool TryGetLdlocSlot(HarmonyLib.CodeInstruction inst, out int slot)
+    {
+        if (inst.opcode == OpCodes.Ldloc_0) { slot = 0; return true; }
+        if (inst.opcode == OpCodes.Ldloc_1) { slot = 1; return true; }
+        if (inst.opcode == OpCodes.Ldloc_2) { slot = 2; return true; }
+        if (inst.opcode == OpCodes.Ldloc_3) { slot = 3; return true; }
+        if ((inst.opcode == OpCodes.Ldloc_S || inst.opcode == OpCodes.Ldloc) && inst.operand is LocalBuilder lb) { slot = lb.LocalIndex; return true; }
+        if ((inst.opcode == OpCodes.Ldloc_S || inst.opcode == OpCodes.Ldloc) && inst.operand is LocalVariableInfo lvi) { slot = lvi.LocalIndex; return true; }
+        if ((inst.opcode == OpCodes.Ldloc_S || inst.opcode == OpCodes.Ldloc) && inst.operand is int idx) { slot = idx; return true; }
+        if ((inst.opcode == OpCodes.Ldloc_S || inst.opcode == OpCodes.Ldloc) && inst.operand is byte b) { slot = b; return true; }
+        slot = -1;
+        return false;
+    }
+
+    private static bool TryGetLdlocaSlot(HarmonyLib.CodeInstruction inst, out int slot)
+    {
+        if ((inst.opcode == OpCodes.Ldloca_S || inst.opcode == OpCodes.Ldloca) && inst.operand is LocalBuilder lb) { slot = lb.LocalIndex; return true; }
+        if ((inst.opcode == OpCodes.Ldloca_S || inst.opcode == OpCodes.Ldloca) && inst.operand is LocalVariableInfo lvi) { slot = lvi.LocalIndex; return true; }
+        if ((inst.opcode == OpCodes.Ldloca_S || inst.opcode == OpCodes.Ldloca) && inst.operand is int idx) { slot = idx; return true; }
+        if ((inst.opcode == OpCodes.Ldloca_S || inst.opcode == OpCodes.Ldloca) && inst.operand is byte b) { slot = b; return true; }
+        slot = -1;
+        return false;
+    }
+
+    private static bool TryGetLdcI4(HarmonyLib.CodeInstruction inst, out int value)
+    {
+        if (inst.opcode == OpCodes.Ldc_I4_0) { value = 0; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_1) { value = 1; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_2) { value = 2; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_3) { value = 3; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_4) { value = 4; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_5) { value = 5; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_6) { value = 6; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_7) { value = 7; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_8) { value = 8; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4_S && inst.operand is sbyte sb) { value = sb; return true; }
+        if (inst.opcode == OpCodes.Ldc_I4 && inst.operand is int iv) { value = iv; return true; }
+        value = 0;
+        return false;
+    }
+
+    private static bool WasCounterIncrementedSincePreviousStore(
+        List<HarmonyLib.CodeInstruction> insts, int startIdx, int endIdx, int counterSlot, int expectedIncs)
+    {
+        var incCount = 0;
+        for (var k = startIdx; k + 3 <= endIdx; k++)
+        {
+            if (TryGetLdlocSlot(insts[k], out var s1) && s1 == counterSlot
+                && insts[k + 1].opcode == OpCodes.Ldc_I4_1
+                && insts[k + 2].opcode == OpCodes.Add
+                && TryGetStlocSlot(insts[k + 3], out var s2) && s2 == counterSlot)
+            {
+                incCount++;
+            }
+        }
+        return incCount == expectedIncs;
+    }
+
+    private static string? DescribeSingleRewardCtorValue(Value value, bool hasUpgradedCardReward)
+    {
+        if (value is not Call { Method: ConstructorInfo { DeclaringType: var rType }, Arguments: var args })
+            return null;
+        if (rType == typeof(CardReward))
+            return hasUpgradedCardReward ? "upgraded card reward" : "card reward";
+        if (rType == typeof(SpecialCardReward))
+        {
+            var cardType = args.Length >= 1 ? ExtractSingleCardType(args[0]) : null;
+            return cardType is not null
+                ? $"special card reward ({NativeRuleText.ModelLabel(cardType)})"
+                : null;
+        }
+        if (rType == typeof(RelicReward))
+            return "relic reward";
+        if (rType == typeof(PotionReward))
+            return "potion reward";
+        if (rType == typeof(GoldReward))
+            return "Gold reward";
+        return null;
+    }
+
+    private static string FormatRewardListSummary(List<string> labels)
+    {
+        var grouped = new List<string>();
+        foreach (var g in labels.GroupBy(x => x, StringComparer.Ordinal))
+        {
+            var item = g.Key;
+            if (g.Count() > 1)
+                grouped.Add(item.EndsWith(" reward", StringComparison.Ordinal) ? $"{g.Count()} {item}s" : $"{g.Count()}× {item}");
+            else
+                grouped.Add(item);
+        }
+        return string.Join(", ", grouped);
+    }
 
     private static bool MentionsCardSelection(Value value) => value switch
     {
@@ -2331,6 +2960,13 @@ internal static class EventMechanismReader
         var unwrapped = UnwrapRelicExpr(expr, bindings);
         if (unwrapped is null)
             return null;
+
+        if (unwrapped is Call { Method: { Name: "Relic", IsGenericMethod: true } dbRelic }
+            && dbRelic.DeclaringType == typeof(ModelDb)
+            && typeof(RelicModel).IsAssignableFrom(dbRelic.GetGenericArguments()[0]))
+        {
+            return dbRelic.GetGenericArguments()[0];
+        }
 
         if (activeEvent.IsMutable
             && unwrapped is Call { Method: MethodInfo getter, Receiver: Input { Name: "this" }, Arguments.Length: 0 }

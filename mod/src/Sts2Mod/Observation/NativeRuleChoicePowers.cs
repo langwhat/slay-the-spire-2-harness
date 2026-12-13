@@ -157,7 +157,9 @@ internal sealed partial class NativeRuleText
     private string? ReadEnergyCostHook(MethodInfo hook)
     {
         var body = Body(hook);
-        if (body.Incomplete)
+        if (body.Incomplete || body.Writes.Count > 0 || body.FieldSteps.Count > 0
+            || body.OutStores.Any(s => s.Parameter.Name != "modifiedCost")
+            || body.Calls.Any(s => !IsPureReadCall(s.Call.Method)))
             return null;
         var nonFalse = body.Returns.Where(r => !(TryTruth(r.Value, out var m) && !m)).ToArray();
         if (nonFalse.Length == 0 || nonFalse.Any(r => !(TryTruth(r.Value, out var b) && b)))
@@ -180,7 +182,20 @@ internal sealed partial class NativeRuleText
         var addsStacks = !setsZero && activeStores.All(s =>
             s!.Assigned is Call { Method.Name: "op_Addition", Arguments: [Input { Name: "originalCost" }, var delta] }
             && IsStackAmount(delta));
-        var subtractsStacksFloored = !setsZero && !addsStacks
+        decimal? constAdditiveDelta = null;
+        if (!setsZero && !addsStacks
+            && activeStores.All(s =>
+                s!.Assigned is Call { Method.Name: "op_Addition", Arguments: [Input { Name: "originalCost" }, var cDelta] }
+                && Numeric(cDelta) is not null))
+        {
+            var deltas = activeStores
+                .Select(s => Numeric(((Call)s!.Assigned).Arguments[1])!.Value)
+                .Distinct()
+                .ToArray();
+            if (deltas.Length == 1 && deltas[0] != 0m)
+                constAdditiveDelta = deltas[0];
+        }
+        var subtractsStacksFloored = !setsZero && !addsStacks && constAdditiveDelta is null
             && activeStores.Any(s => Numeric(s!.Assigned) == 0m)
             && activeStores.Any(s =>
                 s!.Assigned is Call { Method.Name: "op_Subtraction", Arguments: [Input { Name: "originalCost" }, var delta] }
@@ -189,7 +204,7 @@ internal sealed partial class NativeRuleText
                 Numeric(s!.Assigned) == 0m
                 || (s!.Assigned is Call { Method.Name: "op_Subtraction", Arguments: [Input { Name: "originalCost" }, var delta2] }
                     && IsStackAmount(delta2)));
-        if (!setsZero && !addsStacks && !subtractsStacksFloored)
+        if (!setsZero && !addsStacks && constAdditiveDelta is null && !subtractsStacksFloored)
             return null;
 
         CardType? filteredType = null;
@@ -397,6 +412,11 @@ internal sealed partial class NativeRuleText
         var timingTag = hook.Name == "TryModifyEnergyCostInCombatLate" ? "In-combat Energy cost (late)" : "In-combat Energy cost";
         if (setsZero)
             return $"{timingTag}: {subject} cost 0 Energy (Energy X-cost cards ignore cost modifiers and still spend all remaining Energy when paying resources)";
+        if (constAdditiveDelta is { } cDeltaVal)
+        {
+            var signed = cDeltaVal > 0m ? $"+{Number(cDeltaVal)}" : $"{Number(cDeltaVal)}";
+            return $"{timingTag}: {subject} cost {signed} Energy (Energy X-cost cards ignore cost modifiers and still spend all remaining Energy when paying resources)";
+        }
         if (subtractsStacksFloored)
             return $"{timingTag}: {subject} cost -stacks Energy (minimum 0; Energy X-cost cards ignore cost modifiers and still spend all remaining Energy when paying resources)";
         return $"{timingTag}: {subject} cost +stacks Energy (Energy X-cost cards ignore cost modifiers and spend all remaining Energy when paying resources)";

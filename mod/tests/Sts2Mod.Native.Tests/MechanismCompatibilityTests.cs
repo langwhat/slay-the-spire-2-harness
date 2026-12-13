@@ -22,12 +22,17 @@ using Xunit;
 
 namespace Sts2Mod.Native.Tests;
 
-public sealed class MechanismCompatibilityTests
+public sealed class MechanismCompatibilityTests : IDisposable
 {
+    private readonly IDisposable _compatScope;
+
     public MechanismCompatibilityTests()
     {
         NativeTestBootstrap.EnsureModelDb();
+        _compatScope = MechanismCompatibility.OverrideForTesting(true);
     }
+
+    public void Dispose() => _compatScope.Dispose();
 
     [Fact]
     public void VanillaSnapshot_CapturesAllCanonicalModelsWhenRequested()
@@ -176,29 +181,66 @@ public sealed class MechanismCompatibilityTests
     [Fact]
     public void VanillaGappedRelicAndPower_ExtractPartialFallbackInCompatAndNullInStrict()
     {
-        // DragonFruit overrides unlisted AfterGoldGained and gains Max HP via standard CreatureCmd.
-        var dragonFruit = ModelDb.Relic<DragonFruit>();
-        var (compatRelic, compatRelicComp) = RelicMechanismReader.ReadWithCompleteness(dragonFruit, "eng");
-        Assert.Equal(MechanismCompleteness.Partial, compatRelicComp);
-        Assert.NotNull(compatRelic);
-        Assert.Contains("After gold gained", compatRelic!, StringComparison.Ordinal);
-        Assert.Contains("maximum HP", compatRelic!, StringComparison.Ordinal);
+        // MawBank has unresolved conditions/hooks (AfterRoomEntered/condition, AfterItemPurchased);
+        // compat produces a Partial fallback while strict mode withholds it.
+        var mawBank = ModelDb.Relic<MawBank>();
+        using (MechanismCompatibility.OverrideForTesting(true))
+        {
+            var (compatRelic, compatRelicComp) = RelicMechanismReader.ReadWithCompleteness(mawBank, "eng");
+            Assert.Equal(MechanismCompleteness.Partial, compatRelicComp);
+            Assert.NotNull(compatRelic);
+            Assert.Contains("[approx]", compatRelic!, StringComparison.Ordinal);
+            Assert.Contains("GainGold", compatRelic!, StringComparison.Ordinal);
 
-        // ExplosivePower has a gap on AfterDeath/CreatureCmd.Damage; compat produces a Partial fallback
-        // so GameObserver preserves the native hover-tip alongside it.
-        var (compatPower, compatPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(ExplosivePower), "eng");
-        Assert.Equal(MechanismCompleteness.Partial, compatPowerComp);
-        Assert.NotNull(compatPower);
-        Assert.Contains("[approx]", compatPower!, StringComparison.Ordinal);
-        Assert.Contains("Unpowered", compatPower!, StringComparison.Ordinal);
+            // CoveredPower has gaps on InterceptPower registration helpers; compat produces a Partial fallback
+            // naming the unresolved calls so GameObserver preserves the native hover-tip alongside it.
+            var (compatPower, compatPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(CoveredPower), "eng");
+            Assert.Equal(MechanismCompleteness.Partial, compatPowerComp);
+            Assert.NotNull(compatPower);
+            Assert.Contains("[approx]", compatPower!, StringComparison.Ordinal);
+            Assert.Contains("AddCoveredCreature", compatPower!, StringComparison.Ordinal);
 
-        using var _ = MechanismCompatibility.OverrideForTesting(false);
-        var (strictRelic, strictRelicComp) = RelicMechanismReader.ReadWithCompleteness(dragonFruit, "eng");
-        var (strictPower, strictPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(ExplosivePower), "eng");
-        Assert.Null(strictRelic);
-        Assert.Equal(MechanismCompleteness.Complete, strictRelicComp);
-        Assert.Null(strictPower);
-        Assert.Equal(MechanismCompleteness.Complete, strictPowerComp);
+            // Synthetic gapped power calling CreatureCmd.Damage(..., ValueProp.Unpowered) preserves enum formatting
+            // in the [approx] fallback while strict mode withholds it.
+            var (compatUnpowered, compatUnpoweredComp) = PowerMechanismReader.ReadWithCompleteness(typeof(SyntheticGappedUnpoweredDamagePower), "eng");
+            Assert.Equal(MechanismCompleteness.Partial, compatUnpoweredComp);
+            Assert.NotNull(compatUnpowered);
+            Assert.Contains("[approx]", compatUnpowered!, StringComparison.Ordinal);
+            Assert.Contains("Unpowered", compatUnpowered!, StringComparison.Ordinal);
+        }
+
+        using (MechanismCompatibility.OverrideForTesting(false))
+        {
+            var (strictRelic, strictRelicComp) = RelicMechanismReader.ReadWithCompleteness(mawBank, "eng");
+            var (strictPower, strictPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(CoveredPower), "eng");
+            var (strictUnpowered, strictUnpoweredComp) = PowerMechanismReader.ReadWithCompleteness(typeof(SyntheticGappedUnpoweredDamagePower), "eng");
+            Assert.Null(strictRelic);
+            Assert.Equal(MechanismCompleteness.Complete, strictRelicComp);
+            Assert.Null(strictPower);
+            Assert.Equal(MechanismCompleteness.Complete, strictPowerComp);
+            Assert.Null(strictUnpowered);
+            Assert.Equal(MechanismCompleteness.Complete, strictUnpoweredComp);
+        }
+    }
+
+    private sealed class SyntheticGappedUnpoweredDamagePower : PowerModel
+    {
+        public override PowerType Type => PowerType.Buff;
+        public override PowerStackType StackType => PowerStackType.Counter;
+
+        public override async Task AfterDeath(
+            PlayerChoiceContext choiceContext,
+            Creature creature,
+            CardModel? source,
+            bool wasRemovalPrevented,
+            float deathAnimLength)
+        {
+            if (creature == Owner && !wasRemovalPrevented)
+            {
+                var target = CombatState.PlayerCreatures.First(c => c.CurrentHp % 2 == 1);
+                await CreatureCmd.Damage(choiceContext, target, Amount, ValueProp.Unpowered, null, null);
+            }
+        }
     }
 
     [Fact]
@@ -267,14 +309,14 @@ public sealed class MechanismCompatibilityTests
     [Fact]
     public void FallbackOutput_PreservesBranchGuardsDivergentMergeArgsAndCallReceivers()
     {
-        // ExplosivePower's AfterDeath call is guarded (must NOT appear as unconditional).
-        var (explosiveText, explosiveComp) = PowerMechanismReader.ReadWithCompleteness(typeof(ExplosivePower), "eng");
-        Assert.Equal(MechanismCompleteness.Partial, explosiveComp);
-        Assert.NotNull(explosiveText);
+        // CoveredPower's fallback call is guarded (must NOT appear as unconditional).
+        var (coveredText, coveredComp) = PowerMechanismReader.ReadWithCompleteness(typeof(CoveredPower), "eng");
+        Assert.Equal(MechanismCompleteness.Partial, coveredComp);
+        Assert.NotNull(coveredText);
         Assert.True(
-            explosiveText!.Contains("if ", StringComparison.Ordinal)
-            || explosiveText.Contains("conditional:", StringComparison.Ordinal),
-            $"Expected branch guard or conditional marker in: {explosiveText}");
+            coveredText!.Contains("if ", StringComparison.Ordinal)
+            || coveredText.Contains("conditional:", StringComparison.Ordinal),
+            $"Expected branch guard or conditional marker in: {coveredText}");
 
         // Non-static fallback calls must retain their receiver (e.g. owner.LoseBlockInternal) and guard.
         var (branchText, branchComp) = PowerMechanismReader.ReadWithCompleteness(typeof(ModGuardedReceiverPower), "eng");
@@ -295,11 +337,11 @@ public sealed class MechanismCompatibilityTests
         Assert.Contains("LoseBlockInternal(9)", approxPart, StringComparison.Ordinal);
         Assert.DoesNotContain("[approx] owner.LoseBlockInternal(", approxPart, StringComparison.Ordinal);
 
-        // Input collection mutation (e.g. PrayerWheel.TryModifyRewards calling rewards.Add) is surfaced in compat mode.
-        var (wheelText, wheelComp) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<PrayerWheel>(), "eng");
-        Assert.Equal(MechanismCompleteness.Partial, wheelComp);
-        Assert.NotNull(wheelText);
-        Assert.Contains("rewards.Add", wheelText!, StringComparison.Ordinal);
+        // Input collection mutation (e.g. PaelsWing.TryModifyCardRewardAlternatives calling alternatives.Add) is surfaced in compat mode.
+        var (wingText, wingComp) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<PaelsWing>(), "eng");
+        Assert.Equal(MechanismCompleteness.Partial, wingComp);
+        Assert.NotNull(wingText);
+        Assert.Contains("alternatives.Add", wingText!, StringComparison.Ordinal);
     }
 
     [Fact]
