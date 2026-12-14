@@ -195,9 +195,7 @@ def _comparable(value: JsonValue) -> JsonValue:
     ancient_events = {
         ref
         for ref, entry in objects.items()
-        if isinstance(entry, dict)
-        and entry.get("kind") == "event"
-        and entry.get("ancient") is True
+        if isinstance(entry, dict) and entry.get("kind") == "event" and entry.get("ancient") is True
     }
     if not unseeded_numbers and not ancient_events:
         return value

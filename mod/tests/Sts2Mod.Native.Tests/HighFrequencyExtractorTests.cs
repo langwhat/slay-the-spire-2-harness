@@ -17,6 +17,7 @@ using Xunit;
 namespace Sts2Mod.Native.Tests
 {
 
+[Collection(HarmonyPatchCollection.Name)]
 public sealed class HighFrequencyExtractorTests
 {
     private const BindingFlags NonPublicInstance = BindingFlags.Instance | BindingFlags.NonPublic;

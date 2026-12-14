@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+git diff --cached --check
+
+STAGED="$(git -c core.quotePath=false diff --cached --name-only)"
+if [ -z "$STAGED" ]; then
+    exit 0
+fi
+
+UNSTAGED="$(git -c core.quotePath=false diff --name-only)"
+if [ -n "$UNSTAGED" ]; then
+    echo "Warning: unstaged changes exist in tracked files; pre-commit validates the working tree, not the index alone." >&2
+fi
+
+if printf '%s\n' "$STAGED" | grep -qE '^(src/|tests/|scripts/|pyproject\.toml$|uv\.lock$)'; then
+    ./scripts/check
+fi
+
+if printf '%s\n' "$STAGED" | grep -qE '^mod/'; then
+    ./scripts/check-mod
+fi

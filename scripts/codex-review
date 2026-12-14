@@ -1,0 +1,79 @@
+#!/bin/sh
+set -eu
+
+# Read-only Codex CLI wrapper for code review, native C# fact-checking, and spec audits.
+# Usage: ./scripts/codex-review [-m MODEL] [-e EFFORT] [-C DIR] [-o REPORT.md] < prompt.txt
+
+MODEL="${CODEX_REVIEW_MODEL:-gpt-6.3-astra}"
+EFFORT="${CODEX_REVIEW_EFFORT:-high}"
+WORKDIR="$(pwd)"
+REPORT=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -m|--model)
+            [ $# -ge 2 ] || { echo "Missing argument for $1" >&2; exit 2; }
+            MODEL="$2"
+            shift 2
+            ;;
+        -e|--effort)
+            [ $# -ge 2 ] || { echo "Missing argument for $1" >&2; exit 2; }
+            EFFORT="$2"
+            shift 2
+            ;;
+        -C|--cd)
+            [ $# -ge 2 ] || { echo "Missing argument for $1" >&2; exit 2; }
+            WORKDIR="$2"
+            shift 2
+            ;;
+        -o|--output)
+            [ $# -ge 2 ] || { echo "Missing argument for $1" >&2; exit 2; }
+            REPORT="$2"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [-m MODEL] [-e EFFORT] [-C DIR] [-o REPORT.md] < prompt.txt"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+CODEX_BIN="${CODEX_BIN:-}"
+if [ -z "$CODEX_BIN" ]; then
+    if command -v codex >/dev/null 2>&1; then
+        CODEX_BIN="$(command -v codex)"
+    elif [ -x "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex" ]; then
+        CODEX_BIN="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    else
+        echo "codex CLI not found in PATH or ChatGPT.app bundle." >&2
+        exit 1
+    fi
+fi
+
+if [ -n "$REPORT" ]; then
+    mkdir -p "$(dirname "$REPORT")"
+    exec "$CODEX_BIN" exec \
+        -m "$MODEL" \
+        -c "model_reasoning_effort=\"$EFFORT\"" \
+        -c 'notify=[]' \
+        --sandbox read-only \
+        --ephemeral \
+        --skip-git-repo-check \
+        -C "$WORKDIR" \
+        -o "$REPORT" \
+        -
+else
+    exec "$CODEX_BIN" exec \
+        -m "$MODEL" \
+        -c "model_reasoning_effort=\"$EFFORT\"" \
+        -c 'notify=[]' \
+        --sandbox read-only \
+        --ephemeral \
+        --skip-git-repo-check \
+        -C "$WORKDIR" \
+        -
+fi

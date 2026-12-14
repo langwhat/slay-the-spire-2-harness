@@ -34,6 +34,7 @@ using Xunit;
 
 namespace Sts2Mod.Native.Tests;
 
+[Collection(HarmonyPatchCollection.Name)]
 public sealed class TrackAFixesTests
 {
     private const BindingFlags Hidden = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;

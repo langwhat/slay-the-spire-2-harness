@@ -1,6 +1,49 @@
 #!/bin/sh
 set -eu
 
+FILTER=""
+MODE="all"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --filter)
+            [ $# -ge 2 ] || { echo "Missing argument for $1" >&2; exit 2; }
+            FILTER="$2"
+            shift 2
+            ;;
+        --offline-only)
+            MODE="offline"
+            shift
+            ;;
+        --native-only)
+            MODE="native"
+            shift
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--filter EXPR] [--offline-only | --native-only]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if grep -rnI \
+    --exclude-dir=bin \
+    --exclude-dir=obj \
+    --exclude-dir=TestResults \
+    "STS2_MECHANISM_COMPAT" mod/src/ mod/tests/ >/dev/null 2>&1; then
+    echo "Strict-mode toggle STS2_MECHANISM_COMPAT is retired and must not be reintroduced." >&2
+    grep -rnI \
+        --exclude-dir=bin \
+        --exclude-dir=obj \
+        --exclude-dir=TestResults \
+        "STS2_MECHANISM_COMPAT" mod/src/ mod/tests/ >&2
+    exit 1
+fi
+
 if command -v dotnet >/dev/null 2>&1; then
     DOTNET=dotnet
 elif [ -x "${HOME}/.local/share/dotnet/dotnet" ]; then
@@ -10,7 +53,34 @@ else
     exit 1
 fi
 
-"$DOTNET" test mod/Sts2Mod.Offline.sln -c Release --nologo
+if [ "$MODE" != "native" ]; then
+    if [ -n "$FILTER" ]; then
+        "$DOTNET" test mod/Sts2Mod.Offline.sln -c Release --nologo --filter "$FILTER"
+    else
+        "$DOTNET" test mod/Sts2Mod.Offline.sln -c Release --nologo
+    fi
+fi
+
+if [ "$MODE" = "offline" ]; then
+    exit 0
+fi
+
+# Ensure any native test file constructing Harmony patches runs in the serialized HarmonyPatch collection.
+HARMONY_ERRORS=0
+HARMONY_TMP="$(mktemp)"
+trap 'rm -f "$HARMONY_TMP"' EXIT
+find mod/tests/Sts2Mod.Native.Tests -type f -name '*.cs' -not -path '*/bin/*' -not -path '*/obj/*' >"$HARMONY_TMP"
+while IFS= read -r harmony_file; do
+    if grep -Eq 'new[[:space:]]+(global::)?(HarmonyLib\.)?Harmony([^A-Za-z0-9_]|$)|Harmony\.CreateAndPatchAll([^A-Za-z0-9_]|$)' "$harmony_file"; then
+        if ! grep -q "HarmonyPatchCollection.Name" "$harmony_file"; then
+            echo "Missing [Collection(HarmonyPatchCollection.Name)] in Harmony-patching test file: $harmony_file" >&2
+            HARMONY_ERRORS=1
+        fi
+    fi
+done <"$HARMONY_TMP"
+if [ "$HARMONY_ERRORS" -ne 0 ]; then
+    exit 1
+fi
 
 GAME_DIR="${STS2_GAME_DIR:-}"
 if [ -n "$GAME_DIR" ]; then
@@ -32,9 +102,13 @@ else
 fi
 
 if [ -n "$GAME_DIR" ]; then
-    "$DOTNET" build mod/src/Sts2Mod/Sts2Mod.csproj -c Release --nologo "-p:GameDir=$GAME_DIR"
-    "$DOTNET" build mod/tools/NativeTemplate/Mod/NativeTemplate.csproj -c Release --nologo "-p:GameDir=$GAME_DIR"
-    "$DOTNET" test mod/tests/Sts2Mod.Native.Tests/Sts2Mod.Native.Tests.csproj -c Release --nologo "-p:GameDir=$GAME_DIR"
+    if [ -z "$FILTER" ]; then
+        "$DOTNET" build mod/src/Sts2Mod/Sts2Mod.csproj -c Release --nologo "-p:GameDir=$GAME_DIR"
+        "$DOTNET" build mod/tools/NativeTemplate/Mod/NativeTemplate.csproj -c Release --nologo "-p:GameDir=$GAME_DIR"
+        "$DOTNET" test mod/tests/Sts2Mod.Native.Tests/Sts2Mod.Native.Tests.csproj -c Release --nologo "-p:GameDir=$GAME_DIR"
+    else
+        "$DOTNET" test mod/tests/Sts2Mod.Native.Tests/Sts2Mod.Native.Tests.csproj -c Release --nologo "-p:GameDir=$GAME_DIR" --filter "$FILTER"
+    fi
 else
     echo "Skipped game-assembly Mod builds (sts2.dll not found; set STS2_GAME_DIR to verify)."
 fi

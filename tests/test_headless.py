@@ -859,9 +859,7 @@ def test_resolve_native_game_layout_windows_linux_and_unsupported(tmp_path: Path
     win_exe.write_bytes(b"exe")
     (win_dir / "SlayTheSpire2.pck").write_bytes(b"pack")
     (win_dir / "release_info.json").write_text('{"version":"0.114.0"}', encoding="utf-8")
-    win_layout_x64 = resolve_native_game_layout(
-        win_exe, target_platform="win32", machine="AMD64"
-    )
+    win_layout_x64 = resolve_native_game_layout(win_exe, target_platform="win32", machine="AMD64")
     assert win_layout_x64.platform is HeadlessPlatform.WINDOWS
     assert win_layout_x64.resources == win_dir.resolve()
     assert win_layout_x64.pack == (win_dir / "SlayTheSpire2.pck").resolve()
@@ -869,9 +867,7 @@ def test_resolve_native_game_layout_windows_linux_and_unsupported(tmp_path: Path
     assert win_layout_x64.release_info == (win_dir / "release_info.json").resolve()
     assert win_layout_x64.mod_directory == (win_dir / "mods/sts2agent").resolve()
 
-    win_layout_arm64 = resolve_native_game_layout(
-        win_exe, target_platform="win32", machine="ARM64"
-    )
+    win_layout_arm64 = resolve_native_game_layout(win_exe, target_platform="win32", machine="ARM64")
     assert win_layout_arm64.assembly == (win_dir / "data_sts2_windows_arm64/sts2.dll").resolve()
 
     not_exe = win_dir / "SlayTheSpire2.bat"
@@ -1097,9 +1093,7 @@ def test_restore_profile_snapshot_sanitizes_settings_mods_and_preserves_language
         '{"id":"sts2petbridge"}', encoding="utf-8"
     )
     (mods_dir / "MintySpire2").mkdir(parents=True)
-    (mods_dir / "MintySpire2/MintySpire2.json").write_text(
-        '{"id":"MintySpire2"}', encoding="utf-8"
-    )
+    (mods_dir / "MintySpire2/MintySpire2.json").write_text('{"id":"MintySpire2"}', encoding="utf-8")
 
     snapshot = tmp_path / "snapshot"
     snapshot_profile_files(

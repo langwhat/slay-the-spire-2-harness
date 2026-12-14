@@ -1,0 +1,171 @@
+#!/bin/sh
+set -eu
+
+# Inspect reflected members (fields, properties, methods, enum values) of a type in sts2.dll, 0Harmony.dll, or Sts2Mod.
+# Usage: ./scripts/inspect-native-type <TypeNameSubstring> [sts2|0Harmony|Sts2Mod]
+
+if [ $# -ge 1 ] && { [ "$1" = "-h" ] || [ "$1" = "--help" ]; }; then
+    echo "Usage: $0 <TypeNameSubstring> [sts2|0Harmony|Sts2Mod]"
+    exit 0
+fi
+
+if [ $# -lt 1 ]; then
+    echo "Usage: $0 <TypeNameSubstring> [sts2|0Harmony|Sts2Mod]" >&2
+    exit 2
+fi
+
+QUERY="$1"
+ASM_NAME="${2:-sts2}"
+REPO_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+
+if command -v dotnet >/dev/null 2>&1; then
+    DOTNET=dotnet
+elif [ -x "${HOME}/.local/share/dotnet/dotnet" ]; then
+    DOTNET="${HOME}/.local/share/dotnet/dotnet"
+else
+    echo "dotnet SDK 9.0+ is required." >&2
+    exit 1
+fi
+
+GAME_DIR="${STS2_GAME_DIR:-}"
+if [ -z "$GAME_DIR" ]; then
+    for candidate in \
+        "$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app/Contents/Resources/data_sts2_macos_arm64" \
+        "$HOME/Library/Application Support/Steam/steamapps/common/Slay the Spire 2/SlayTheSpire2.app/Contents/Resources/data_sts2_macos_x86_64" \
+        "$HOME/.local/share/Steam/steamapps/common/Slay the Spire 2/data_sts2_linux_x86_64"
+    do
+        if [ -f "$candidate/sts2.dll" ]; then
+            GAME_DIR="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$GAME_DIR" ] || [ ! -f "$GAME_DIR/sts2.dll" ]; then
+    echo "sts2.dll not found; set STS2_GAME_DIR." >&2
+    exit 1
+fi
+
+BASE_TMP="${TMPDIR:-/tmp}"
+CACHE_DIR="${BASE_TMP%/}/sts2-native-inspector-v2-$(id -u)"
+DLL_OUT="$CACHE_DIR/bin/Release/net9.0/InspectNativeType.dll"
+
+if [ ! -f "$DLL_OUT" ]; then
+    STAGE_DIR="$(mktemp -d "${BASE_TMP%/}/sts2-native-inspector-stage.XXXXXX")"
+    trap 'rm -rf "$STAGE_DIR"' EXIT
+    cat > "$STAGE_DIR/InspectNativeType.csproj" <<'EOF'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+EOF
+    cat > "$STAGE_DIR/Program.cs" <<'EOF'
+using System.Reflection;
+using System.Runtime.Loader;
+
+if (args.Length < 3)
+{
+    Console.Error.WriteLine("Usage: InspectNativeType <gameDir> <asmPath> <query>");
+    return 2;
+}
+
+string gameDir = Path.GetFullPath(args[0]);
+string fullAsmPath = Path.GetFullPath(args[1]);
+string asmDir = Path.GetDirectoryName(fullAsmPath) ?? gameDir;
+string query = args[2];
+
+var alc = new AssemblyLoadContext("inspect", isCollectible: true);
+alc.Resolving += (_, name) =>
+{
+    string asmCandidate = Path.Combine(asmDir, name.Name + ".dll");
+    if (File.Exists(asmCandidate))
+    {
+        return alc.LoadFromAssemblyPath(asmCandidate);
+    }
+    string gameCandidate = Path.Combine(gameDir, name.Name + ".dll");
+    return File.Exists(gameCandidate) ? alc.LoadFromAssemblyPath(gameCandidate) : null;
+};
+
+Assembly asm = alc.LoadFromAssemblyPath(fullAsmPath);
+Type[] types;
+try
+{
+    types = asm.GetTypes();
+}
+catch (ReflectionTypeLoadException ex)
+{
+    types = ex.Types.Where(t => t is not null).Cast<Type>().ToArray();
+}
+
+var matches = types
+    .Where(t => (t.FullName ?? t.Name).Contains(query, StringComparison.OrdinalIgnoreCase))
+    .OrderBy(t => t.FullName, StringComparer.Ordinal)
+    .ToArray();
+
+if (matches.Length == 0)
+{
+    Console.WriteLine($"No types matching '{query}' in {Path.GetFileName(fullAsmPath)}.");
+    return 1;
+}
+
+const BindingFlags Flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly;
+foreach (Type t in matches.Take(10))
+{
+    Console.WriteLine($"=== {t.FullName} (base: {t.BaseType?.FullName ?? "none"}) ===");
+    if (t.IsEnum)
+    {
+        Console.WriteLine("  Enum values: " + string.Join(", ", Enum.GetNames(t)));
+        continue;
+    }
+    foreach (FieldInfo f in t.GetFields(Flags))
+    {
+        Console.WriteLine($"  field    {(f.IsStatic ? "static " : "")}{f.FieldType.Name} {f.Name}");
+    }
+    foreach (PropertyInfo p in t.GetProperties(Flags))
+    {
+        Console.WriteLine($"  prop     {p.PropertyType.Name} {p.Name}");
+    }
+    foreach (ConstructorInfo c in t.GetConstructors(Flags))
+    {
+        string ps = string.Join(", ", c.GetParameters().Select(p => $"{p.ParameterType.Name} {p.Name}"));
+        Console.WriteLine($"  ctor     ({ps})");
+    }
+    foreach (MethodInfo m in t.GetMethods(Flags).Where(m => !m.IsSpecialName))
+    {
+        string ps = string.Join(", ", m.GetParameters().Select(p => $"{p.ParameterType.Name} {p.Name}"));
+        Console.WriteLine($"  method   {(m.IsStatic ? "static " : "")}{m.ReturnType.Name} {m.Name}({ps})");
+    }
+}
+if (matches.Length > 10)
+{
+    Console.WriteLine($"... ({matches.Length - 10} more matching types omitted)");
+}
+return 0;
+EOF
+    "$DOTNET" build "$STAGE_DIR/InspectNativeType.csproj" -c Release --nologo -v quiet >/dev/null
+    if [ -e "$CACHE_DIR" ] || ! mv "$STAGE_DIR" "$CACHE_DIR" 2>/dev/null; then
+        # Another concurrent caller populated CACHE_DIR first; clean up our staging dir.
+        rm -rf "$STAGE_DIR"
+    fi
+    trap - EXIT
+fi
+
+case "$ASM_NAME" in
+    Sts2Mod)
+        ASM_PATH="$REPO_ROOT/mod/src/Sts2Mod/bin/Release/net9.0/sts2agent.dll"
+        ;;
+    *)
+        ASM_PATH="$GAME_DIR/${ASM_NAME}.dll"
+        ;;
+esac
+
+if [ ! -f "$ASM_PATH" ]; then
+    echo "Assembly not found: $ASM_PATH" >&2
+    exit 1
+fi
+
+exec "$DOTNET" "$DLL_OUT" "$GAME_DIR" "$ASM_PATH" "$QUERY"

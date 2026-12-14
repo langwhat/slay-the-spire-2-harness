@@ -23,6 +23,28 @@ Run the offline unit tests and, when local game assemblies are available, compil
 ./scripts/check-mod
 ```
 
+Pass `--filter <Expr>` for targeted test iteration (e.g., `./scripts/check-mod --native-only --filter FakeMerchant`), or `--offline-only` to skip native game builds.
+
+To inspect reflected fields, properties, methods, or enum members of a type in `sts2.dll`, `0Harmony.dll`, or `Sts2Mod`, run:
+
+```sh
+./scripts/inspect-native-type <TypeNameSubstring> [sts2|0Harmony|Sts2Mod]
+```
+
+## Observation & Mechanism Navigation Map
+
+Key files under `mod/src/Sts2Mod/Observation/`:
+
+- `GameObserver.cs`: Top-level frame observation assembly (`CaptureRun`, `AddInventory`, screen routing; gates `MapObserver` `unknown_event_pool` to `RunScreen.Map`).
+- `MapObserver.cs`: Map graph, reachable nodes, `normal_combats_this_act`, `weak_encounters_in_act`, and cached/read-only `unknown_event_pool` eligibility (`ObserveUnknownEventPoolCached`, `CaptureUnknownEventPool`, `IsProvenReadOnlyModifyNextEventMethod`).
+- `NativeRuleText.cs`: Core IL rule decompilation, state-machine / hidden-move verification (`VerifyMoveLiteralInStateMethod`, `HasDerivedStateMachineOverride`), and `[approx]` redaction.
+- `NativeRuleBody.cs` / `NativeRuleGuards.cs` / `NativeRuleCombatOperands.cs`: Method body lowering, branch guard formatting, and combat operand resolution.
+- `NativeRuleMacroHooks.cs` / `NativeRuleAdvancedPowers.cs` / `NativeRuleChoicePowers.cs` / `NativeRuleGeneratedCards.cs`: Specialized hook/power/choice/card-generation extractors.
+- `EventMechanismReader.cs`: Event option IL extraction and `FakeMerchant` combat/reward/closed-inventory verification.
+- `MechanismCompatibility.cs` / `NativeRuleCompatibility.cs`: Always-on compatibility fallback (`[approx]` / `completeness="partial"`), third-party Mod declarations, pure-presentation proofs (`IsProvenPurePresentation`), and external Harmony patch detection.
+- `EnemyMechanismReader.cs` / `EncounterMechanismReader.cs` / `PowerMechanismReader.cs` / `RelicMechanismReader.cs` / `ItemMechanismReader.cs` / `ModifierMechanismReader.cs`: Per-model mechanism readers and memoization caches.
+- `EndTurnPreviewReader.cs`: Deterministic end-of-turn preview simulation and external Harmony patch certainty downgrade.
+
 `mod/Directory.Build.props` resolves `$(GameDir)` from `STS2_GAME_DIR` or standard Steam installation directories on macOS, Linux, and Windows.
 
 For isolated headless runs, install the built Mod in a frozen game bundle and use

@@ -1,5 +1,22 @@
 #!/bin/sh
 set -eu
+
+if grep -rnI \
+    --exclude-dir=bin \
+    --exclude-dir=obj \
+    --exclude-dir=TestResults \
+    --exclude-dir=__pycache__ \
+    "STS2_MECHANISM_COMPAT" src/ tests/ mod/src/ mod/tests/ >/dev/null 2>&1; then
+    echo "Strict-mode toggle STS2_MECHANISM_COMPAT is retired and must not be reintroduced." >&2
+    grep -rnI \
+        --exclude-dir=bin \
+        --exclude-dir=obj \
+        --exclude-dir=TestResults \
+        --exclude-dir=__pycache__ \
+        "STS2_MECHANISM_COMPAT" src/ tests/ mod/src/ mod/tests/ >&2
+    exit 1
+fi
+
 uv run ruff check .
 uv run ruff format --check .
 uv run pyright
