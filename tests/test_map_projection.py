@@ -344,6 +344,7 @@ def test_branch_summaries_dag_dp_handles_diamonds_no_elite_and_rest_before_elite
     assert projected["next"] == ["s2", "s3", "s4"]
     assert projected["branch_summaries"] == {
         "s2": {
+            "monsters": [1, 2],
             "elites": [0, 1],
             "rests": [1, 2],
             "shops": [0, 1],
@@ -352,6 +353,7 @@ def test_branch_summaries_dag_dp_handles_diamonds_no_elite_and_rest_before_elite
             "pre_boss_rest_only": False,
         },
         "s3": {
+            "monsters": [1, 1],
             "elites": [0, 1],
             "rests": [1, 2],
             "shops": [0, 0],
@@ -360,6 +362,7 @@ def test_branch_summaries_dag_dp_handles_diamonds_no_elite_and_rest_before_elite
             "pre_boss_rest_only": False,
         },
         "s4": {
+            "monsters": [0, 0],
             "elites": [0, 0],
             "rests": [2, 2],
             "shops": [1, 1],
@@ -421,6 +424,7 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
     without_plan = json.loads(project_map(public_map, progress, None).to_json())
     assert without_plan["branch_summaries"] == {
         "s1": {
+            "monsters": [0, 0],
             "elites": [2, 2],
             "rests": [1, 1],
             "shops": [0, 0],
@@ -437,6 +441,7 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
     assert flying_view["next"] == ["map:2:0"]
     assert flying_view["branch_summaries"] == {
         "map:2:0": {
+            "monsters": [0, 0],
             "elites": [1, 1],
             "rests": [1, 1],
             "shops": [0, 0],
@@ -467,6 +472,7 @@ def test_branch_summaries_emission_rules_and_special_mid_stretch_entry() -> None
     rendered_map = json.loads(context.model_input()[-1].text)["observation"]["map"]
     assert rendered_map["branch_summaries"] == {
         "s1": {
+            "monsters": [0, 0],
             "elites": [0, 0],
             "rests": [0, 0],
             "shops": [1, 1],
@@ -616,3 +622,105 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         )
         == "Route to unknown room for 战争史官雷皮 and 脑蛭"
     )
+
+
+def test_normal_combats_and_weak_combats_left_projection_and_run_context() -> None:
+    from test_mod_client import RUN
+
+    from sts2_harness.client.models import RunState
+    from sts2_harness.context import RunActInput
+
+    base_map = PublicMap.model_validate_json(
+        '{"bosses":[],"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"monster","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    progress = Progress(acts=3, act=1, floor=0, position="map:0:0", room_type="ancient")
+
+    # Absent when native counts are omitted, and partial omission behaves independently.
+    unknown_view = json.loads(project_map(base_map, progress, None).to_json())
+    assert "normal_combats_this_act" not in unknown_view
+    assert "weak_combats_left" not in unknown_view
+
+    only_normal = base_map.model_copy(
+        update={"normal_combats_this_act": 2, "weak_encounters_in_act": None}
+    )
+    only_normal_view = json.loads(project_map(only_normal, progress, None).to_json())
+    assert only_normal_view["normal_combats_this_act"] == 2
+    assert "weak_combats_left" not in only_normal_view
+
+    only_weak = base_map.model_copy(
+        update={"normal_combats_this_act": None, "weak_encounters_in_act": 3}
+    )
+    only_weak_view = json.loads(project_map(only_weak, progress, None).to_json())
+    assert "normal_combats_this_act" not in only_weak_view
+    assert "weak_combats_left" not in only_weak_view
+
+    # Flying mid-stretch entry skips earlier Monster nodes, and merging keeps [min, max] monsters.
+    monster_stretch = PublicMap.model_validate_json(
+        '{"bosses":[],"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"monster","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"restsite","children":["map:3:0"]},'
+        '{"position":"map:3:0","room_type":"monster","children":["map:4:0"]},'
+        '{"position":"map:4:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    full_stretch_view = json.loads(project_map(monster_stretch, progress, None).to_json())
+    assert full_stretch_view["branch_summaries"]["s1"]["monsters"] == [2, 2]
+
+    flying_skip = monster_stretch.model_copy(update={"legal_destinations": ("map:2:0",)})
+    flying_skip_view = json.loads(project_map(flying_skip, progress, None).to_json())
+    assert flying_skip_view["branch_summaries"]["map:2:0"]["monsters"] == [1, 1]
+
+    merged_entry = monster_stretch.model_copy(update={"legal_destinations": ("map:1:0", "map:2:0")})
+    merged_progress = Progress(acts=3, act=1, floor=1, position="map:0:0", room_type="ancient")
+    merged_view = json.loads(project_map(merged_entry, merged_progress, None).to_json())
+    assert merged_view["branch_summaries"]["s1"]["monsters"] == [2, 2]
+    assert merged_view["branch_summaries"]["map:2:0"]["monsters"] == [1, 1]
+
+    # Act 1 start (0/3 -> 3 left), partial (2/3 -> 1 left), and exhausted past pool (5/3 -> 0 left).
+    for normal_count, weak_total, expected_left in (
+        (0, 3, 3),
+        (2, 3, 1),
+        (5, 3, 0),
+        (0, 2, 2),
+        (2, 2, 0),
+    ):
+        updated = base_map.model_copy(
+            update={
+                "normal_combats_this_act": normal_count,
+                "weak_encounters_in_act": weak_total,
+            }
+        )
+        view = json.loads(project_map(updated, progress, None).to_json())
+        assert view["normal_combats_this_act"] == normal_count
+        assert view["weak_combats_left"] == expected_left
+
+    # End-to-end Run Context preserves 0 values and keeps Deck progress untouched.
+    exhausted_map = base_map.model_copy(
+        update={"normal_combats_this_act": 3, "weak_encounters_in_act": 3}
+    )
+    obs = Observation.model_validate_json(RUN)
+    assert isinstance(obs.state, RunState)
+    obs = obs.model_copy(
+        update={
+            "map": exhausted_map,
+            "state": obs.state.model_copy(update={"progress": progress}),
+        }
+    )
+    run_context = Context(DecisionOwner.RUN)
+    run_context.append_task(RunActInput(), obs)
+    rendered_run = json.loads(run_context.model_input()[-1].text)["observation"]
+    assert rendered_run["map"]["normal_combats_this_act"] == 3
+    assert rendered_run["map"]["weak_combats_left"] == 0
+    assert rendered_run["map"]["branch_summaries"]["s1"]["monsters"] == [1, 1]
+
+    deck_context = Context(DecisionOwner.RUN, focused_deck=True)
+    deck_context.append_task(RunActInput(), obs)
+    rendered_deck = json.loads(deck_context.model_input()[-1].text)["observation"]
+    assert "map" not in rendered_deck
+    assert "normal_combats_this_act" not in rendered_deck["progress"]
+    assert "weak_combats_left" not in rendered_deck["progress"]

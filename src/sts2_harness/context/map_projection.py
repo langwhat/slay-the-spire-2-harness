@@ -29,6 +29,7 @@ class ReachableSummary(SemanticValue):
 
 
 class BranchSummary(SemanticValue):
+    monsters: tuple[int, int]
     elites: tuple[int, int]
     rests: tuple[int, int]
     shops: tuple[int, int]
@@ -40,6 +41,8 @@ class BranchSummary(SemanticValue):
 class MapView(SemanticValue):
     boss: tuple[native.NamedDefinition, ...]
     elite_pool: tuple[native.NamedDefinition, ...] | MISSING = MISSING
+    normal_combats_this_act: int | MISSING = MISSING
+    weak_combats_left: int | MISSING = MISSING
     at: MapPosition | None
     next: tuple[str, ...] | None
     branch_summaries: dict[str, BranchSummary] | MISSING = MISSING
@@ -318,6 +321,7 @@ def planned_route(
 
 @dataclass(frozen=True, slots=True)
 class _BranchDp:
+    monsters: tuple[int, int]
     elites: tuple[int, int]
     rests: tuple[int, int]
     shops: tuple[int, int]
@@ -356,12 +360,14 @@ def _branch_summaries(
     stats: dict[str, _BranchDp] = {}
     for pos in reversed(order):
         room = MapRoom(nodes[pos].room_type)
+        monster = 1 if room is MapRoom.MONSTER else 0
         elite = 1 if room is MapRoom.ELITE else 0
         rest = 1 if room is MapRoom.REST else 0
         shop = 1 if room is MapRoom.SHOP else 0
         children = nodes[pos].children
         if not children:
             stats[pos] = _BranchDp(
+                monsters=(monster, monster),
                 elites=(elite, elite),
                 rests=(rest, rest),
                 shops=(shop, shop),
@@ -371,6 +377,10 @@ def _branch_summaries(
             )
             continue
         child_stats = [stats[child] for child in children]
+        monsters = (
+            monster + min(item.monsters[0] for item in child_stats),
+            monster + max(item.monsters[1] for item in child_stats),
+        )
         elites = (
             elite + min(item.elites[0] for item in child_stats),
             elite + max(item.elites[1] for item in child_stats),
@@ -401,6 +411,7 @@ def _branch_summaries(
             item.has_non_pre_boss_rest for item in child_stats
         )
         stats[pos] = _BranchDp(
+            monsters=monsters,
             elites=elites,
             rests=rests,
             shops=shops,
@@ -420,6 +431,10 @@ def _branch_summaries(
                 value for value in (existing.next_rest, node_stat.next_rest) if value is not None
             ]
             merged[entry] = _BranchDp(
+                monsters=(
+                    min(existing.monsters[0], node_stat.monsters[0]),
+                    max(existing.monsters[1], node_stat.monsters[1]),
+                ),
                 elites=(
                     min(existing.elites[0], node_stat.elites[0]),
                     max(existing.elites[1], node_stat.elites[1]),
@@ -442,6 +457,7 @@ def _branch_summaries(
             )
     return {
         entry: BranchSummary(
+            monsters=item.monsters,
             elites=item.elites,
             rests=item.rests,
             shops=item.shops,
@@ -540,9 +556,24 @@ def project_map(
         else None
     )
     projected_plan = planned_stretches(graph, position, plan)
+    normal_combats_this_act: int | MISSING = (
+        public_map.normal_combats_this_act
+        if public_map.normal_combats_this_act is not None
+        else MISSING
+    )
+    weak_combats_left: int | MISSING = (
+        max(0, public_map.weak_encounters_in_act - public_map.normal_combats_this_act)
+        if (
+            public_map.normal_combats_this_act is not None
+            and public_map.weak_encounters_in_act is not None
+        )
+        else MISSING
+    )
     return MapView(
         boss=public_map.bosses,
         elite_pool=public_map.elite_pool,
+        normal_combats_this_act=normal_combats_this_act,
+        weak_combats_left=weak_combats_left,
         at=at,
         next=next_entries,
         branch_summaries=_branch_summaries(
