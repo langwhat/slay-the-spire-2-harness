@@ -26,7 +26,6 @@ internal static class EnemyMechanismReader
     private const string UnsetMoveId = "UNSET_MOVE";
     private sealed record Readout(
         string Language,
-        bool CompatEnabled,
         string? Text,
         IReadOnlySet<string> InlinePowerIds,
         IReadOnlyList<Type> HoistedPowers,
@@ -137,16 +136,14 @@ internal static class EnemyMechanismReader
             if (monster.NextMove.StateId == UnsetMoveId)
                 return (null, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
 
-            var compat = MechanismCompatibility.IsEnabled;
             var monsterType = monster.GetType();
             Readout baseReadout;
-            if (compat
-                && MechanismCompatibility.HasInstanceDeclaredMechanism(monsterType)
+            if (MechanismCompatibility.HasInstanceDeclaredMechanism(monsterType)
                 && MechanismCompatibility.TryReadDeclaredMechanism(monsterType, monster, language) is { } liveDeclared)
             {
-                baseReadout = new Readout(language, compat, liveDeclared, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
+                baseReadout = new Readout(language, liveDeclared, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
             }
-            else if (Readouts.TryGetValue(machine, out var cached) && cached.Language == language && cached.CompatEnabled == compat)
+            else if (Readouts.TryGetValue(machine, out var cached) && cached.Language == language)
             {
                 System.Threading.Interlocked.Increment(ref _cachedExtractionCount);
                 System.Threading.Interlocked.Add(ref _cachedExtractionTicks, Stopwatch.GetTimestamp() - started);
@@ -156,35 +153,32 @@ internal static class EnemyMechanismReader
             {
                 System.Threading.Interlocked.Increment(ref _coldExtractionCount);
                 System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
-                baseReadout = new Readout(language, compat, declared, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
+                baseReadout = new Readout(language, declared, EmptyPowers, EmptyHoistedPowers, EmptySummons, MechanismCompleteness.Complete);
                 Readouts.AddOrUpdate(machine, baseReadout);
             }
             else
             {
                 // Unresolved native paths are extractor work items. They stay in the diagnostics log;
                 // completeness tells the consumer when a readout omits or approximates unresolved paths.
-                var (text, gaps, inlinePowerIds, hoistedPowers, summons) = DescribeWithDetails(monster, allowCompatFallback: compat);
+                var (text, gaps, inlinePowerIds, hoistedPowers, summons) = DescribeWithDetails(monster);
                 var completeness = ClassifyCompleteness(text, gaps.Count);
                 if (gaps.Count > 0 && LoggedGaps.TryAdd(monsterId, 0))
                     PushWarning($"[sts2agent] Unresolved native enemy rules for {monsterId}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
 
                 System.Threading.Interlocked.Increment(ref _coldExtractionCount);
                 System.Threading.Interlocked.Add(ref _coldExtractionTicks, Stopwatch.GetTimestamp() - started);
-                baseReadout = new Readout(language, compat, text, inlinePowerIds, hoistedPowers, summons, completeness);
+                baseReadout = new Readout(language, text, inlinePowerIds, hoistedPowers, summons, completeness);
                 Readouts.AddOrUpdate(machine, baseReadout);
             }
 
             var finalText = baseReadout.Text;
             var finalCompleteness = baseReadout.Completeness;
-            if (compat)
+            var methods = CollectEnemyInspectableMethods(monster, machine);
+            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(methods);
+            if (hasPatches)
             {
-                var methods = CollectEnemyInspectableMethods(monster, machine);
-                var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(methods);
-                if (hasPatches)
-                {
-                    finalText = MechanismCompatibility.AppendExternalPatchLines(finalText, patchLines);
-                    finalCompleteness = MechanismCompleteness.Partial;
-                }
+                finalText = MechanismCompatibility.AppendExternalPatchLines(finalText, patchLines);
+                finalCompleteness = MechanismCompleteness.Partial;
             }
 
             return (finalText, baseReadout.InlinePowerIds, baseReadout.HoistedPowers, baseReadout.Summons, finalCompleteness);
@@ -248,12 +242,12 @@ internal static class EnemyMechanismReader
         IReadOnlySet<string> Gaps,
         IReadOnlySet<string> InlinePowerIds,
         IReadOnlyList<Type> HoistedPowers,
-        IReadOnlyList<SummonedMonsterRule> Summons) DescribeWithDetails(MonsterModel monster, bool allowCompatFallback = false)
+        IReadOnlyList<SummonedMonsterRule> Summons) DescribeWithDetails(MonsterModel monster)
     {
         var inlinePowers = new HashSet<string>(StringComparer.Ordinal);
         var hoisted = new HashSet<Type>();
         var summons = new List<SummonedMonsterRule>();
-        var (text, gaps) = Describe(monster, [monster.GetType()], inlinePowers, hoisted, summons, allowCompatFallback);
+        var (text, gaps) = Describe(monster, [monster.GetType()], inlinePowers, hoisted, summons);
         var orderedHoisted = hoisted.OrderBy(MechanismCompatibility.SafeModelId, StringComparer.Ordinal).ToArray();
         return (text, gaps, inlinePowers, orderedHoisted, summons);
     }
@@ -263,8 +257,7 @@ internal static class EnemyMechanismReader
         HashSet<Type> described,
         HashSet<string>? inlinePowers = null,
         HashSet<Type>? hoistedPowers = null,
-        List<SummonedMonsterRule>? summons = null,
-        bool allowCompatFallback = false)
+        List<SummonedMonsterRule>? summons = null)
     {
         if (monster.MoveStateMachine is not { } machine)
             return (null, new HashSet<string>());
@@ -290,15 +283,8 @@ internal static class EnemyMechanismReader
                     _ = text.ReadCondition(condition.Method);
             }
         }
-        if (allowCompatFallback)
-        {
-            var (hookLines, _) = text.ReadHooksCompatible(monster.GetType());
-            lines.AddRange(hookLines);
-        }
-        else
-        {
-            text.ReadHooks(monster.GetType(), lines);
-        }
+        var (hookLines, _) = text.ReadHooksCompatible(monster.GetType());
+        lines.AddRange(hookLines);
         var examined = new HashSet<string>();
         var pending = new Queue<MonsterState>();
         var powerLines = new List<string>();
@@ -325,7 +311,7 @@ internal static class EnemyMechanismReader
                 Delegate? moveHandler = PerformMove?.GetValue(move) as Delegate;
                 if (moveHandler is not null)
                 {
-                    (effects, moveHasGap, killsSelf) = text.ReadMoveWithCompatibility(moveHandler.Method, move, allowCompatFallback);
+                    (effects, moveHasGap, killsSelf) = text.ReadMoveWithCompatibility(moveHandler.Method, move);
                 }
                 else
                 {
@@ -339,7 +325,7 @@ internal static class EnemyMechanismReader
                     moveHasGap = true;
                 }
 
-                if (moveHasGap && (!allowCompatFallback || (effects.Count == 0 && !killsSelf)))
+                if (moveHasGap && effects.Count == 0 && !killsSelf)
                     continue;
 
                 var transition = followUp is null ? "" : $" → {StateLabel(followUp)}";
@@ -461,7 +447,7 @@ internal static class EnemyMechanismReader
             }
             text.ConfigureSummon(copy);
             copy.SetUpForCombat();
-            var (nested, nestedGaps) = Describe(copy, described, inlinePowers, hoistedPowers, summons, allowCompatFallback);
+            var (nested, nestedGaps) = Describe(copy, described, inlinePowers, hoistedPowers, summons);
             gaps.UnionWith(nestedGaps.Select(gap => $"{summon.Name}/{gap}"));
             var summonCompleteness = ClassifyCompleteness(nested, nestedGaps.Count);
             if (summons is not null)

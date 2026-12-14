@@ -475,14 +475,25 @@ internal sealed partial class NativeRuleText
                 || (s.Call.Method.DeclaringType == ownerType && s.Call.Method.Name is "get_IsUsedUp" or "get_IsUsed" or "get_HasTriggered"));
     }
 
+    private static bool IsLoopInductionCounter(Value lhs) => lhs switch
+    {
+        Constant { Data: 0 or 1 } => true,
+        Operation { Operator: "add", Left: Constant { Data: 0 }, Right: Constant { Data: 1 } } => true,
+        Operation { Operator: "conv.i4" or "conv.i8", Left: var inner } => IsLoopInductionCounter(inner),
+        _ => false,
+    };
+
     private bool IsLoopBoundTest(Test test, Loop? loop)
     {
         if (loop is null)
             return false;
+        if (test.Offset >= 0 && test.Offset > loop.End)
+            return false;
         var expr = test.Value;
         while (expr is Operation { Operator: "ceq", Left: var inner, Right: Constant { Data: 0 or null } })
             expr = inner;
-        if (expr is Operation { Operator: "clt" or "blt" or "bge" or "cgt", Right: var rhs }
+        if (expr is Operation { Operator: "clt" or "blt" or "bge" or "cgt", Left: var lhs, Right: var rhs }
+            && IsLoopInductionCounter(lhs)
             && Numeric(rhs) is { } rhsVal && Numeric(loop.Count) is { } loopVal && rhsVal == loopVal)
             return true;
         return false;
@@ -1127,6 +1138,16 @@ internal sealed partial class NativeRuleText
             return false;
 
         if (body.Calls.Any(s => s != helperCalls[0] && !IsPureEnchantCall(relicType, s.Call.Method)))
+            return false;
+
+        // Verify exact object identity: helper(card) -> newCard = result on the true return path.
+        var helperStep = helperCalls[0];
+        if (!ConditionsImply(trueReturns[0].Conditions, helperStep.Conditions)
+            || !ConditionsImply(helperStep.Conditions, trueReturns[0].Conditions))
+            return false;
+        var finalNewCardStore = body.OutStores
+            .LastOrDefault(s => s.Parameter.Name == "newCard" && ConditionsImply(trueReturns[0].Conditions, s.Conditions));
+        if (finalNewCardStore is null || !ReferenceEquals(finalNewCardStore.Assigned, helperStep.Call))
             return false;
 
         var hasOwner = false;

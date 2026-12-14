@@ -179,13 +179,11 @@ internal sealed class NativeRuleBody
         return body;
     }
 
-    private void ReadMethod(MethodBase original, bool assumeCombatInProgress)
+    internal static MethodBase? ResolveExecutionMethod(MethodBase original)
     {
         if (original.ContainsGenericParameters || original.IsGenericMethodDefinition)
-        {
-            Incomplete = true;
-            return;
-        }
+            return null;
+
         var stateMachine = original.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
         if (stateMachine is { IsGenericTypeDefinition: true })
         {
@@ -197,13 +195,20 @@ internal sealed class NativeRuleBody
             if (typeArgs.Length != stateMachine.GetGenericArguments().Length
                 || typeArgs.Any(t => t.ContainsGenericParameters))
             {
-                Incomplete = true;
-                return;
+                return null;
             }
             stateMachine = stateMachine.MakeGenericType(typeArgs);
         }
-        MethodBase? method = stateMachine is null ? original : AccessTools.Method(stateMachine, "MoveNext");
-        if (method?.GetMethodBody() is null)
+
+        var method = stateMachine is null ? original : AccessTools.Method(stateMachine, "MoveNext");
+        return method?.GetMethodBody() is null ? null : method;
+    }
+
+    private void ReadMethod(MethodBase original, bool assumeCombatInProgress)
+    {
+        var stateMachine = original.GetCustomAttribute<AsyncStateMachineAttribute>()?.StateMachineType;
+        var method = ResolveExecutionMethod(original);
+        if (method is null)
         {
             Incomplete = true;
             return;
@@ -1409,11 +1414,11 @@ internal sealed class NativeRuleBody
                 truth = true;
                 return true;
             case Call { Method: { Name: "get_PlayerCombatState" } pcs, Arguments.Length: 0 }
-                when pcs.DeclaringType == typeof(MegaCrit.Sts2.Core.Entities.Players.Player):
+                when assumeCombatInProgress && pcs.DeclaringType == typeof(MegaCrit.Sts2.Core.Entities.Players.Player):
                 truth = true;
                 return true;
             case Call { Method: { Name: "get_AllCards" } allCards, Arguments.Length: 0 }
-                when allCards.DeclaringType == typeof(MegaCrit.Sts2.Core.Entities.Players.PlayerCombatState):
+                when assumeCombatInProgress && allCards.DeclaringType == typeof(MegaCrit.Sts2.Core.Entities.Players.PlayerCombatState):
                 truth = true;
                 return true;
             case Call { Method: { Name: "get_Player" } gp, Arguments.Length: 0,
@@ -1422,7 +1427,7 @@ internal sealed class NativeRuleBody
                 truth = true;
                 return true;
             // The model's own creature is in that combat, and the combat has an encounter.
-            case Call { Method.Name: "get_CombatState" or "get_Encounter" } member when RootedAtSelf(member):
+            case Call { Method.Name: "get_CombatState" or "get_Encounter" } member when assumeCombatInProgress && RootedAtSelf(member):
                 truth = true;
                 return true;
             case Operation { Left: Constant left, Right: Constant right } operation:

@@ -170,41 +170,37 @@ internal static class EventMechanismReader
         var eventId = activeEvent.Id.ToString();
         try
         {
-            var compat = MechanismCompatibility.IsEnabled;
             var eventType = activeEvent.GetType();
-            var optionMethods = compat ? new List<MethodBase>() : null;
+            var optionMethods = new List<MethodBase>();
 
             if (MechanismCompatibility.TryReadDeclaredMechanism(eventType, activeEvent, language) is { } declared)
             {
-                if (publishEnchantment is not null || publishRelic is not null || compat)
+                var enchantments = new HashSet<EnchantmentModel>();
+                var relics = publishRelic is not null ? new HashSet<Type>() : null;
+                foreach (var (_, option) in visibleOptions)
                 {
-                    var enchantments = new HashSet<EnchantmentModel>();
-                    var relics = publishRelic is not null ? new HashSet<Type>() : null;
-                    foreach (var (_, option) in visibleOptions)
+                    if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
+                        continue;
+                    var resolvedMethod = UnwrapOptionMethod(activeEvent, onChosen);
+                    optionMethods.Add(onChosen.Method);
+                    optionMethods.Add(resolvedMethod);
+                    if (publishEnchantment is null && publishRelic is null)
+                        continue;
+                    enchantments.Clear();
+                    relics?.Clear();
+                    var (_, gap) = DescribeOption(activeEvent, option, onChosen, enchantments, relics);
+                    if (gap is not null)
+                        continue;
+                    foreach (var enchantment in enchantments)
+                        publishEnchantment?.Invoke(option, enchantment);
+                    if (relics is not null)
                     {
-                        if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
-                            continue;
-                        var resolvedMethod = UnwrapOptionMethod(activeEvent, onChosen);
-                        optionMethods?.Add(onChosen.Method);
-                        optionMethods?.Add(resolvedMethod);
-                        if (publishEnchantment is null && publishRelic is null)
-                            continue;
-                        enchantments.Clear();
-                        relics?.Clear();
-                        var (_, gap) = DescribeOption(activeEvent, option, onChosen, enchantments, relics);
-                        if (gap is not null)
-                            continue;
-                        foreach (var enchantment in enchantments)
-                            publishEnchantment?.Invoke(option, enchantment);
-                        if (relics is not null)
-                        {
-                            foreach (var relicType in relics)
-                                publishRelic?.Invoke(option, relicType);
-                        }
+                        foreach (var relicType in relics)
+                            publishRelic?.Invoke(option, relicType);
                     }
                 }
 
-                if (compat && optionMethods is { Count: > 0 })
+                if (optionMethods.Count > 0)
                 {
                     var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(optionMethods);
                     if (hasPatches)
@@ -224,6 +220,7 @@ internal static class EventMechanismReader
             var gapCount = 0;
             if (isFakeMerchant)
             {
+                CollectFakeMerchantInspectableMethods(eventType, optionMethods);
                 var (merchantLine, merchantGap) = DescribeFakeMerchant(eventType);
                 if (merchantGap is not null)
                 {
@@ -231,8 +228,12 @@ internal static class EventMechanismReader
                     var gapKey = $"{eventId}:FoulPotionThrown:{merchantGap}";
                     if (LoggedGaps.TryAdd(gapKey, 0))
                         PushWarning($"[sts2agent] Unresolved native event rule for {gapKey}");
-                    if (compat && merchantLine is not null)
-                        lines.Add(merchantLine);
+                    if (merchantLine is not null)
+                    {
+                        lines.Add(merchantLine.StartsWith("[approx] ", StringComparison.Ordinal)
+                            ? merchantLine
+                            : $"[approx] {merchantLine}");
+                    }
                 }
                 else if (merchantLine is not null)
                 {
@@ -249,8 +250,8 @@ internal static class EventMechanismReader
                     if (option.IsProceed || OptionChosen?.GetValue(option) is not Delegate onChosen)
                         continue;
                     var resolvedMethod = UnwrapOptionMethod(activeEvent, onChosen);
-                    optionMethods?.Add(onChosen.Method);
-                    optionMethods?.Add(resolvedMethod);
+                    optionMethods.Add(onChosen.Method);
+                    optionMethods.Add(resolvedMethod);
                     if (activeEvent is AncientEventModel && option.Relic is not null && IsSimpleAncientRelicPick(onChosen.Method))
                         continue;
 
@@ -263,7 +264,7 @@ internal static class EventMechanismReader
                         var gapKey = $"{eventId}:{resolvedMethod.Name}:{gap}";
                         if (LoggedGaps.TryAdd(gapKey, 0))
                             PushWarning($"[sts2agent] Unresolved native event option rule for {gapKey}");
-                        if (compat && MechanismCompatibility.DescribeFallbackMethod(resolvedMethod, new NativeRuleText()) is { } fallback)
+                        if (MechanismCompatibility.DescribeFallbackMethod(resolvedMethod, new NativeRuleText()) is { } fallback)
                             lines.Add($"Option [{title}]: [approx] {fallback}");
                         continue;
                     }
@@ -281,7 +282,7 @@ internal static class EventMechanismReader
                 }
             }
 
-            if (compat && optionMethods is { Count: > 0 })
+            if (optionMethods.Count > 0)
             {
                 var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(optionMethods);
                 if (hasPatches)
@@ -353,6 +354,28 @@ internal static class EventMechanismReader
         Unresolved,
     }
 
+    private static void CollectFakeMerchantInspectableMethods(Type eventType, List<MethodBase> destination)
+    {
+        var foulPotionMethods = eventType.GetMethods(DeclaredInstance)
+            .Where(m => m.Name == "FoulPotionThrown"
+                && m.ReturnType == typeof(Task)
+                && m.GetParameters() is [{ ParameterType: var pt }]
+                && typeof(PotionModel).IsAssignableFrom(pt));
+        foreach (var method in foulPotionMethods)
+        {
+            destination.Add(method);
+            var potionType = method.GetParameters()[0].ParameterType;
+            foreach (var targetMethod in potionType
+                .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
+                .Where(m => m.Name == "GetFoulPotionMerchantTarget"
+                    && m.GetParameters() is [{ ParameterType: var rt }]
+                    && typeof(AbstractRoom).IsAssignableFrom(rt)))
+            {
+                destination.Add(targetMethod);
+            }
+        }
+    }
+
     internal static (string? Text, string? Gap) DescribeFakeMerchant(Type eventType)
     {
         var foulPotionMethods = eventType.GetMethods(DeclaredInstance)
@@ -404,49 +427,158 @@ internal static class EventMechanismReader
             gaps.Add("unresolved-inventory-check");
 
         // Verify exact extra rewards passed into EnterCombatWithoutExitingEvent<T>(extraRewards, ...).
+        // Verify each combat-entry path's exact list instance independently and require every path
+        // to produce the exact same fixed-relic and stocked-relic reward set.
         var rewardListRefs = combatSteps
             .Select(step => step.Call.Arguments.Length > 0 ? step.Call.Arguments[0] : null)
             .ToList();
-        var rewardListCtors = rewardListRefs
-            .Select(v => v is Call { Method: ConstructorInfo { DeclaringType: var lt } ctor }
-                && lt is not null && typeof(ICollection<Reward>).IsAssignableFrom(lt)
-                ? ctor
-                : null)
-            .ToList();
+        var allListCtors = rewardListRefs.Count > 0
+            && rewardListRefs.All(v => v is Call { Method: ConstructorInfo { DeclaringType: var lt } }
+                && lt == typeof(List<Reward>));
 
         var fixedRelicTypes = new List<Type>();
         var rewardsStockedRelics = false;
-        if (rewardListCtors.All(c => c is not null) && rewardListCtors.Distinct().Count() == 1)
+        if (allListCtors)
         {
-            var addSteps = body.Calls
-                .Where(step => step.Call.Method.Name == "Add"
-                    && step.Call.Arguments.Length == 1
-                    && rewardListRefs.Any(r => ReferenceEquals(step.Call.Receiver, r)))
-                .ToList();
+            List<Type>? expectedFixedRelics = null;
+            bool? expectedStockedRelics = null;
+            var pathMismatchOrUnsafe = false;
+            var allVerifiedAddSites = new HashSet<(int Epoch, int Index)>();
 
-            foreach (var addStep in addSteps)
+            for (var idx = 0; idx < combatSteps.Count; idx++)
             {
-                var arg = addStep.Call.Arguments[0];
-                if (TryExtractFixedRelicRewardType(arg, out var fixedRelicType))
+                var combatStep = combatSteps[idx];
+                var listRef = rewardListRefs[idx]!;
+                var listTouches = body.Calls
+                    .Where(step => !combatSteps.Contains(step)
+                        && (ReferenceEquals(step.Call.Receiver, listRef)
+                            || step.Call.Arguments.Any(a => ReferenceEquals(a, listRef))))
+                    .ToList();
+
+                var pathFixedRelics = new List<Type>();
+                var pathStockedRelics = false;
+                var hasUnsafeListMutation = false;
+                var seenAddSites = new HashSet<(int Epoch, int Index)>();
+                foreach (var touch in listTouches)
                 {
-                    var isUnconditionalAdd = returnedTerminals.All(t => t.Visited.Any(v => v.Index == addStep.Index));
-                    if (!isUnconditionalAdd)
+                    if (touch.Index >= combatStep.Index
+                        || touch.Call.Method.Name != "Add"
+                        || touch.Call.Arguments.Length != 1
+                        || !ReferenceEquals(touch.Call.Receiver, listRef))
                     {
-                        gaps.Add("conditional-fixed-relic-reward");
+                        hasUnsafeListMutation = true;
+                        break;
+                    }
+
+                    var siteKey = (touch.Epoch, touch.Index);
+                    if (!seenAddSites.Add(siteKey))
+                        continue;
+
+                    // Verify EVERY execution of this Add site (across all paths) targets a combat-passed reward list
+                    // with uniform semantics (blocks `(cond ? a : b).Add(rug)` where `b` is not passed to combat,
+                    // and `a.Add(cond ? rug : vajra)` where different relics are added at the same site).
+                    var allStepsAtSite = body.Calls
+                        .Where(s => s.Epoch == touch.Epoch && s.Index == touch.Index)
+                        .ToList();
+                    if (!allStepsAtSite.All(s => s.Call.Method.Name == "Add"
+                        && s.Call.Arguments.Length == 1
+                        && rewardListRefs.Any(r => ReferenceEquals(s.Call.Receiver, r))))
+                    {
+                        hasUnsafeListMutation = true;
+                        break;
+                    }
+
+                    if (TryExtractFixedRelicRewardType(touch.Call.Arguments[0], out var fixedRelicType))
+                    {
+                        // Require this Add on listRef to be condition-compatible with combatStep (blocks
+                        // `(flag ? a : b).Add(rug); EnterCombat(flag ? b : a)` where every path passes an empty list).
+                        var matchingTouchesOnList = allStepsAtSite
+                            .Where(s => ReferenceEquals(s.Call.Receiver, listRef)
+                                && !ConditionsContradict(combatStep.Conditions, s.Conditions))
+                            .ToList();
+                        if (matchingTouchesOnList.Count == 0
+                            || !allStepsAtSite.All(s =>
+                                TryExtractFixedRelicRewardType(s.Call.Arguments[0], out var siteRelicType)
+                                && siteRelicType == fixedRelicType))
+                        {
+                            hasUnsafeListMutation = true;
+                            break;
+                        }
+                        var isUnconditionalAdd = returnedTerminals
+                            .Where(t => t.Visited.Contains((combatStep.Epoch, combatStep.Index)))
+                            .All(t => t.Visited.Contains(siteKey));
+                        if (!isUnconditionalAdd)
+                        {
+                            gaps.Add("conditional-fixed-relic-reward");
+                            continue;
+                        }
+                        allVerifiedAddSites.Add(siteKey);
+                        if (!pathFixedRelics.Contains(fixedRelicType))
+                            pathFixedRelics.Add(fixedRelicType);
                         continue;
                     }
-                    if (!fixedRelicTypes.Contains(fixedRelicType))
-                        fixedRelicTypes.Add(fixedRelicType);
-                    continue;
+
+                    if (IsStockedShopRelicRewardAdd(touch))
+                    {
+                        if (!allStepsAtSite.All(IsStockedShopRelicRewardAdd))
+                        {
+                            hasUnsafeListMutation = true;
+                            break;
+                        }
+                        allVerifiedAddSites.Add(siteKey);
+                        if (allStepsAtSite.Any(s => ReferenceEquals(s.Call.Receiver, listRef)
+                            && !ConditionsContradictIgnoringStockedFilter(combatStep.Conditions, s.Conditions)))
+                        {
+                            pathStockedRelics = true;
+                        }
+                        continue;
+                    }
+
+                    gaps.Add("unrecognized-reward-add");
                 }
 
-                if (IsStockedShopRelicRewardAdd(addStep))
+                if (hasUnsafeListMutation)
                 {
-                    rewardsStockedRelics = true;
-                    continue;
+                    pathMismatchOrUnsafe = true;
+                    break;
                 }
 
-                gaps.Add("unrecognized-reward-add");
+                pathFixedRelics.Sort((a, b) => StringComparer.Ordinal.Compare(a.FullName, b.FullName));
+                if (expectedFixedRelics is null)
+                {
+                    expectedFixedRelics = pathFixedRelics;
+                    expectedStockedRelics = pathStockedRelics;
+                }
+                else if (!expectedFixedRelics.SequenceEqual(pathFixedRelics) || expectedStockedRelics != pathStockedRelics)
+                {
+                    pathMismatchOrUnsafe = true;
+                    break;
+                }
+            }
+
+            // Prove no reward list escapes to fields/arrays/refs, no other reward-collection call
+            // mutates an aliased reference, no non-async catch block skips adds, and no stocked-relic
+            // loop breaks early before completing enumeration.
+            if (!pathMismatchOrUnsafe
+                && HasUnsafeRewardListAliasOrMutation(
+                    method,
+                    body,
+                    combatSteps,
+                    rewardListRefs,
+                    allVerifiedAddSites,
+                    hasStockedRelicLoop: expectedStockedRelics == true))
+            {
+                pathMismatchOrUnsafe = true;
+            }
+
+            if (pathMismatchOrUnsafe)
+            {
+                gaps.Add("ambiguous-reward-list");
+            }
+            else if (expectedFixedRelics is not null)
+            {
+                fixedRelicTypes.AddRange(expectedFixedRelics);
+                rewardsStockedRelics = expectedStockedRelics == true;
             }
         }
         else if (rewardListRefs.Any(v => v is not null && v is not Constant { Data: null } && v is not Call { Method.Name: "Empty" }))
@@ -571,7 +703,11 @@ internal static class EventMechanismReader
                 && m.GetParameters() is [{ ParameterType: var rt }]
                 && typeof(AbstractRoom).IsAssignableFrom(rt))
             .ToList();
-        if (targetMethods.Count != 1 || targetMethods[0].GetMethodBody() is null)
+        if (targetMethods.Count != 1 || targetMethods[0].GetMethodBody() is not { } targetBody)
+            return ClosedInventoryCheck.Unresolved;
+
+        // Fail closed on exception handling clauses (try/catch/finally) because exception edges bypass normal CFG.
+        if (targetBody.ExceptionHandlingClauses.Count > 0)
             return ClosedInventoryCheck.Unresolved;
 
         var instructions = NativeRuleBody.ReadOriginalInstructions(targetMethods[0]);
@@ -602,7 +738,21 @@ internal static class EventMechanismReader
             }
         }
         if (fakeInventoryIdx < 0)
+        {
+            // Never assume "NotRequired" if helper calls or branches precede get_MerchantButton.
+            for (var i = 0; i < buttonIdx; i++)
+            {
+                var op = instructions[i].opcode;
+                if (op.FlowControl == FlowControl.Cond_Branch
+                    || (op == OpCodes.Call || op == OpCodes.Callvirt)
+                        && instructions[i].operand is MethodBase mb
+                        && mb.DeclaringType?.Name is not ("NFakeMerchant" or "NEventRoom"))
+                {
+                    return ClosedInventoryCheck.Unresolved;
+                }
+            }
             return ClosedInventoryCheck.NotRequired;
+        }
 
         var openChecks = new List<int>();
         for (var i = fakeInventoryIdx + 1; i < buttonIdx; i++)
@@ -611,19 +761,40 @@ internal static class EventMechanismReader
                 openChecks.Add(i);
         }
         if (openChecks.Count == 0)
-            return ClosedInventoryCheck.NotRequired;
+            return ClosedInventoryCheck.Unresolved;
         if (openChecks.Count != 1)
             return ClosedInventoryCheck.Unresolved;
 
         var openIdx = openChecks[0];
         if (openIdx + 1 >= instructions.Count)
             return ClosedInventoryCheck.Unresolved;
+        if (!CanReachInstructionWithoutEdge(instructions, labelToIndex, buttonIdx, blockedFrom: null, blockedTo: null))
+            return ClosedInventoryCheck.Unresolved;
+
+        // Prove identical NFakeMerchant receiver between get_Inventory and get_MerchantButton (blocks `other.Inventory.IsOpen` vs `merchant.MerchantButton`,
+        // ternary receivers, ref-alias writes, and post-check/post-button loop slot mutations), and prove get_IsOpen reads the inventory obtained from fakeInventoryIdx.
+        if (!HaveSameUnmodifiedSlotReceiver(instructions, labelToIndex, fakeInventoryIdx, buttonIdx))
+            return ClosedInventoryCheck.Unresolved;
+        if (!InventoryGetterFeedsIsOpen(instructions, labelToIndex, fakeInventoryIdx, openIdx))
+            return ClosedInventoryCheck.Unresolved;
+
+        // Prove full CFG dominance: reading NFakeMerchant.Inventory must strictly dominate both get_IsOpen
+        // and get_MerchantButton, and taking the IsOpen == false branch must strictly dominate get_MerchantButton.
+        if (CanReachInstructionWithoutEdge(instructions, labelToIndex, openIdx, blockedFrom: fakeInventoryIdx, blockedTo: fakeInventoryIdx + 1))
+            return ClosedInventoryCheck.Unresolved;
+        if (CanReachInstructionWithoutEdge(instructions, labelToIndex, buttonIdx, blockedFrom: fakeInventoryIdx, blockedTo: fakeInventoryIdx + 1))
+            return ClosedInventoryCheck.Unresolved;
 
         var branch = instructions[openIdx + 1];
+        if (branch.labels.Count > 0)
+            return ClosedInventoryCheck.Unresolved;
         if ((branch.opcode == OpCodes.Brtrue || branch.opcode == OpCodes.Brtrue_S)
             && branch.operand is Label skipLabel
             && labelToIndex.TryGetValue(skipLabel, out var skipDest)
-            && skipDest > buttonIdx)
+            && openIdx + 2 < instructions.Count
+            && !CanReachInstructionWithoutEdge(instructions, labelToIndex, buttonIdx, blockedFrom: openIdx + 1, blockedTo: openIdx + 2)
+            && IsGuaranteedNullReturnPath(instructions, labelToIndex, skipDest)
+            && AreAllReturnsNullOrClosedInventoryOrShopOnly(instructions, labelToIndex, openIdx + 1, openIdx + 2))
         {
             return ClosedInventoryCheck.Required;
         }
@@ -631,17 +802,921 @@ internal static class EventMechanismReader
         if ((branch.opcode == OpCodes.Brfalse || branch.opcode == OpCodes.Brfalse_S)
             && branch.operand is Label enterLabel
             && labelToIndex.TryGetValue(enterLabel, out var enterDest)
-            && enterDest <= buttonIdx
             && openIdx + 2 < instructions.Count
-            && (instructions[openIdx + 2].opcode == OpCodes.Br || instructions[openIdx + 2].opcode == OpCodes.Br_S)
-            && instructions[openIdx + 2].operand is Label fallthroughSkip
-            && labelToIndex.TryGetValue(fallthroughSkip, out var fallthroughDest)
-            && fallthroughDest > buttonIdx)
+            && !CanReachInstructionWithoutEdge(instructions, labelToIndex, buttonIdx, blockedFrom: openIdx + 1, blockedTo: enterDest)
+            && IsGuaranteedNullReturnPath(instructions, labelToIndex, openIdx + 2)
+            && AreAllReturnsNullOrClosedInventoryOrShopOnly(instructions, labelToIndex, openIdx + 1, enterDest))
         {
             return ClosedInventoryCheck.Required;
         }
 
         return ClosedInventoryCheck.Unresolved;
+    }
+
+    private static bool TryGetSimpleSlotLoad(HarmonyLib.CodeInstruction inst, out bool isArg, out int slot)
+    {
+        isArg = false;
+        if (TryGetLdlocSlot(inst, out slot))
+            return true;
+        isArg = true;
+        var op = inst.opcode;
+        if (op == OpCodes.Ldarg_0) { slot = 0; return true; }
+        if (op == OpCodes.Ldarg_1) { slot = 1; return true; }
+        if (op == OpCodes.Ldarg_2) { slot = 2; return true; }
+        if (op == OpCodes.Ldarg_3) { slot = 3; return true; }
+        if ((op == OpCodes.Ldarg || op == OpCodes.Ldarg_S) && inst.operand is not null)
+        {
+            slot = inst.operand is ParameterInfo pi ? pi.Position : Convert.ToInt32(inst.operand);
+            return true;
+        }
+        slot = -1;
+        return false;
+    }
+
+    private static bool InstructionMutatesSlot(HarmonyLib.CodeInstruction inst, bool isArg, int slot)
+    {
+        if (!isArg)
+        {
+            if (TryGetStlocSlot(inst, out var stSlot) && stSlot == slot)
+                return true;
+            if (TryGetLdlocaSlot(inst, out var addrSlot) && addrSlot == slot)
+                return true;
+            return false;
+        }
+        var op = inst.opcode;
+        if ((op == OpCodes.Starg || op == OpCodes.Starg_S || op == OpCodes.Ldarga || op == OpCodes.Ldarga_S)
+            && inst.operand is not null)
+        {
+            var argSlot = inst.operand is ParameterInfo pi ? pi.Position : Convert.ToInt32(inst.operand);
+            return argSlot == slot;
+        }
+        return false;
+    }
+
+    private static bool ConditionsContradict(Test[] first, Test[] second)
+    {
+        foreach (var a in first)
+        {
+            var keyA = NativeRuleText.ValueKey(a.Value);
+            foreach (var b in second)
+            {
+                if (a.Expected != b.Expected && string.Equals(keyA, NativeRuleText.ValueKey(b.Value), StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsStockedLoopFilterTest(Test test) =>
+        test.Value is Call { Method.Name: "get_IsStocked" or "MoveNext" };
+
+    private static bool ConditionsContradictIgnoringStockedFilter(Test[] first, Test[] second)
+    {
+        foreach (var a in first)
+        {
+            if (IsStockedLoopFilterTest(a))
+                continue;
+            var keyA = NativeRuleText.ValueKey(a.Value);
+            foreach (var b in second)
+            {
+                if (IsStockedLoopFilterTest(b))
+                    continue;
+                if (a.Expected != b.Expected && string.Equals(keyA, NativeRuleText.ValueKey(b.Value), StringComparison.Ordinal))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsRewardCollectionType(Type? type) =>
+        type is not null
+        && (typeof(ICollection<Reward>).IsAssignableFrom(type)
+            || typeof(IList<Reward>).IsAssignableFrom(type)
+            || type == typeof(IList)
+            || type == typeof(ICollection));
+
+    private static bool CouldHoldRewardList(Type? type) =>
+        type is not null
+        && (type == typeof(object)
+            || type.IsAssignableFrom(typeof(List<Reward>))
+            || typeof(ICollection<Reward>).IsAssignableFrom(type)
+            || typeof(IList<Reward>).IsAssignableFrom(type));
+
+    private static bool HasUnsafeRewardListAliasOrMutation(
+        MethodInfo method,
+        NativeRuleBody body,
+        IReadOnlyList<Step> combatSteps,
+        IReadOnlyList<Value?> rewardListRefs,
+        IReadOnlySet<(int Epoch, int Index)> verifiedAddSites,
+        bool hasStockedRelicLoop)
+    {
+        foreach (var step in body.Calls)
+        {
+            if (combatSteps.Contains(step) || verifiedAddSites.Contains((step.Epoch, step.Index)))
+                continue;
+            if (step.Call.Method is ConstructorInfo && rewardListRefs.Any(r => ReferenceEquals(r, step.Call)))
+                continue;
+            if (IsRewardCollectionType(step.Call.Method.DeclaringType))
+                return true;
+            if (step.Call.Arguments.Any(a => rewardListRefs.Any(r => ReferenceEquals(a, r))))
+                return true;
+        }
+
+        var execMethod = NativeRuleBody.ResolveExecutionMethod(method);
+        if (execMethod is null)
+            return true;
+        var instructions = HarmonyLib.PatchProcessor.GetOriginalInstructions(execMethod);
+        if (instructions is null || instructions.Count == 0)
+            return true;
+
+        var stateMachineType = execMethod.DeclaringType is { } edt
+            && typeof(System.Runtime.CompilerServices.IAsyncStateMachine).IsAssignableFrom(edt)
+            ? edt
+            : null;
+        var locals = execMethod.GetMethodBody()?.LocalVariables;
+        var parameters = execMethod.GetParameters();
+        var isInstance = !execMethod.IsStatic;
+
+        var inHandlerStack = new Stack<bool>();
+        var inCatchHandler = false;
+        var catchBlockCount = 0;
+        var sawSetExceptionInCurrentCatch = false;
+
+        for (var instIdx = 0; instIdx < instructions.Count; instIdx++)
+        {
+            var inst = instructions[instIdx];
+            foreach (var block in inst.blocks)
+            {
+                if (block.blockType == HarmonyLib.ExceptionBlockType.BeginExceptionBlock)
+                {
+                    inHandlerStack.Push(false);
+                }
+                else if (block.blockType == HarmonyLib.ExceptionBlockType.BeginFinallyBlock)
+                {
+                    if (inHandlerStack.Count > 0)
+                        inHandlerStack.Pop();
+                    inHandlerStack.Push(true);
+                }
+                else if (block.blockType == HarmonyLib.ExceptionBlockType.BeginCatchBlock)
+                {
+                    // Permit ONLY the single compiler-generated outer catch(Exception) of an async state machine
+                    // that calls Async*.SetException; reject plain user catch blocks (which can swallow throws
+                    // and skip fixed-relic Add calls before EnterCombat).
+                    catchBlockCount++;
+                    if (stateMachineType is null || catchBlockCount > 1)
+                        return true;
+                    inCatchHandler = true;
+                    sawSetExceptionInCurrentCatch = false;
+                    if (inHandlerStack.Count > 0)
+                        inHandlerStack.Pop();
+                    inHandlerStack.Push(true);
+                }
+                else if (block.blockType is HarmonyLib.ExceptionBlockType.BeginFaultBlock
+                    or HarmonyLib.ExceptionBlockType.BeginExceptFilterBlock)
+                {
+                    return true;
+                }
+            }
+
+            // NativeRuleBody skips exception handlers; inside any catch/finally handler, permit ONLY
+            // compiler-generated enumerator Dispose and async state-machine SetException plumbing.
+            if (inHandlerStack.Contains(true)
+                && !IsBenignRewardMethodHandlerInstruction(instructions, instIdx, stateMachineType, locals))
+            {
+                return true;
+            }
+
+            if (inCatchHandler
+                && (inst.opcode == OpCodes.Call || inst.opcode == OpCodes.Callvirt)
+                && inst.operand is MethodBase catchCall
+                && catchCall.Name == "SetException"
+                && MechanismCompatibility.IsTrustedBclType(catchCall.DeclaringType)
+                && catchCall.DeclaringType?.Namespace == "System.Runtime.CompilerServices"
+                && catchCall.DeclaringType.Name.StartsWith("Async", StringComparison.Ordinal))
+            {
+                sawSetExceptionInCurrentCatch = true;
+            }
+
+            if (inst.opcode == OpCodes.Stelem_Ref
+                || inst.opcode == OpCodes.Stelem
+                || inst.opcode == OpCodes.Stind_Ref
+                || inst.opcode == OpCodes.Stind_I)
+            {
+                return true;
+            }
+
+            if ((inst.opcode == OpCodes.Call || inst.opcode == OpCodes.Callvirt || inst.opcode == OpCodes.Newobj)
+                && inst.operand is MethodBase called)
+            {
+                if (called is not ConstructorInfo
+                    && IsRewardCollectionType(called.DeclaringType)
+                    && called.Name != "Add")
+                {
+                    return true;
+                }
+
+                // Reject any call/constructor (other than EnterCombatWithoutExitingEvent) accepting a parameter
+                // whose type could hold a List<Reward> (blocks `Erase(alias as List<Reward>)` or `Erase(object)`).
+                if (called.Name != "EnterCombatWithoutExitingEvent"
+                    && called.GetParameters().Any(p => CouldHoldRewardList(p.ParameterType)))
+                {
+                    return true;
+                }
+            }
+
+            if ((inst.opcode == OpCodes.Stfld || inst.opcode == OpCodes.Stsfld)
+                && inst.operand is FieldInfo fi
+                && fi.DeclaringType != stateMachineType
+                && CouldHoldRewardList(fi.FieldType))
+            {
+                return true;
+            }
+
+            if (inst.opcode == OpCodes.Newarr && inst.operand is Type elemType && CouldHoldRewardList(elemType))
+                return true;
+
+            if ((inst.opcode == OpCodes.Ldflda || inst.opcode == OpCodes.Ldsflda)
+                && inst.operand is FieldInfo afi
+                && CouldHoldRewardList(afi.FieldType))
+            {
+                return true;
+            }
+
+            if (TryGetLdlocaSlot(inst, out var locSlot)
+                && (locals is null || locSlot < 0 || locSlot >= locals.Count || CouldHoldRewardList(locals[locSlot].LocalType)))
+            {
+                return true;
+            }
+
+            if ((inst.opcode == OpCodes.Ldarga || inst.opcode == OpCodes.Ldarga_S) && inst.operand is not null)
+            {
+                var argSlot = inst.operand is ParameterInfo pi ? pi.Position : Convert.ToInt32(inst.operand);
+                var paramIdx = isInstance ? argSlot - 1 : argSlot;
+                if (paramIdx >= 0 && paramIdx < parameters.Length && CouldHoldRewardList(parameters[paramIdx].ParameterType))
+                    return true;
+            }
+
+            foreach (var block in inst.blocks)
+            {
+                if (block.blockType == HarmonyLib.ExceptionBlockType.EndExceptionBlock && inHandlerStack.Count > 0)
+                {
+                    if (inCatchHandler)
+                    {
+                        if (!sawSetExceptionInCurrentCatch)
+                            return true;
+                        inCatchHandler = false;
+                    }
+                    inHandlerStack.Pop();
+                }
+            }
+        }
+
+        if (hasStockedRelicLoop && HasEarlyBreakInStockedRelicLoop(instructions))
+            return true;
+
+        return false;
+    }
+
+    private static bool HasEarlyBreakInStockedRelicLoop(IReadOnlyList<HarmonyLib.CodeInstruction> instructions)
+    {
+        // Inside a `foreach (var entry in Inventory.RelicEntries)` loop, a complete iteration transfers
+        // control after `list.Add(new RelicReward(entry.Model, Owner))` to `IEnumerator.MoveNext()`.
+        // An early `break` emits `leave` / `leave.s` (or a branch to `leave`) before reaching `MoveNext()`.
+        var labelToIndex = new Dictionary<Label, int>();
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            foreach (var label in instructions[i].labels)
+                labelToIndex[label] = i;
+        }
+
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            if (instructions[i].operand is not MethodBase { Name: "get_IsStocked" })
+                continue;
+            // Find the matching `List<Reward>.Add` inside this stocked branch before the loop's `MoveNext`.
+            var addIdx = -1;
+            for (var j = i + 1; j < instructions.Count; j++)
+            {
+                if (instructions[j].operand is MethodBase { Name: "MoveNext" })
+                    break;
+                if (instructions[j].operand is MethodBase { Name: "Add" } addMethod
+                    && addMethod.DeclaringType == typeof(List<Reward>))
+                {
+                    addIdx = j;
+                    break;
+                }
+            }
+            if (addIdx < 0)
+                return true;
+
+            // Follow straight-line fallthrough / unconditional branches after `Add` and require it to reach
+            // `IEnumerator.MoveNext` without hitting `leave` / `ret` / `EnterCombatWithoutExitingEvent`.
+            var cur = addIdx + 1;
+            var steps = 0;
+            var reachedMoveNext = false;
+            while (cur >= 0 && cur < instructions.Count && steps++ < 32)
+            {
+                var inst = instructions[cur];
+                if (inst.operand is MethodBase { Name: "MoveNext" })
+                {
+                    reachedMoveNext = true;
+                    break;
+                }
+                var op = inst.opcode;
+                if (op == OpCodes.Leave || op == OpCodes.Leave_S || op == OpCodes.Ret)
+                    return true;
+                if ((op == OpCodes.Br || op == OpCodes.Br_S) && inst.operand is Label lbl)
+                {
+                    if (!labelToIndex.TryGetValue(lbl, out cur))
+                        return true;
+                    continue;
+                }
+                if (op.FlowControl == FlowControl.Cond_Branch)
+                    return true;
+                cur++;
+            }
+            if (!reachedMoveNext)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool HasSlotAddressTakenAnywhere(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        bool isArg,
+        int slot)
+    {
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            var inst = instructions[i];
+            if (!isArg)
+            {
+                if (TryGetLdlocaSlot(inst, out var addrSlot) && addrSlot == slot)
+                    return true;
+            }
+            else
+            {
+                var op = inst.opcode;
+                if ((op == OpCodes.Ldarga || op == OpCodes.Ldarga_S) && inst.operand is not null)
+                {
+                    var argSlot = inst.operand is ParameterInfo pi ? pi.Position : Convert.ToInt32(inst.operand);
+                    if (argSlot == slot)
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static bool HasSlotMutationReachableAfter(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        Dictionary<Label, int> labelToIndex,
+        int startIdx,
+        bool isArg,
+        int slot)
+    {
+        if (startIdx < 0 || startIdx >= instructions.Count)
+            return true;
+        var visited = new bool[instructions.Count];
+        var queue = new Queue<int>();
+        visited[startIdx] = true;
+        queue.Enqueue(startIdx);
+
+        void TryEnqueue(int to)
+        {
+            if (to < 0 || to >= instructions.Count)
+                return;
+            if (!visited[to])
+            {
+                visited[to] = true;
+                queue.Enqueue(to);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+
+            var inst = instructions[cur];
+            if (InstructionMutatesSlot(inst, isArg, slot))
+                return true;
+
+            var op = inst.opcode;
+            var fc = op.FlowControl;
+            if (fc == FlowControl.Return || fc == FlowControl.Throw)
+                continue;
+            if (fc == FlowControl.Branch)
+            {
+                if (inst.operand is Label lbl && labelToIndex.TryGetValue(lbl, out var dest))
+                    TryEnqueue(dest);
+                else
+                    return true;
+                continue;
+            }
+            if (fc == FlowControl.Cond_Branch)
+            {
+                if (op == OpCodes.Switch)
+                {
+                    if (inst.operand is Label[] targets)
+                    {
+                        foreach (var lbl in targets)
+                        {
+                            if (labelToIndex.TryGetValue(lbl, out var dest))
+                                TryEnqueue(dest);
+                            else
+                                return true;
+                        }
+                        TryEnqueue(cur + 1);
+                    }
+                    else
+                    {
+                        return true;
+                    }
+                }
+                else if (inst.operand is Label lbl && labelToIndex.TryGetValue(lbl, out var dest))
+                {
+                    TryEnqueue(dest);
+                    TryEnqueue(cur + 1);
+                }
+                else
+                {
+                    return true;
+                }
+                continue;
+            }
+            if (cur + 1 < instructions.Count)
+                TryEnqueue(cur + 1);
+        }
+
+        return false;
+    }
+
+    private static bool HaveSameUnmodifiedSlotReceiver(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        Dictionary<Label, int> labelToIndex,
+        int firstCallIdx,
+        int secondCallIdx)
+    {
+        if (firstCallIdx <= 0 || secondCallIdx <= firstCallIdx)
+            return false;
+        // Require neither call instruction to be a branch target so no alternate branch can jump directly
+        // into the call with a different receiver on the evaluation stack (blocks `(cond ? merchant : other).MerchantButton`).
+        if (instructions[firstCallIdx].labels.Count > 0 || instructions[secondCallIdx].labels.Count > 0)
+            return false;
+        if (!TryGetSimpleSlotLoad(instructions[firstCallIdx - 1], out var isArg1, out var slot1))
+            return false;
+        if (!TryGetSimpleSlotLoad(instructions[secondCallIdx - 1], out var isArg2, out var slot2))
+            return false;
+        if (isArg1 != isArg2 || slot1 != slot2)
+            return false;
+        // Block indirect ref-alias writes (`ref var alias = ref merchant; ... alias = other;`) anywhere in the method,
+        // and block any slot mutation reachable anywhere after `firstCallIdx` (including loops that mutate after `secondCallIdx`).
+        if (HasSlotAddressTakenAnywhere(instructions, isArg1, slot1))
+            return false;
+        if (HasSlotMutationReachableAfter(instructions, labelToIndex, firstCallIdx + 1, isArg1, slot1))
+            return false;
+        return true;
+    }
+
+    private static bool InventoryGetterFeedsIsOpen(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        Dictionary<Label, int> labelToIndex,
+        int fakeInventoryIdx,
+        int openIdx)
+    {
+        if (instructions[openIdx].labels.Count > 0)
+            return false;
+        if (openIdx == fakeInventoryIdx + 1)
+            return true;
+        // Pattern: `var inv = fakeMerchant.Inventory; if (inv != null && !inv.IsOpen)`
+        // Lowered to either `dup; brfalse ...; call get_IsOpen` or `stloc inv; ldloc inv; brfalse ...; ldloc inv; call get_IsOpen`.
+        if (fakeInventoryIdx + 1 < openIdx
+            && instructions[fakeInventoryIdx + 1].opcode == OpCodes.Dup
+            && instructions[fakeInventoryIdx + 1].labels.Count == 0
+            && instructions[fakeInventoryIdx + 2].labels.Count == 0
+            && openIdx == fakeInventoryIdx + 3
+            && (instructions[fakeInventoryIdx + 2].opcode == OpCodes.Brfalse || instructions[fakeInventoryIdx + 2].opcode == OpCodes.Brfalse_S))
+        {
+            return true;
+        }
+        if (fakeInventoryIdx + 1 < openIdx
+            && instructions[fakeInventoryIdx + 1].labels.Count == 0
+            && TryGetStlocSlot(instructions[fakeInventoryIdx + 1], out var invSlot)
+            && TryGetLdlocSlot(instructions[openIdx - 1], out var openSlot)
+            && invSlot == openSlot)
+        {
+            if (HasSlotAddressTakenAnywhere(instructions, isArg: false, invSlot))
+                return false;
+            if (HasSlotMutationReachableAfter(instructions, labelToIndex, fakeInventoryIdx + 2, isArg: false, invSlot))
+                return false;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsBenignRewardMethodHandlerInstruction(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        int idx,
+        Type? stateMachineType,
+        IList<LocalVariableInfo>? locals)
+    {
+        var inst = instructions[idx];
+        var op = inst.opcode;
+        if (op == OpCodes.Nop
+            || op == OpCodes.Ldarg_0
+            || op == OpCodes.Ldc_I4_0
+            || op == OpCodes.Ldc_I4_M1
+            || op == OpCodes.Ldc_I4_S
+            || op == OpCodes.Ldc_I4
+            || op == OpCodes.Bge
+            || op == OpCodes.Bge_S
+            || op == OpCodes.Brfalse
+            || op == OpCodes.Brfalse_S
+            || op == OpCodes.Brtrue
+            || op == OpCodes.Brtrue_S
+            || op == OpCodes.Br
+            || op == OpCodes.Br_S
+            || op == OpCodes.Leave
+            || op == OpCodes.Leave_S
+            || op == OpCodes.Endfinally
+            || op == OpCodes.Pop)
+        {
+            return true;
+        }
+        if (TryGetLdlocSlot(inst, out var ldSlot) || TryGetLdlocaSlot(inst, out ldSlot))
+        {
+            if (locals is null || ldSlot < 0 || ldSlot >= locals.Count)
+                return false;
+            var lt = locals[ldSlot].LocalType;
+            return lt == typeof(int)
+                || typeof(Exception).IsAssignableFrom(lt)
+                || (MechanismCompatibility.IsTrustedBclType(lt)
+                    && (lt == typeof(IEnumerator)
+                        || (lt.IsGenericType
+                            && (lt.GetGenericTypeDefinition() == typeof(IEnumerator<>)
+                                || lt.GetGenericTypeDefinition() == typeof(List<>.Enumerator)))));
+        }
+        if (TryGetStlocSlot(inst, out var stSlot))
+        {
+            if (locals is null || stSlot < 0 || stSlot >= locals.Count)
+                return false;
+            return typeof(Exception).IsAssignableFrom(locals[stSlot].LocalType);
+        }
+        if (op == OpCodes.Stfld
+            && inst.operand is FieldInfo stFi
+            && stateMachineType is not null
+            && stFi.DeclaringType == stateMachineType
+            && stFi.Name == "<>1__state")
+        {
+            return true;
+        }
+        if (op == OpCodes.Ldflda
+            && inst.operand is FieldInfo ldaFi
+            && stateMachineType is not null
+            && ldaFi.DeclaringType == stateMachineType
+            && ldaFi.Name == "<>t__builder")
+        {
+            return true;
+        }
+        if (op == OpCodes.Constrained
+            && inst.operand is Type ct
+            && MechanismCompatibility.IsTrustedBclType(ct)
+            && ct.IsGenericType
+            && ct.GetGenericTypeDefinition() == typeof(List<>.Enumerator))
+        {
+            return true;
+        }
+        if ((op == OpCodes.Call || op == OpCodes.Callvirt) && inst.operand is MethodBase called)
+        {
+            if (called.Name == "Dispose" && called.DeclaringType == typeof(IDisposable))
+            {
+                if (idx <= 0 || inst.labels.Count > 0)
+                    return false;
+                var prev = instructions[idx - 1];
+                if (prev.opcode == OpCodes.Constrained)
+                    return prev.operand is Type pct && MechanismCompatibility.IsTrustedBclType(pct);
+                if (TryGetLdlocSlot(prev, out var prevSlot)
+                    && locals is not null && prevSlot >= 0 && prevSlot < locals.Count
+                    && locals[prevSlot].LocalType == typeof(IEnumerator<MerchantRelicEntry>))
+                {
+                    // Prove every store to this enumerator slot comes directly from `IEnumerable<MerchantRelicEntry>.GetEnumerator()`.
+                    var sawStore = false;
+                    for (var sIdx = 0; sIdx < instructions.Count; sIdx++)
+                    {
+                        if (!TryGetStlocSlot(instructions[sIdx], out var storedSlot) || storedSlot != prevSlot)
+                            continue;
+                        sawStore = true;
+                        if (sIdx == 0
+                            || instructions[sIdx].labels.Count > 0
+                            || instructions[sIdx - 1].operand is not MethodBase { Name: "GetEnumerator" } getEnum
+                            || getEnum.DeclaringType != typeof(IEnumerable<MerchantRelicEntry>))
+                        {
+                            return false;
+                        }
+                    }
+                    return sawStore && !HasSlotAddressTakenAnywhere(instructions, isArg: false, prevSlot);
+                }
+                return false;
+            }
+            if (called.Name == "SetException"
+                && MechanismCompatibility.IsTrustedBclType(called.DeclaringType)
+                && called.DeclaringType?.Namespace == "System.Runtime.CompilerServices"
+                && called.DeclaringType.Name.StartsWith("Async", StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AreAllReturnsNullOrClosedInventoryOrShopOnly(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        Dictionary<Label, int> labelToIndex,
+        int openBranchIdx,
+        int closedEdgeDest)
+    {
+        // Identify an optional `if (room.RoomType == RoomType.Shop)` guard (`NMerchantRoom` branch,
+        // mutually exclusive with EventRoom / FakeMerchant), verifying `get_RoomType` is called on the
+        // unmodified `room` parameter (`ldarg.0`) rather than an unrelated room instance.
+        int? shopBranchIdx = null;
+        int? shopEnterDest = null;
+        var roomArgImmutable = !HasSlotAddressTakenAnywhere(instructions, isArg: true, slot: 0)
+            && !HasSlotMutationReachableAfter(instructions, labelToIndex, 0, isArg: true, slot: 0);
+        if (roomArgImmutable)
+        {
+            for (var i = 1; i + 2 < instructions.Count; i++)
+            {
+                if (instructions[i - 1].opcode == OpCodes.Ldarg_0
+                    && instructions[i].labels.Count == 0
+                    && instructions[i].operand is MethodBase { Name: "get_RoomType" }
+                    && TryGetConstInt(instructions[i + 1], out var roomTypeVal)
+                    && roomTypeVal == (int)RoomType.Shop
+                    && (instructions[i + 2].opcode == OpCodes.Bne_Un || instructions[i + 2].opcode == OpCodes.Bne_Un_S)
+                    && instructions[i + 1].labels.Count == 0
+                    && instructions[i + 2].labels.Count == 0)
+                {
+                    shopBranchIdx = i + 2;
+                    shopEnterDest = i + 3;
+                    break;
+                }
+            }
+        }
+
+        for (var i = 0; i < instructions.Count; i++)
+        {
+            if (instructions[i].opcode != OpCodes.Ret)
+                continue;
+            if (!CanReachInstructionWithoutEdge(instructions, labelToIndex, i, blockedFrom: null, blockedTo: null))
+                continue;
+
+            // 1. Return is strictly dominated by the verified `IsOpen == false` edge.
+            if (!CanReachInstructionWithoutEdge(instructions, labelToIndex, i, blockedFrom: openBranchIdx, blockedTo: closedEdgeDest))
+                continue;
+
+            // 2. Return is a guaranteed null / `(null, null)` return instruction.
+            if (IsGuaranteedNullReturnInstruction(instructions, i))
+                continue;
+
+            // 3. Return is strictly inside the `room.RoomType == RoomType.Shop` branch (unreachable for FakeMerchant).
+            if (shopBranchIdx is { } sb && shopEnterDest is { } se
+                && !CanReachInstructionWithoutEdge(instructions, labelToIndex, i, blockedFrom: sb, blockedTo: se))
+            {
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static bool TryGetConstInt(HarmonyLib.CodeInstruction inst, out int value)
+    {
+        var op = inst.opcode;
+        if (op == OpCodes.Ldc_I4_0) { value = 0; return true; }
+        if (op == OpCodes.Ldc_I4_1) { value = 1; return true; }
+        if (op == OpCodes.Ldc_I4_2) { value = 2; return true; }
+        if (op == OpCodes.Ldc_I4_3) { value = 3; return true; }
+        if (op == OpCodes.Ldc_I4_4) { value = 4; return true; }
+        if (op == OpCodes.Ldc_I4_5) { value = 5; return true; }
+        if (op == OpCodes.Ldc_I4_6) { value = 6; return true; }
+        if (op == OpCodes.Ldc_I4_7) { value = 7; return true; }
+        if (op == OpCodes.Ldc_I4_8) { value = 8; return true; }
+        if ((op == OpCodes.Ldc_I4_S || op == OpCodes.Ldc_I4) && inst.operand is not null)
+        {
+            value = Convert.ToInt32(inst.operand);
+            return true;
+        }
+        value = 0;
+        return false;
+    }
+
+    private static bool IsGuaranteedNullReturnInstruction(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        int retIdx)
+    {
+        if (retIdx <= 0 || instructions[retIdx].labels.Count > 0)
+            return false;
+        var prev = instructions[retIdx - 1];
+        if (prev.opcode == OpCodes.Ldnull)
+            return true;
+        if (prev.opcode == OpCodes.Newobj
+            && prev.labels.Count == 0
+            && prev.operand is ConstructorInfo ctor
+            && MechanismCompatibility.IsTrustedBclType(ctor.DeclaringType)
+            && ctor.DeclaringType?.Name.StartsWith("ValueTuple`", StringComparison.Ordinal) == true)
+        {
+            var arity = ctor.GetParameters().Length;
+            if (arity <= 0 || retIdx - 1 - arity < 0)
+                return false;
+            for (var k = 1; k <= arity; k++)
+            {
+                var argInst = instructions[retIdx - 1 - k];
+                if (argInst.opcode != OpCodes.Ldnull)
+                    return false;
+                if (k < arity && argInst.labels.Count > 0)
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static bool IsGuaranteedNullReturnPath(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        Dictionary<Label, int> labelToIndex,
+        int startIdx)
+    {
+        if (startIdx < 0 || startIdx >= instructions.Count)
+            return false;
+
+        var visited = new bool[instructions.Count];
+        var queue = new Queue<int>();
+        visited[startIdx] = true;
+        queue.Enqueue(startIdx);
+        var sawReturn = false;
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            var inst = instructions[cur];
+            var op = inst.opcode;
+
+            if (op == OpCodes.Nop || op == OpCodes.Ldnull)
+            {
+                if (cur + 1 >= instructions.Count)
+                    return false;
+                if (!visited[cur + 1])
+                {
+                    visited[cur + 1] = true;
+                    queue.Enqueue(cur + 1);
+                }
+                continue;
+            }
+
+            if (op == OpCodes.Ret)
+            {
+                sawReturn = true;
+                continue;
+            }
+
+            if (op == OpCodes.Br || op == OpCodes.Br_S)
+            {
+                if (inst.operand is not Label lbl || !labelToIndex.TryGetValue(lbl, out var dest))
+                    return false;
+                if (!visited[dest])
+                {
+                    visited[dest] = true;
+                    queue.Enqueue(dest);
+                }
+                continue;
+            }
+
+            // Allow constructing `(null, null)` ValueTuple directly from preceding `ldnull` instructions.
+            if (op == OpCodes.Newobj
+                && inst.operand is ConstructorInfo ctor
+                && MechanismCompatibility.IsTrustedBclType(ctor.DeclaringType)
+                && ctor.DeclaringType?.Name.StartsWith("ValueTuple`", StringComparison.Ordinal) == true)
+            {
+                var arity = ctor.GetParameters().Length;
+                if (arity <= 0 || cur - arity < 0)
+                    return false;
+                if (inst.labels.Count > 0)
+                    return false;
+                for (var k = 1; k <= arity; k++)
+                {
+                    var prev = instructions[cur - k];
+                    if (prev.opcode != OpCodes.Ldnull)
+                        return false;
+                    if (k < arity && prev.labels.Count > 0)
+                        return false;
+                }
+                if (cur + 1 >= instructions.Count)
+                    return false;
+                if (!visited[cur + 1])
+                {
+                    visited[cur + 1] = true;
+                    queue.Enqueue(cur + 1);
+                }
+                continue;
+            }
+
+            return false;
+        }
+
+        return sawReturn;
+    }
+
+    private static bool CanReachInstructionWithoutEdge(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        Dictionary<Label, int> labelToIndex,
+        int targetIdx,
+        int? blockedFrom,
+        int? blockedTo)
+    {
+        if (instructions.Count == 0 || targetIdx < 0 || targetIdx >= instructions.Count)
+            return false;
+
+        var visited = new bool[instructions.Count];
+        var queue = new Queue<int>();
+        visited[0] = true;
+        queue.Enqueue(0);
+
+        void TryEnqueue(int from, int to)
+        {
+            if (to < 0 || to >= instructions.Count)
+                return;
+            if (blockedFrom == from && blockedTo == to)
+                return;
+            if (!visited[to])
+            {
+                visited[to] = true;
+                queue.Enqueue(to);
+            }
+        }
+
+        while (queue.Count > 0)
+        {
+            var cur = queue.Dequeue();
+            if (cur == targetIdx)
+                return true;
+
+            var inst = instructions[cur];
+            var op = inst.opcode;
+            var fc = op.FlowControl;
+
+            if (fc == FlowControl.Return || fc == FlowControl.Throw)
+                continue;
+
+            if (fc == FlowControl.Branch)
+            {
+                if (inst.operand is Label lbl && labelToIndex.TryGetValue(lbl, out var dest))
+                    TryEnqueue(cur, dest);
+                else
+                    return true;
+                continue;
+            }
+
+            if (fc == FlowControl.Cond_Branch)
+            {
+                if (op == OpCodes.Switch)
+                {
+                    if (inst.operand is Label[] targets)
+                    {
+                        foreach (var lbl in targets)
+                        {
+                            if (labelToIndex.TryGetValue(lbl, out var dest))
+                                TryEnqueue(cur, dest);
+                            else
+                                return true;
+                        }
+                        TryEnqueue(cur, cur + 1);
+                    }
+                    else
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    if (inst.operand is Label lbl && labelToIndex.TryGetValue(lbl, out var dest))
+                    {
+                        TryEnqueue(cur, dest);
+                        TryEnqueue(cur, cur + 1);
+                    }
+                    else
+                    {
+                        return true;
+                    }
+                }
+                continue;
+            }
+
+            TryEnqueue(cur, cur + 1);
+        }
+
+        return false;
     }
 
     private static string FormatEnglishList(IReadOnlyList<string> items) => items.Count switch
@@ -854,7 +1929,7 @@ internal static class EventMechanismReader
                 && name.StartsWith("set_", StringComparison.Ordinal)
                 && call.Arguments.Length == 1
                 && call.Receiver is not null
-                && IsUnconditionalPreObtainRelicSetter(call, group.Key.Index, body, activeEvent, bindings, closureTarget, out var initInstance, out var initVal))
+                && IsUnconditionalPreObtainRelicSetter(call, group, group.Key.Index, body, activeEvent, bindings, closureTarget, out var initInstance, out var initVal))
             {
                 localRelicInitializers ??= [];
                 if (localRelicInitializers.Any(x => ReferenceEquals(x.RelicInstance, initInstance) && x.PropertyName == name[4..]))
@@ -2271,6 +3346,7 @@ internal static class EventMechanismReader
 
     private static bool IsUnconditionalPreObtainRelicSetter(
         Call setterCall,
+        IEnumerable<Step> setterSteps,
         int setterIndex,
         NativeRuleBody body,
         EventModel activeEvent,
@@ -2282,10 +3358,14 @@ internal static class EventMechanismReader
         relicInstance = null;
         resolvedValue = null;
         var unwrapped = UnwrapRelicCastOnly(setterCall.Receiver!);
-        // Receiver must be a freshly created mutable relic (ModelDb.Relic<T>().ToMutable()).
+        // Receiver must be a freshly created mutable relic (ModelDb.Relic<T>().ToMutable()),
+        // and EVERY execution path reaching this setter site must target that exact same instance
+        // (rejects `(cond ? w1 : w2).MaxHp = 60` which share the same structural CallKey).
         if (unwrapped is not Call { Method.Name: "ToMutable" })
             return false;
-        if (TryResolveLiveBoundRelic(activeEvent, unwrapped, bindings, closureTarget) is null)
+        if (!setterSteps.All(s => s.Call.Receiver is not null && ReferenceEquals(UnwrapRelicCastOnly(s.Call.Receiver), unwrapped)))
+            return false;
+        if (setterCall.Method is not MethodInfo setterInfo || !IsPureSimpleRelicPropertySetter(setterInfo))
             return false;
         // Must be passed by exact instance identity to a later strictly unconditional RelicCmd.Obtain in the same method,
         // with every execution of that Obtain site receiving the exact same instance (rejects conditional/two-instance obtains).
@@ -2306,7 +3386,7 @@ internal static class EventMechanismReader
         if (!body.Calls.Where(s => (s.Epoch, s.Index) == obtainSite).All(s =>
                 s.Call.Arguments.Length >= 1 && ReferenceEquals(UnwrapRelicCastOnly(s.Call.Arguments[0]), unwrapped)))
             return false;
-        if (setterCall.Method is not MethodInfo setterInfo || !IsPureSimpleRelicPropertySetter(setterInfo))
+        if (TryResolveLiveBoundRelic(activeEvent, unwrapped, bindings, closureTarget) is null)
             return false;
         if (ResolveEventAmount(activeEvent, setterCall.Arguments[0], bindings) is not { } valText)
             return false;
@@ -2601,7 +3681,10 @@ internal static class EventMechanismReader
 
         // Verify the exact Span<Reward> local slot, consecutive element indices (0..expectedCount-1),
         // and Reward constructors written into that exact span between AsSpan and EnterCombatWithoutExitingEvent.
-        var insts = NativeRuleBody.ReadOriginalInstructions(method);
+        var execMethod = NativeRuleBody.ResolveExecutionMethod(method);
+        if (execMethod is null)
+            return null;
+        var insts = NativeRuleBody.ReadOriginalInstructions(execMethod);
         if (asSpanStep.Index + 1 >= insts.Count || !TryGetStlocSlot(insts[asSpanStep.Index + 1], out var spanSlot))
             return null;
 

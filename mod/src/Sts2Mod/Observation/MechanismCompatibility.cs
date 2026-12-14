@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using System.Globalization;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HarmonyLib;
@@ -12,7 +13,6 @@ namespace Sts2Mod.Observation;
 
 internal static class MechanismCompatibility
 {
-    private const string EnvVarName = "STS2_MECHANISM_COMPAT";
     private const int MaxFallbackCallsPerMethod = 6;
     private const int MaxFallbackCallChars = 140;
 
@@ -35,9 +35,6 @@ internal static class MechanismCompatibility
         typeof(OrbModel),
     ];
 
-    private static readonly bool DefaultEnabled = ParseEnvFlag(Environment.GetEnvironmentVariable(EnvVarName), defaultValue: true);
-    private static readonly AsyncLocal<bool?> TestOverride = new();
-
     private static readonly Assembly GameModelAssembly = typeof(AbstractModel).Assembly;
     private static readonly ConcurrentDictionary<string, Type?> SoftTypeCache = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<Type, DeclaredMechanismAccessor?> DeclaredAccessorCache = new();
@@ -53,28 +50,6 @@ internal static class MechanismCompatibility
         MethodInfo? StaticLangMethod,
         MethodInfo? InstanceZeroArgMethod,
         MethodInfo? StaticZeroArgMethod);
-
-    private sealed class OverrideScope(bool? previous) : IDisposable
-    {
-        private bool _disposed;
-
-        public void Dispose()
-        {
-            if (_disposed)
-                return;
-            _disposed = true;
-            TestOverride.Value = previous;
-        }
-    }
-
-    internal static bool IsEnabled => TestOverride.Value ?? DefaultEnabled;
-
-    internal static IDisposable OverrideForTesting(bool enabled)
-    {
-        var previous = TestOverride.Value;
-        TestOverride.Value = enabled;
-        return new OverrideScope(previous);
-    }
 
     internal static bool IsVanillaModelAssembly(Assembly? assembly)
         => assembly is not null && assembly == GameModelAssembly;
@@ -138,8 +113,6 @@ internal static class MechanismCompatibility
 
     internal static bool HasInstanceDeclaredMechanism(Type modelType)
     {
-        if (!IsEnabled)
-            return false;
         var accessor = DeclaredAccessorCache.GetOrAdd(modelType, ResolveDeclaredAccessor);
         return accessor is not null
             && (accessor.InstanceLangMethod is not null
@@ -153,9 +126,6 @@ internal static class MechanismCompatibility
         string language,
         bool allowCanonicalFallback = true)
     {
-        if (!IsEnabled)
-            return null;
-
         var accessor = DeclaredAccessorCache.GetOrAdd(modelType, ResolveDeclaredAccessor);
         if (accessor is null)
             return null;
@@ -201,9 +171,6 @@ internal static class MechanismCompatibility
 
     internal static bool HasDeclaredMechanism(Type modelType, object? instance = null)
     {
-        if (!IsEnabled)
-            return false;
-
         var accessor = DeclaredAccessorCache.GetOrAdd(modelType, ResolveDeclaredAccessor);
         if (accessor is null)
             return false;
@@ -284,7 +251,9 @@ internal static class MechanismCompatibility
             var parameters = call.Method.GetParameters();
             var valueParam = parameters.Length > 0 ? parameters[^1] : null;
             var rhs = call.Arguments.Length > 0
-                ? FormatFallbackArgument(call.Arguments[^1], valueParam, valueFormatter)
+                ? (IsSensitiveUnverifiedMoveIdArgument(call.Method, valueParam, call.Arguments[^1])
+                    ? "?"
+                    : FormatFallbackArgument(call.Arguments[^1], valueParam, valueFormatter))
                 : "?";
             target = $"set {ownerName}.{prop} = {rhs}";
         }
@@ -309,6 +278,11 @@ internal static class MechanismCompatibility
                 var param = i < parameters.Length ? parameters[i] : null;
                 if (IsNoiseArgument(arg, param))
                     continue;
+                if (IsSensitiveUnverifiedMoveIdArgument(call.Method, param, arg))
+                {
+                    formattedArgs.Add("?");
+                    continue;
+                }
                 formattedArgs.Add(FormatFallbackArgument(arg, param, valueFormatter));
             }
 
@@ -323,22 +297,208 @@ internal static class MechanismCompatibility
         return target;
     }
 
+    private static bool IsSensitiveUnverifiedMoveIdArgument(
+        MethodBase method,
+        ParameterInfo? param,
+        Value arg)
+    {
+        // Never leak unverified enemy move/state IDs (which may target HiddenIntent/Unknown moves) in [approx] fallbacks,
+        // including through wrapper helper methods or constructors that forward a string argument into Stun/SetMoveImmediate/ForceCurrentState/NextMoveId.
+        if (param?.ParameterType != typeof(string) && arg is not Constant { Data: string })
+            return false;
+
+        if (IsDirectSensitiveMoveTarget(method, param))
+            return true;
+
+        if (TransitivelyTargetsMoveTransition(method, [], depth: 0))
+            return true;
+
+        return false;
+    }
+
+    private static bool IsDirectSensitiveMoveTarget(MethodBase method, ParameterInfo? specificParam = null)
+    {
+        var declaring = method.DeclaringType;
+        var methodName = method.Name;
+        var isCoreAssembly = declaring?.Assembly == typeof(MonsterModel).Assembly;
+
+        if (isCoreAssembly && declaring?.Name == "CreatureCmd" && methodName == "Stun")
+            return true;
+
+        if (isCoreAssembly
+            && (declaring == typeof(MonsterModel) || declaring?.Name == "MonsterMoveStateMachine")
+            && (methodName is "SetMoveImmediate" or "ForceCurrentState"
+                || specificParam?.Name is "nextMoveId" or "stateId" or "moveId"))
+        {
+            return true;
+        }
+
+        if (isCoreAssembly && method is ConstructorInfo && declaring?.Name == "MoveState")
+            return true;
+
+        if (HasSensitiveMoveName(methodName))
+            return true;
+
+        if (specificParam is not null)
+        {
+            if (HasSensitiveMoveName(specificParam.Name))
+                return true;
+        }
+        else
+        {
+            foreach (var p in method.GetParameters())
+            {
+                if (HasSensitiveMoveName(p.Name))
+                    return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasSensitiveMoveName(string? name) =>
+        !string.IsNullOrEmpty(name)
+        && (name.Contains("move", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("stateId", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("nextState", StringComparison.OrdinalIgnoreCase));
+
+    internal static bool IsTrustedBclType(Type? dt)
+    {
+        if (dt is null)
+            return false;
+        var ns = dt.Namespace ?? string.Empty;
+        if (ns != "System"
+            && !ns.StartsWith("System.", StringComparison.Ordinal)
+            && ns != "Microsoft"
+            && !ns.StartsWith("Microsoft.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+        var asm = dt.Assembly;
+        if (asm == typeof(object).Assembly || asm == typeof(Enumerable).Assembly)
+            return true;
+        var asmName = asm.GetName();
+        var name = asmName.Name ?? string.Empty;
+        return (name == "System.Private.CoreLib"
+                || name == "netstandard"
+                || name == "mscorlib"
+                || name.StartsWith("System.", StringComparison.Ordinal)
+                || name.StartsWith("Microsoft.", StringComparison.Ordinal))
+            && asmName.GetPublicKeyToken() is { Length: > 0 };
+    }
+
+    private static bool TransitivelyTargetsMoveTransition(MethodBase method, HashSet<MethodBase> visiting, int depth)
+    {
+        if (IsDirectSensitiveMoveTarget(method))
+            return true;
+
+        var dt = method.DeclaringType;
+        // Interface virtual calls (e.g. IProgress<string>.Report), overridable virtual calls on unsealed
+        // classes (e.g. TextWriter.WriteLine), delegate invocations, and reflection invocations can forward
+        // a string argument to an arbitrary implementation; always fail closed before BCL trust checks.
+        if (dt is not null
+            && (dt.IsInterface
+                || (method.IsVirtual && !method.IsFinal && !dt.IsSealed)
+                || typeof(Delegate).IsAssignableFrom(dt)
+                || typeof(MethodBase).IsAssignableFrom(dt)))
+        {
+            return true;
+        }
+        if (IsTrustedBclType(dt))
+        {
+            return false;
+        }
+        // Only the native STS2 Core command classes are trusted not to accept enemy move/state IDs
+        // (prevents third-party Mods defining a namesake CardCmd wrapper or System.Custom.* namespace from bypassing redaction).
+        if (dt?.Assembly == typeof(MonsterModel).Assembly
+            && string.Equals(dt.Namespace, "MegaCrit.Sts2.Core.Commands", StringComparison.Ordinal)
+            && dt.Name is "CardCmd" or "PlayerCmd" or "PowerCmd" or "RelicCmd" or "OrbCmd" or "PotionCmd" or "SfxCmd" or "VfxCmd")
+        {
+            return false;
+        }
+
+        // Fail closed when recursion limit is exceeded, method is virtual/unreadable, or body is incomplete
+        // so deep neutral-named wrapper chains cannot smuggle unverified move IDs into [approx] output.
+        if (depth > 3 || method.IsVirtual || method.GetMethodBody() is null)
+            return true;
+        if (!visiting.Add(method))
+            return true;
+
+        try
+        {
+            var execMethod = NativeRuleBody.ResolveExecutionMethod(method);
+            if (execMethod is null)
+                return true;
+            var instructions = PatchProcessor.GetOriginalInstructions(execMethod);
+            if (instructions is null)
+                return true;
+            var stateMachineType = execMethod.DeclaringType is { } edt && typeof(IAsyncStateMachine).IsAssignableFrom(edt)
+                ? edt
+                : null;
+            foreach (var inst in instructions)
+            {
+                if (inst.opcode == OpCodes.Stelem_Ref || inst.opcode == OpCodes.Stind_Ref)
+                    return true;
+                if ((inst.opcode == OpCodes.Stfld || inst.opcode == OpCodes.Stsfld)
+                    && inst.operand is FieldInfo fi
+                    && fi.DeclaringType != stateMachineType
+                    && (fi.FieldType == typeof(string) || fi.FieldType == typeof(object)))
+                {
+                    return true;
+                }
+                // Inspect EVERY raw-IL call (including calls inside catch/finally/fault handlers that
+                // NativeRuleBody skips) so delegate/move forwarding cannot hide inside exception handlers.
+                if ((inst.opcode == OpCodes.Call || inst.opcode == OpCodes.Callvirt || inst.opcode == OpCodes.Newobj)
+                    && inst.operand is MethodBase rawCallee)
+                {
+                    if (rawCallee is ConstructorInfo && rawCallee.DeclaringType == typeof(object))
+                        continue;
+                    if (rawCallee.DeclaringType == stateMachineType)
+                        continue;
+                    if (IsDirectSensitiveMoveTarget(rawCallee))
+                        return true;
+                    if (TransitivelyTargetsMoveTransition(rawCallee, visiting, depth + 1))
+                        return true;
+                }
+            }
+
+            var body = NativeRuleBody.Read(method);
+            if (body.Incomplete)
+                return true;
+            foreach (var step in body.Calls)
+            {
+                var callee = step.Call.Method;
+                if (IsDirectSensitiveMoveTarget(callee))
+                    return true;
+                if (TransitivelyTargetsMoveTransition(callee, visiting, depth + 1))
+                    return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+        finally
+        {
+            visiting.Remove(method);
+        }
+    }
+
     internal static string? DescribeFallbackMethod(
         MethodInfo method,
         NativeRuleText? ruleText = null,
         int maxCalls = MaxFallbackCallsPerMethod,
         IReadOnlySet<(int Epoch, int Index, string ActionKey)>? coveredSteps = null)
     {
-        if (!IsEnabled)
-            return null;
-
         // Skip purely cosmetic/UI-text hooks.
         if (method.Name is "ModifyExtraRestSiteHealText")
             return null;
 
         try
         {
-            var body = NativeRuleBody.Read(method);
+            var assumeCombatInProgress = !string.Equals(method.Name, "AfterObtained", StringComparison.Ordinal);
+            var body = NativeRuleBody.Read(method, assumeCombatInProgress: assumeCombatInProgress);
             Func<Value?, string?>? formatter = ruleText is not null ? ruleText.TryFormatValueForFallback : null;
             var liveTerminals = ruleText is not null
                 ? body.Terminals.Where(t => ruleText.AreConditionsLiveForCurrentRun(t.Conditions)).ToArray()
@@ -385,7 +545,7 @@ internal static class MechanismCompatibility
                         continue;
                     }
 
-                    var entry = DecorateWithGuard(callSnippet, step, liveTerminals, body.Incomplete, allStepsSameSemantics, ruleText);
+                    var entry = DecorateWithGuard(callSnippet, step, liveTerminals, body.Incomplete, allStepsSameSemantics, ruleText, method.Name);
                     if (entry is null)
                         continue;
                     if (siteSeen.Add(entry))
@@ -425,7 +585,7 @@ internal static class MechanismCompatibility
                     var returnClauses = new List<string>();
                     foreach (var (ret, val, _) in liveReturns)
                     {
-                        var clause = DecorateReturnWithGuard($"returns {val}", ret.Conditions, ruleText);
+                        var clause = DecorateReturnWithGuard($"returns {val}", ret.Conditions, ruleText, method.Name);
                         if (clause is null)
                             continue;
                         if (!returnClauses.Contains(clause, StringComparer.Ordinal))
@@ -450,9 +610,6 @@ internal static class MechanismCompatibility
         IEnumerable<MethodBase> methods,
         NativeRuleText? ruleText = null)
     {
-        if (!IsEnabled)
-            return ([], false);
-
         List<string>? lines = null;
         var seenMethods = new HashSet<MethodBase>();
         var seenLines = new HashSet<string>(StringComparer.Ordinal);
@@ -490,9 +647,6 @@ internal static class MechanismCompatibility
 
     internal static IReadOnlyList<string> FindExternalHarmonyPatchOwners(IEnumerable<MethodBase> methods)
     {
-        if (!IsEnabled)
-            return [];
-
         HashSet<string>? owners = null;
         var seenMethods = new HashSet<MethodBase>();
         foreach (var rawMethod in methods)
@@ -758,7 +912,24 @@ internal static class MechanismCompatibility
 
         try
         {
-            var body = NativeRuleBody.Read(method);
+            var execMethod = NativeRuleBody.ResolveExecutionMethod(method);
+            var ehClauses = execMethod?.GetMethodBody()?.ExceptionHandlingClauses;
+            if (ehClauses is { Count: > 0 })
+            {
+                var isAsyncStateMachine = execMethod?.DeclaringType is { } edt
+                    && typeof(IAsyncStateMachine).IsAssignableFrom(edt);
+                // Async state machines emit a single outer catch(Exception) wrapper; any other
+                // catch/finally/fault clause may hide non-presentation side effects skipped by NativeRuleBody.
+                if (!isAsyncStateMachine
+                    || ehClauses.Count > 1
+                    || ehClauses[0].Flags != ExceptionHandlingClauseOptions.Clause)
+                {
+                    return false;
+                }
+            }
+
+            var assumeCombatInProgress = !string.Equals(method.Name, "AfterObtained", StringComparison.Ordinal);
+            var body = NativeRuleBody.Read(method, assumeCombatInProgress: assumeCombatInProgress);
             if (body.Incomplete || body.Writes.Count > 0 || body.FieldSteps.Count > 0 || body.OutStores.Count > 0
                 || ContainsExternalArrayStore(method))
                 return false;
@@ -854,7 +1025,8 @@ internal static class MechanismCompatibility
         Terminal[] liveTerminals,
         bool bodyIncomplete,
         bool allStepsSameSemantics,
-        NativeRuleText? ruleText)
+        NativeRuleText? ruleText,
+        string? hookName = null)
     {
         if (step.Conditions.Length == 0)
             return callSnippet;
@@ -869,7 +1041,7 @@ internal static class MechanismCompatibility
 
         if (ruleText is not null)
         {
-            var (guardText, isNever) = ruleText.TryFormatGuardForFallback(step.Conditions);
+            var (guardText, isNever) = ruleText.TryFormatGuardForFallback(step.Conditions, hookName);
             if (isNever)
                 return null;
             if (!string.IsNullOrWhiteSpace(guardText))
@@ -879,13 +1051,13 @@ internal static class MechanismCompatibility
         return $"conditional: {callSnippet}";
     }
 
-    private static string? DecorateReturnWithGuard(string returnSnippet, Test[] conditions, NativeRuleText? ruleText)
+    private static string? DecorateReturnWithGuard(string returnSnippet, Test[] conditions, NativeRuleText? ruleText, string? hookName = null)
     {
         if (conditions.Length == 0)
             return returnSnippet;
         if (ruleText is not null)
         {
-            var (guardText, isNever) = ruleText.TryFormatGuardForFallback(conditions);
+            var (guardText, isNever) = ruleText.TryFormatGuardForFallback(conditions, hookName);
             if (isNever)
                 return null;
             if (!string.IsNullOrWhiteSpace(guardText))
@@ -1274,17 +1446,5 @@ internal static class MechanismCompatibility
             sb.Append(char.ToLowerInvariant(c));
         }
         return sb.ToString().Trim();
-    }
-
-    private static bool ParseEnvFlag(string? raw, bool defaultValue)
-    {
-        if (string.IsNullOrWhiteSpace(raw))
-            return defaultValue;
-        return raw.Trim().ToLowerInvariant() switch
-        {
-            "0" or "false" or "off" or "no" or "strict" => false,
-            "1" or "true" or "on" or "yes" or "compat" => true,
-            _ => defaultValue,
-        };
     }
 }

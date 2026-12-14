@@ -15,14 +15,14 @@ internal static class ItemMechanismReader
 {
     private const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-    private sealed record CardCacheKey(string CardId, int UpgradeLevel, string Language, bool CompatEnabled);
-    private sealed record SimpleCacheKey(string ModelId, string Language, bool CompatEnabled);
+    private sealed record CardCacheKey(string CardId, int UpgradeLevel, string Language);
+    private sealed record SimpleCacheKey(string ModelId, string Language);
 
     private static readonly ConcurrentDictionary<CardCacheKey, (string? Text, MechanismCompleteness Completeness)> CardCache = new();
     private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> PotionCache = new();
     private static readonly ConcurrentDictionary<SimpleCacheKey, string?> RelicCache = new();
-    private static readonly ConcurrentDictionary<(Type ModelType, bool CompatEnabled), Type[]> CardPowerCache = new();
-    private static readonly ConcurrentDictionary<(Type ModelType, bool CompatEnabled), Type[]> PotionPowerCache = new();
+    private static readonly ConcurrentDictionary<Type, Type[]> CardPowerCache = new();
+    private static readonly ConcurrentDictionary<Type, Type[]> PotionPowerCache = new();
     private static readonly ConcurrentDictionary<Type, bool> CardArrowShootCache = new();
     private static readonly ConcurrentDictionary<Type, bool> CardMelodyCache = new();
     private static readonly ConcurrentDictionary<Type, bool> ModelStarsCache = new();
@@ -148,10 +148,9 @@ internal static class ItemMechanismReader
     public static Type[] ReferencedPowers(PotionModel potion)
         => ReferencedPowersFromMethod(potion.GetType(), "OnUse", PotionPowerCache);
 
-    private static Type[] ReferencedPowersFromMethod(Type modelType, string methodName, ConcurrentDictionary<(Type ModelType, bool CompatEnabled), Type[]> cache)
+    private static Type[] ReferencedPowersFromMethod(Type modelType, string methodName, ConcurrentDictionary<Type, Type[]> cache)
     {
-        var cacheKey = (modelType, MechanismCompatibility.IsEnabled);
-        if (cache.TryGetValue(cacheKey, out var cached))
+        if (cache.TryGetValue(modelType, out var cached))
             return cached;
 
         var powers = new HashSet<Type>();
@@ -203,7 +202,7 @@ internal static class ItemMechanismReader
         }
 
         var result = powers.OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
-        cache[cacheKey] = result;
+        cache[modelType] = result;
         return result;
     }
 
@@ -213,16 +212,15 @@ internal static class ItemMechanismReader
     public static (string? Text, MechanismCompleteness Completeness) ReadCardWithCompleteness(CardModel card, string language)
     {
         var cardType = card.GetType();
-        var compat = MechanismCompatibility.IsEnabled;
         (string? Text, MechanismCompleteness Completeness) baseResult;
-        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(cardType)
+        if (MechanismCompatibility.HasInstanceDeclaredMechanism(cardType)
             && MechanismCompatibility.TryReadDeclaredMechanism(cardType, card, language) is { } liveDeclared)
         {
             baseResult = (liveDeclared, MechanismCompleteness.Complete);
         }
         else
         {
-            var key = new CardCacheKey(card.Id.ToString(), card.CurrentUpgradeLevel, language, compat);
+            var key = new CardCacheKey(card.Id.ToString(), card.CurrentUpgradeLevel, language);
             if (!CardCache.TryGetValue(key, out baseResult))
             {
                 string? text = null;
@@ -241,8 +239,7 @@ internal static class ItemMechanismReader
                             var id = card.Id.ToString();
                             if (LoggedGaps.TryAdd(id, 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
                                 Godot.GD.PushWarning($"[sts2agent] Unresolved card rule for {id}: {gap}");
-                            if (compat
-                                && MechanismCompatibility.FindMethodUpToBase(cardType, "OnPlay", typeof(CardModel)) is { } onPlay
+                            if (MechanismCompatibility.FindMethodUpToBase(cardType, "OnPlay", typeof(CardModel)) is { } onPlay
                                 && MechanismCompatibility.DescribeFallbackMethod(onPlay, new NativeRuleText()) is { } fallback)
                             {
                                 var approxLine = $"[approx] On play: {fallback}";
@@ -269,16 +266,13 @@ internal static class ItemMechanismReader
             }
         }
 
-        if (compat)
+        var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+            MechanismCompatibility.CollectInspectableMethods(cardType));
+        if (hasPatches)
         {
-            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
-                MechanismCompatibility.CollectInspectableMethods(cardType));
-            if (hasPatches)
-            {
-                return (
-                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
-                    MechanismCompleteness.Partial);
-            }
+            return (
+                MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                MechanismCompleteness.Partial);
         }
 
         return baseResult;
@@ -290,16 +284,15 @@ internal static class ItemMechanismReader
     public static (string? Text, MechanismCompleteness Completeness) ReadPotionWithCompleteness(PotionModel potion, string language)
     {
         var potionType = potion.GetType();
-        var compat = MechanismCompatibility.IsEnabled;
         (string? Text, MechanismCompleteness Completeness) baseResult;
-        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(potionType)
+        if (MechanismCompatibility.HasInstanceDeclaredMechanism(potionType)
             && MechanismCompatibility.TryReadDeclaredMechanism(potionType, potion, language) is { } liveDeclared)
         {
             baseResult = (liveDeclared, MechanismCompleteness.Complete);
         }
         else
         {
-            var key = new SimpleCacheKey(potion.Id.ToString(), language, compat);
+            var key = new SimpleCacheKey(potion.Id.ToString(), language);
             if (!PotionCache.TryGetValue(key, out baseResult))
             {
                 string? text = null;
@@ -328,16 +321,13 @@ internal static class ItemMechanismReader
             }
         }
 
-        if (compat)
+        var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+            MechanismCompatibility.CollectInspectableMethods(potionType));
+        if (hasPatches)
         {
-            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
-                MechanismCompatibility.CollectInspectableMethods(potionType));
-            if (hasPatches)
-            {
-                return (
-                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
-                    MechanismCompleteness.Partial);
-            }
+            return (
+                MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                MechanismCompleteness.Partial);
         }
 
         return baseResult;
@@ -345,7 +335,7 @@ internal static class ItemMechanismReader
 
     public static string? ReadRelic(RelicModel relic, string language)
     {
-        var key = new SimpleCacheKey(relic.Id.ToString(), language, MechanismCompatibility.IsEnabled);
+        var key = new SimpleCacheKey(relic.Id.ToString(), language);
         if (RelicCache.TryGetValue(key, out var cached))
             return cached;
 

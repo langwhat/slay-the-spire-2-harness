@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Annotated, Literal, Self
+from typing import Annotated, Literal, Self, cast
 
 from pydantic import (
     MISSING,
@@ -14,6 +14,8 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
     field_validator,
     model_validator,
 )
@@ -794,6 +796,31 @@ class PublicMap(WireModel):
     elites_fought_this_act: tuple[Nonempty, ...] = ()
     normal_combats_this_act: Annotated[int, Field(ge=0)] | None = None
     weak_encounters_in_act: Annotated[int, Field(ge=0)] | None = None
+
+    @field_validator("unknown_event_pool", mode="wrap")
+    @classmethod
+    def _normalize_null_unknown_event_pool(
+        cls,
+        value: object,
+        handler: ValidatorFunctionWrapHandler,
+        info: ValidationInfo,
+    ) -> object:
+        if value is None:
+            return MISSING
+        if info.mode == "json" and isinstance(value, Mapping):
+            normalized: dict[object, object] = dict(cast(Mapping[object, object], value))
+            eligible = normalized.get("eligible_events")
+            if isinstance(eligible, list):
+                normalized["eligible_events"] = tuple(cast(list[object], eligible))
+            return handler(normalized)
+        return handler(value)
+
+    def without_unknown_event_pool(self) -> Self:
+        if self.unknown_event_pool is MISSING and "unknown_event_pool" not in self.model_fields_set:
+            return self
+        copied = self.model_copy(update={"unknown_event_pool": MISSING})
+        copied.model_fields_set.discard("unknown_event_pool")
+        return copied
 
 
 class MapNode(WireModel):

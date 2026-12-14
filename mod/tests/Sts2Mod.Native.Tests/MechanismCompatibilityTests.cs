@@ -22,17 +22,12 @@ using Xunit;
 
 namespace Sts2Mod.Native.Tests;
 
-public sealed class MechanismCompatibilityTests : IDisposable
+public sealed class MechanismCompatibilityTests
 {
-    private readonly IDisposable _compatScope;
-
     public MechanismCompatibilityTests()
     {
         NativeTestBootstrap.EnsureModelDb();
-        _compatScope = MechanismCompatibility.OverrideForTesting(true);
     }
-
-    public void Dispose() => _compatScope.Dispose();
 
     [Fact]
     public void VanillaSnapshot_CapturesAllCanonicalModelsWhenRequested()
@@ -158,69 +153,46 @@ public sealed class MechanismCompatibilityTests : IDisposable
     }
 
     [Fact]
-    public void VanillaCompleteModels_ProduceIdenticalTextInCompatAndStrictModes()
+    public void VanillaCompleteModels_ExtractCleanlyWithoutApprox()
     {
-        var (compatThorns, compatCompleteness) = PowerMechanismReader.ReadWithCompleteness(typeof(ThornsPower), "eng");
-        Assert.Equal(MechanismCompleteness.Complete, compatCompleteness);
-        Assert.NotNull(compatThorns);
+        var (thornsText, thornsCompleteness) = PowerMechanismReader.ReadWithCompleteness(typeof(ThornsPower), "eng");
+        Assert.Equal(MechanismCompleteness.Complete, thornsCompleteness);
+        Assert.NotNull(thornsText);
+        Assert.DoesNotContain("[approx]", thornsText!, StringComparison.Ordinal);
 
-        var (compatOrichalcum, compatRelicComp) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<Orichalcum>(), "eng");
-        Assert.Equal(MechanismCompleteness.Complete, compatRelicComp);
-        Assert.NotNull(compatOrichalcum);
-
-        using var _ = MechanismCompatibility.OverrideForTesting(false);
-        var (strictThorns, strictCompleteness) = PowerMechanismReader.ReadWithCompleteness(typeof(ThornsPower), "eng");
-        var (strictOrichalcum, strictRelicComp) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<Orichalcum>(), "eng");
-
-        Assert.Equal(strictThorns, compatThorns);
-        Assert.Equal(strictCompleteness, compatCompleteness);
-        Assert.Equal(strictOrichalcum, compatOrichalcum);
-        Assert.Equal(strictRelicComp, compatRelicComp);
+        var (orichalcumText, relicCompleteness) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<Orichalcum>(), "eng");
+        Assert.Equal(MechanismCompleteness.Complete, relicCompleteness);
+        Assert.NotNull(orichalcumText);
+        Assert.DoesNotContain("[approx]", orichalcumText!, StringComparison.Ordinal);
     }
 
     [Fact]
-    public void VanillaGappedRelicAndPower_ExtractPartialFallbackInCompatAndNullInStrict()
+    public void VanillaGappedRelicAndPower_ExtractPartialFallback()
     {
         // MawBank has unresolved conditions/hooks (AfterRoomEntered/condition, AfterItemPurchased);
-        // compat produces a Partial fallback while strict mode withholds it.
+        // compatibility extraction degrades to a Partial fallback.
         var mawBank = ModelDb.Relic<MawBank>();
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (compatRelic, compatRelicComp) = RelicMechanismReader.ReadWithCompleteness(mawBank, "eng");
-            Assert.Equal(MechanismCompleteness.Partial, compatRelicComp);
-            Assert.NotNull(compatRelic);
-            Assert.Contains("[approx]", compatRelic!, StringComparison.Ordinal);
-            Assert.Contains("GainGold", compatRelic!, StringComparison.Ordinal);
+        var (compatRelic, compatRelicComp) = RelicMechanismReader.ReadWithCompleteness(mawBank, "eng");
+        Assert.Equal(MechanismCompleteness.Partial, compatRelicComp);
+        Assert.NotNull(compatRelic);
+        Assert.Contains("[approx]", compatRelic!, StringComparison.Ordinal);
+        Assert.Contains("GainGold", compatRelic!, StringComparison.Ordinal);
 
-            // CoveredPower has gaps on InterceptPower registration helpers; compat produces a Partial fallback
-            // naming the unresolved calls so GameObserver preserves the native hover-tip alongside it.
-            var (compatPower, compatPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(CoveredPower), "eng");
-            Assert.Equal(MechanismCompleteness.Partial, compatPowerComp);
-            Assert.NotNull(compatPower);
-            Assert.Contains("[approx]", compatPower!, StringComparison.Ordinal);
-            Assert.Contains("AddCoveredCreature", compatPower!, StringComparison.Ordinal);
+        // CoveredPower has gaps on InterceptPower registration helpers; compatibility extraction produces a Partial fallback
+        // naming the unresolved calls so GameObserver preserves the native hover-tip alongside it.
+        var (compatPower, compatPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(CoveredPower), "eng");
+        Assert.Equal(MechanismCompleteness.Partial, compatPowerComp);
+        Assert.NotNull(compatPower);
+        Assert.Contains("[approx]", compatPower!, StringComparison.Ordinal);
+        Assert.Contains("AddCoveredCreature", compatPower!, StringComparison.Ordinal);
 
-            // Synthetic gapped power calling CreatureCmd.Damage(..., ValueProp.Unpowered) preserves enum formatting
-            // in the [approx] fallback while strict mode withholds it.
-            var (compatUnpowered, compatUnpoweredComp) = PowerMechanismReader.ReadWithCompleteness(typeof(SyntheticGappedUnpoweredDamagePower), "eng");
-            Assert.Equal(MechanismCompleteness.Partial, compatUnpoweredComp);
-            Assert.NotNull(compatUnpowered);
-            Assert.Contains("[approx]", compatUnpowered!, StringComparison.Ordinal);
-            Assert.Contains("Unpowered", compatUnpowered!, StringComparison.Ordinal);
-        }
-
-        using (MechanismCompatibility.OverrideForTesting(false))
-        {
-            var (strictRelic, strictRelicComp) = RelicMechanismReader.ReadWithCompleteness(mawBank, "eng");
-            var (strictPower, strictPowerComp) = PowerMechanismReader.ReadWithCompleteness(typeof(CoveredPower), "eng");
-            var (strictUnpowered, strictUnpoweredComp) = PowerMechanismReader.ReadWithCompleteness(typeof(SyntheticGappedUnpoweredDamagePower), "eng");
-            Assert.Null(strictRelic);
-            Assert.Equal(MechanismCompleteness.Complete, strictRelicComp);
-            Assert.Null(strictPower);
-            Assert.Equal(MechanismCompleteness.Complete, strictPowerComp);
-            Assert.Null(strictUnpowered);
-            Assert.Equal(MechanismCompleteness.Complete, strictUnpoweredComp);
-        }
+        // Synthetic gapped power calling CreatureCmd.Damage(..., ValueProp.Unpowered) preserves enum formatting
+        // in the [approx] fallback.
+        var (compatUnpowered, compatUnpoweredComp) = PowerMechanismReader.ReadWithCompleteness(typeof(SyntheticGappedUnpoweredDamagePower), "eng");
+        Assert.Equal(MechanismCompleteness.Partial, compatUnpoweredComp);
+        Assert.NotNull(compatUnpowered);
+        Assert.Contains("[approx]", compatUnpowered!, StringComparison.Ordinal);
+        Assert.Contains("Unpowered", compatUnpowered!, StringComparison.Ordinal);
     }
 
     private sealed class SyntheticGappedUnpoweredDamagePower : PowerModel
@@ -265,9 +237,6 @@ public sealed class MechanismCompatibilityTests : IDisposable
         // Throwing method falls back to attribute instead of crashing.
         var (safeText, _) = PowerMechanismReader.ReadWithCompleteness(typeof(ModThrowingMethodDeclaredPower), "eng");
         Assert.Equal("Fallback attribute text.", safeText);
-
-        using var _ = MechanismCompatibility.OverrideForTesting(false);
-        Assert.Null(PowerMechanismReader.Read(typeof(ModAttributeDeclaredPower), "eng"));
     }
 
     [Fact]
@@ -539,12 +508,12 @@ public sealed class MechanismCompatibilityTests : IDisposable
     }
 
     [Fact]
-    public void EnemyFallbackMove_SurfacesApproxMoveInCompatAndOmitsInStrict()
+    public void EnemyFallbackMove_SurfacesApproxMoveForUnmodeledMove()
     {
         var monster = (ModPartialMoveMonster)new ModPartialMoveMonster().ToMutable();
         monster.SetUpForCombat();
 
-        var (compatText, compatGaps, _, _, _) = EnemyMechanismReader.DescribeWithDetails(monster, allowCompatFallback: true);
+        var (compatText, compatGaps, _, _, _) = EnemyMechanismReader.DescribeWithDetails(monster);
         Assert.NotEmpty(compatGaps);
         Assert.NotNull(compatText);
         Assert.Contains("KNOWN_MOVE", compatText!, StringComparison.Ordinal);
@@ -552,12 +521,6 @@ public sealed class MechanismCompatibilityTests : IDisposable
         Assert.Contains("[approx]", compatText!, StringComparison.Ordinal);
         Assert.Contains("CustomUnmodeledAction", compatText!, StringComparison.Ordinal);
         Assert.Equal(MechanismCompleteness.Partial, EnemyMechanismReader.ClassifyCompleteness(compatText, compatGaps.Count));
-
-        var (strictText, strictGaps) = EnemyMechanismReader.Describe(monster);
-        Assert.NotEmpty(strictGaps);
-        Assert.NotNull(strictText);
-        Assert.Contains("KNOWN_MOVE", strictText!, StringComparison.Ordinal);
-        Assert.DoesNotContain("CUSTOM_MOVE:", strictText!, StringComparison.Ordinal);
     }
 
     // Duck-typed attribute in an arbitrary namespace (zero dependency on Sts2Mod).

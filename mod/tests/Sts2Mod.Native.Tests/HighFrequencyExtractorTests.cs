@@ -14,7 +14,8 @@ using Sts2Mod.Core.Observation;
 using Sts2Mod.Observation;
 using Xunit;
 
-namespace Sts2Mod.Native.Tests;
+namespace Sts2Mod.Native.Tests
+{
 
 public sealed class HighFrequencyExtractorTests
 {
@@ -68,25 +69,13 @@ public sealed class HighFrequencyExtractorTests
         var option = MakeOption(activeEvent, activeEvent.Choose);
         var offered = new List<EnchantmentModel>();
 
-        // Compatibility mode emits a partial fallback summary while still withholding unverified modifier previews.
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (compatSummary, compatCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
-                activeEvent, [("Choose", option)], false, (_, enchantment) => offered.Add(enchantment));
-
-            Assert.NotNull(compatSummary);
-            Assert.Contains("[approx]", compatSummary!, StringComparison.Ordinal);
-            Assert.Equal(MechanismCompleteness.Partial, compatCompleteness);
-            Assert.Empty(offered);
-        }
-
-        // Strict mode omits the unresolved option entirely.
-        using var _ = MechanismCompatibility.OverrideForTesting(false);
-        var (strictSummary, strictCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+        // Compatibility extraction emits a partial fallback summary while still withholding unverified modifier previews.
+        var (compatSummary, compatCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
             activeEvent, [("Choose", option)], false, (_, enchantment) => offered.Add(enchantment));
 
-        Assert.Null(strictSummary);
-        Assert.Equal(MechanismCompleteness.Unavailable, strictCompleteness);
+        Assert.NotNull(compatSummary);
+        Assert.Contains("[approx]", compatSummary!, StringComparison.Ordinal);
+        Assert.Equal(MechanismCompleteness.Partial, compatCompleteness);
         Assert.Empty(offered);
     }
 
@@ -508,39 +497,24 @@ public sealed class HighFrequencyExtractorTests
         Assert.DoesNotContain("while the shop inventory is closed", missingTargetText!, StringComparison.Ordinal);
 
         var missingTargetEvent = new SyntheticFakeMerchantMissingTargetMethod();
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (compatText, compatCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
-                missingTargetEvent,
-                [],
-                isFakeMerchant: true);
-            Assert.Equal(MechanismCompleteness.Partial, compatCompleteness);
-            Assert.NotNull(compatText);
-        }
-
-        using (MechanismCompatibility.OverrideForTesting(false))
-        {
-            var (strictText, strictCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
-                missingTargetEvent,
-                [],
-                isFakeMerchant: true);
-            Assert.Equal(MechanismCompleteness.Unavailable, strictCompleteness);
-            Assert.Null(strictText);
-        }
+        var (compatText, compatCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+            missingTargetEvent,
+            [],
+            isFakeMerchant: true);
+        Assert.Equal(MechanismCompleteness.Partial, compatCompleteness);
+        Assert.NotNull(compatText);
+        Assert.StartsWith("[approx] ", compatText!, StringComparison.Ordinal);
 
         // 2. Conditional combat entry -> rejected with gap and never Complete.
         var (conditionalText, conditionalGap) =
             EventMechanismReader.DescribeFakeMerchant(typeof(SyntheticFakeMerchantConditionalCombat));
         Assert.Null(conditionalText);
         Assert.Equal("conditional-or-missing-combat-entry", conditionalGap);
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (_, conditionalCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
-                new SyntheticFakeMerchantConditionalCombat(),
-                [],
-                isFakeMerchant: true);
-            Assert.NotEqual(MechanismCompleteness.Complete, conditionalCompleteness);
-        }
+        var (_, conditionalCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+            new SyntheticFakeMerchantConditionalCombat(),
+            [],
+            isFakeMerchant: true);
+        Assert.NotEqual(MechanismCompleteness.Complete, conditionalCompleteness);
 
         // 3. Unrecognized reward Add on the combat reward list -> flagged with gap and degraded to Partial.
         var (extraAddText, extraAddGap) =
@@ -548,14 +522,11 @@ public sealed class HighFrequencyExtractorTests
         Assert.NotNull(extraAddGap);
         Assert.Contains("unrecognized-reward-add", extraAddGap!, StringComparison.Ordinal);
         Assert.NotNull(extraAddText);
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (_, extraAddCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
-                new SyntheticFakeMerchantUnrecognizedRewardAdd(),
-                [],
-                isFakeMerchant: true);
-            Assert.Equal(MechanismCompleteness.Partial, extraAddCompleteness);
-        }
+        var (_, extraAddCompleteness) = EventMechanismReader.ReadEventWithCompleteness(
+            new SyntheticFakeMerchantUnrecognizedRewardAdd(),
+            [],
+            isFakeMerchant: true);
+        Assert.Equal(MechanismCompleteness.Partial, extraAddCompleteness);
     }
 
     private sealed class SyntheticFakeMerchantMissingTargetMethod : EventModel
@@ -611,7 +582,7 @@ public sealed class HighFrequencyExtractorTests
     }
 
     [Fact]
-    public void Tier1AndTier2MacroRelics_ExtractCleanlyInBothCompatAndStrictMode()
+    public void Tier1AndTier2MacroRelics_ExtractCleanly()
     {
         var cases = new (Type RelicType, string[] ExpectedSnippets)[]
         {
@@ -656,27 +627,15 @@ public sealed class HighFrequencyExtractorTests
                 Assert.Contains(snippet, text, StringComparison.Ordinal);
 
             var canonical = ModelDb.GetByIdOrNull<RelicModel>(ModelDb.GetId(relicType))!;
-            string? compatText;
-            using (MechanismCompatibility.OverrideForTesting(true))
-            {
-                var (cText, compatComp) = RelicMechanismReader.ReadWithCompleteness(canonical, "eng");
-                Assert.Equal(MechanismCompleteness.Complete, compatComp);
-                Assert.NotNull(cText);
-                Assert.DoesNotContain("[approx]", cText!, StringComparison.Ordinal);
-                compatText = cText;
-            }
-
-            using (MechanismCompatibility.OverrideForTesting(false))
-            {
-                var (strictText, strictComp) = RelicMechanismReader.ReadWithCompleteness(canonical, "eng");
-                Assert.Equal(MechanismCompleteness.Complete, strictComp);
-                Assert.Equal(compatText, strictText);
-            }
+            var (cText, compatComp) = RelicMechanismReader.ReadWithCompleteness(canonical, "eng");
+            Assert.Equal(MechanismCompleteness.Complete, compatComp);
+            Assert.NotNull(cText);
+            Assert.DoesNotContain("[approx]", cText!, StringComparison.Ordinal);
         }
     }
 
     [Fact]
-    public void Tier3CombatRelicsAndPowers_ExtractCleanlyInBothCompatAndStrictMode()
+    public void Tier3CombatRelicsAndPowers_ExtractCleanly()
     {
         var relicCases = new (Type RelicType, string[] ExpectedSnippets)[]
         {
@@ -696,22 +655,10 @@ public sealed class HighFrequencyExtractorTests
                 Assert.Contains(snippet, text, StringComparison.Ordinal);
 
             var canonical = ModelDb.GetByIdOrNull<RelicModel>(ModelDb.GetId(relicType))!;
-            string? compatText;
-            using (MechanismCompatibility.OverrideForTesting(true))
-            {
-                var (cText, compatComp) = RelicMechanismReader.ReadWithCompleteness(canonical, "eng");
-                Assert.Equal(MechanismCompleteness.Complete, compatComp);
-                Assert.NotNull(cText);
-                Assert.DoesNotContain("[approx]", cText!, StringComparison.Ordinal);
-                compatText = cText;
-            }
-
-            using (MechanismCompatibility.OverrideForTesting(false))
-            {
-                var (strictText, strictComp) = RelicMechanismReader.ReadWithCompleteness(canonical, "eng");
-                Assert.Equal(MechanismCompleteness.Complete, strictComp);
-                Assert.Equal(compatText, strictText);
-            }
+            var (cText, compatComp) = RelicMechanismReader.ReadWithCompleteness(canonical, "eng");
+            Assert.Equal(MechanismCompleteness.Complete, compatComp);
+            Assert.NotNull(cText);
+            Assert.DoesNotContain("[approx]", cText!, StringComparison.Ordinal);
         }
 
         var powerCases = new (Type PowerType, string[] ExpectedSnippets)[]
@@ -735,47 +682,26 @@ public sealed class HighFrequencyExtractorTests
             foreach (var snippet in snippets)
                 Assert.Contains(snippet, descText!, StringComparison.Ordinal);
 
-            string? compatText;
-            using (MechanismCompatibility.OverrideForTesting(true))
-            {
-                var (cText, compatComp) = PowerMechanismReader.ReadWithCompleteness(powerType, "eng");
-                Assert.Equal(MechanismCompleteness.Complete, compatComp);
-                Assert.NotNull(cText);
-                Assert.DoesNotContain("[approx]", cText!, StringComparison.Ordinal);
-                compatText = cText;
-            }
-
-            using (MechanismCompatibility.OverrideForTesting(false))
-            {
-                var (strictText, strictComp) = PowerMechanismReader.ReadWithCompleteness(powerType, "eng");
-                Assert.Equal(MechanismCompleteness.Complete, strictComp);
-                Assert.Equal(compatText, strictText);
-            }
+            var (cText, compatComp) = PowerMechanismReader.ReadWithCompleteness(powerType, "eng");
+            Assert.Equal(MechanismCompleteness.Complete, compatComp);
+            Assert.NotNull(cText);
+            Assert.DoesNotContain("[approx]", cText!, StringComparison.Ordinal);
         }
 
-        // Explicit fail-closed controls that must remain Partial in compat and withheld in strict mode.
-        using (MechanismCompatibility.OverrideForTesting(true))
+        // Explicit fail-closed controls that must remain Partial.
+        var (crossbowCompat, crossbowComp) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<Crossbow>(), "eng");
+        Assert.Equal(MechanismCompleteness.Partial, crossbowComp);
+        Assert.NotNull(crossbowCompat);
+        foreach (var partialPower in new[] { typeof(InsatiableDominionPower), typeof(PlowPower) })
         {
-            var (crossbowCompat, crossbowComp) = RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<Crossbow>(), "eng");
-            Assert.Equal(MechanismCompleteness.Partial, crossbowComp);
-            Assert.NotNull(crossbowCompat);
-            foreach (var partialPower in new[] { typeof(InsatiableDominionPower), typeof(PlowPower) })
-            {
-                var (pCompat, pComp) = PowerMechanismReader.ReadWithCompleteness(partialPower, "eng");
-                Assert.Equal(MechanismCompleteness.Partial, pComp);
-                Assert.NotNull(pCompat);
-            }
-        }
-        using (MechanismCompatibility.OverrideForTesting(false))
-        {
-            Assert.Null(RelicMechanismReader.ReadWithCompleteness(ModelDb.Relic<Crossbow>(), "eng").Text);
-            Assert.Null(PowerMechanismReader.ReadWithCompleteness(typeof(InsatiableDominionPower), "eng").Text);
-            Assert.Null(PowerMechanismReader.ReadWithCompleteness(typeof(PlowPower), "eng").Text);
+            var (pCompat, pComp) = PowerMechanismReader.ReadWithCompleteness(partialPower, "eng");
+            Assert.Equal(MechanismCompleteness.Partial, pComp);
+            Assert.NotNull(pCompat);
         }
     }
 
     [Fact]
-    public void Tier4Events_WuppyPunchOffAndLanternKey_ExtractCleanlyInStrictAndCompatMode()
+    public void Tier4Events_WuppyPunchOffAndLanternKey_ExtractCleanly()
     {
         var wuppy = ModelDb.Event<WuppyInTrouble>();
         var (wuppyText, wuppyGaps) = EventMechanismReader.DescribeEventTypeForProbe(wuppy.GetType());
@@ -793,7 +719,7 @@ public sealed class HighFrequencyExtractorTests
         var ignoreLine = Assert.Single(wuppyLines, l => l.StartsWith("Ignore:", StringComparison.Ordinal));
         Assert.Contains("potion reward", ignoreLine, StringComparison.Ordinal);
 
-        // Public ReadEventWithCompleteness verification in both explicit compat and explicit strict modes.
+        // Public ReadEventWithCompleteness verification.
         var wuppyMut = wuppy.ToMutable();
         var wuppyOpts = new (string Title, EventOption Option)[]
         {
@@ -816,45 +742,23 @@ public sealed class HighFrequencyExtractorTests
             ("Keep", MakeOption(lanternMut, lanternMut.GetType().GetMethod("KeepTheKey", NonPublicInstance)!.CreateDelegate<Func<Task>>(lanternMut))),
         };
 
-        string? wuppyPubCompat;
-        string? punchPubCompat;
-        string? lanternPubCompat;
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (wText, wComp) = EventMechanismReader.ReadEventWithCompleteness(wuppyMut, wuppyOpts, false);
-            Assert.Equal(MechanismCompleteness.Complete, wComp);
-            Assert.NotNull(wText);
-            Assert.Contains("CARD.INJURY", wText!, StringComparison.Ordinal);
-            Assert.Contains("RELIC.WUPPY (MaxHp=60)", wText!, StringComparison.Ordinal);
-            Assert.Contains("RELIC.WUPPY (MaxHp=30)", wText!, StringComparison.Ordinal);
-            wuppyPubCompat = wText;
+        var (wText, wComp) = EventMechanismReader.ReadEventWithCompleteness(wuppyMut, wuppyOpts, false);
+        Assert.Equal(MechanismCompleteness.Complete, wComp);
+        Assert.NotNull(wText);
+        Assert.Contains("CARD.INJURY", wText!, StringComparison.Ordinal);
+        Assert.Contains("RELIC.WUPPY (MaxHp=60)", wText!, StringComparison.Ordinal);
+        Assert.Contains("RELIC.WUPPY (MaxHp=30)", wText!, StringComparison.Ordinal);
 
-            var (pText, pComp) = EventMechanismReader.ReadEventWithCompleteness(punchMut, punchOpts, false);
-            Assert.Equal(MechanismCompleteness.Complete, pComp);
-            Assert.Contains("ENCOUNTER.PUNCH_OFF_EVENT_ENCOUNTER", pText!, StringComparison.Ordinal);
-            Assert.Contains("relic reward", pText!, StringComparison.Ordinal);
-            Assert.Contains("potion reward", pText!, StringComparison.Ordinal);
-            punchPubCompat = pText;
+        var (pText, pComp) = EventMechanismReader.ReadEventWithCompleteness(punchMut, punchOpts, false);
+        Assert.Equal(MechanismCompleteness.Complete, pComp);
+        Assert.Contains("ENCOUNTER.PUNCH_OFF_EVENT_ENCOUNTER", pText!, StringComparison.Ordinal);
+        Assert.Contains("relic reward", pText!, StringComparison.Ordinal);
+        Assert.Contains("potion reward", pText!, StringComparison.Ordinal);
 
-            var (lText, lComp) = EventMechanismReader.ReadEventWithCompleteness(lanternMut, lanternOpts, false);
-            Assert.Equal(MechanismCompleteness.Complete, lComp);
-            Assert.Contains("ENCOUNTER.MYSTERIOUS_KNIGHT_EVENT_ENCOUNTER", lText!, StringComparison.Ordinal);
-            Assert.Contains("CARD.LANTERN_KEY", lText!, StringComparison.Ordinal);
-            lanternPubCompat = lText;
-        }
-
-        using (MechanismCompatibility.OverrideForTesting(false))
-        {
-            var (wuppyPubStrict, wuppyPubStrictComp) = EventMechanismReader.ReadEventWithCompleteness(wuppyMut, wuppyOpts, false);
-            Assert.Equal(MechanismCompleteness.Complete, wuppyPubStrictComp);
-            Assert.Equal(wuppyPubCompat, wuppyPubStrict);
-            var (punchPubStrict, punchPubStrictComp) = EventMechanismReader.ReadEventWithCompleteness(punchMut, punchOpts, false);
-            Assert.Equal(MechanismCompleteness.Complete, punchPubStrictComp);
-            Assert.Equal(punchPubCompat, punchPubStrict);
-            var (lanternPubStrict, lanternPubStrictComp) = EventMechanismReader.ReadEventWithCompleteness(lanternMut, lanternOpts, false);
-            Assert.Equal(MechanismCompleteness.Complete, lanternPubStrictComp);
-            Assert.Equal(lanternPubCompat, lanternPubStrict);
-        }
+        var (lText, lComp) = EventMechanismReader.ReadEventWithCompleteness(lanternMut, lanternOpts, false);
+        Assert.Equal(MechanismCompleteness.Complete, lComp);
+        Assert.Contains("ENCOUNTER.MYSTERIOUS_KNIGHT_EVENT_ENCOUNTER", lText!, StringComparison.Ordinal);
+        Assert.Contains("CARD.LANTERN_KEY", lText!, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -862,34 +766,18 @@ public sealed class HighFrequencyExtractorTests
     {
         // 0. B1: AfterObtained preserves real out-of-combat branch AND still emits alongside unresolved later macro hooks.
         var outOfCombatRelic = new SyntheticOutOfCombatAfterObtainedRelic();
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (cText, cComp) = RelicMechanismReader.ReadWithCompleteness(outOfCombatRelic, "eng");
-            Assert.Equal(MechanismCompleteness.Complete, cComp);
-            Assert.Contains("if outside combat", cText!, StringComparison.Ordinal);
-            Assert.Contains("42 Gold", cText!, StringComparison.Ordinal);
-        }
-        using (MechanismCompatibility.OverrideForTesting(false))
-        {
-            var (sText, sComp) = RelicMechanismReader.ReadWithCompleteness(outOfCombatRelic, "eng");
-            Assert.Equal(MechanismCompleteness.Complete, sComp);
-            Assert.Contains("if outside combat", sText!, StringComparison.Ordinal);
-            Assert.Contains("42 Gold", sText!, StringComparison.Ordinal);
-        }
-        var unresolvedPlusObtained = new SyntheticUnresolvedPricePlusAfterObtainedRelic();
-        using (MechanismCompatibility.OverrideForTesting(true))
-        {
-            var (cText, cComp) = RelicMechanismReader.ReadWithCompleteness(unresolvedPlusObtained, "eng");
-            Assert.Equal(MechanismCompleteness.Partial, cComp);
-            Assert.Contains("42 Gold", cText!, StringComparison.Ordinal);
-            Assert.Contains("[approx]", cText!, StringComparison.Ordinal);
-        }
-        using (MechanismCompatibility.OverrideForTesting(false))
-        {
-            Assert.Null(RelicMechanismReader.ReadWithCompleteness(unresolvedPlusObtained, "eng").Text);
-        }
+        var (outOfCombatText, outOfCombatComp) = RelicMechanismReader.ReadWithCompleteness(outOfCombatRelic, "eng");
+        Assert.Equal(MechanismCompleteness.Complete, outOfCombatComp);
+        Assert.Contains("if outside combat", outOfCombatText!, StringComparison.Ordinal);
+        Assert.Contains("42 Gold", outOfCombatText!, StringComparison.Ordinal);
 
-        // 1. All fail-closed synthetic relics (I2–I7, I14) MUST record gaps, stay non-Complete in compat, and return null in strict.
+        var unresolvedPlusObtained = new SyntheticUnresolvedPricePlusAfterObtainedRelic();
+        var (unresolvedText, unresolvedComp) = RelicMechanismReader.ReadWithCompleteness(unresolvedPlusObtained, "eng");
+        Assert.Equal(MechanismCompleteness.Partial, unresolvedComp);
+        Assert.Contains("42 Gold", unresolvedText!, StringComparison.Ordinal);
+        Assert.Contains("[approx]", unresolvedText!, StringComparison.Ordinal);
+
+        // 1. All fail-closed synthetic relics (I2–I7, I14) MUST record gaps and stay non-Complete.
         var failClosedRelics = new RelicModel[]
         {
             new SyntheticUnsupportedPriceRelic(),
@@ -913,16 +801,8 @@ public sealed class HighFrequencyExtractorTests
         {
             var (descText, gaps) = RelicMechanismReader.Describe(relic.GetType());
             Assert.True(gaps.Count > 0, $"{relic.GetType().Name} should have failed closed with a gap, got text: {descText}");
-            using (MechanismCompatibility.OverrideForTesting(true))
-            {
-                var (_, compatComp) = RelicMechanismReader.ReadWithCompleteness(relic, "eng");
-                Assert.NotEqual(MechanismCompleteness.Complete, compatComp);
-            }
-            using (MechanismCompatibility.OverrideForTesting(false))
-            {
-                var (strictText, _) = RelicMechanismReader.ReadWithCompleteness(relic, "eng");
-                Assert.Null(strictText);
-            }
+            var (_, compatComp) = RelicMechanismReader.ReadWithCompleteness(relic, "eng");
+            Assert.NotEqual(MechanismCompleteness.Complete, compatComp);
         }
 
         // 2. Multi-branch TryModifyRewards MUST preserve distinct per-site guards; stolen-back GoldReward distinguishes 3rd param.
@@ -957,10 +837,7 @@ public sealed class HighFrequencyExtractorTests
             var (pText, pGaps) = PowerMechanismReader.Describe(badPower, includeMultiplayerScale: true);
             Assert.True(pGaps.Count > 0, $"{badPower.Name} should have failed closed, got: {pText}");
             Assert.Null(pText);
-            using (MechanismCompatibility.OverrideForTesting(false))
-            {
-                Assert.Null(PowerMechanismReader.ReadWithCompleteness(badPower, "eng").Text);
-            }
+            Assert.NotEqual(MechanismCompleteness.Complete, PowerMechanismReader.ReadWithCompleteness(badPower, "eng").Completeness);
         }
 
         // 5. Event fail-closed controls (I1, I8, I9, I10) verified via BOTH Probe and public ReadEventWithCompleteness.
@@ -982,16 +859,8 @@ public sealed class HighFrequencyExtractorTests
             var (evText, evGaps) = EventMechanismReader.DescribeEventTypeForProbe(ev.GetType());
             Assert.True(evGaps.Count > 0, $"{ev.GetType().Name} should have failed closed, got: {evText}");
             var opt = MakeOption(ev, ev.GetType().GetMethod(methodName, NonPublicInstance)!.CreateDelegate<Func<Task>>(ev));
-            using (MechanismCompatibility.OverrideForTesting(true))
-            {
-                var (_, pubComp) = EventMechanismReader.ReadEventWithCompleteness(ev, [("Opt", opt)], false);
-                Assert.NotEqual(MechanismCompleteness.Complete, pubComp);
-            }
-            using (MechanismCompatibility.OverrideForTesting(false))
-            {
-                var (pubStrictText, _) = EventMechanismReader.ReadEventWithCompleteness(ev, [("Opt", opt)], false);
-                Assert.Null(pubStrictText);
-            }
+            var (_, pubComp) = EventMechanismReader.ReadEventWithCompleteness(ev, [("Opt", opt)], false);
+            Assert.NotEqual(MechanismCompleteness.Complete, pubComp);
         }
     }
 
@@ -1644,5 +1513,1868 @@ public sealed class HighFrequencyExtractorTests
             };
             await RewardsCmd.OfferCustom(Owner!, [reward]);
         }
+    }
+
+    [Fact]
+    public void StandaloneStunPower_RejectsHiddenIntentFollowUpMove()
+    {
+        // Pure HiddenIntent, inline split-branch, helper-constructed split-branch, and wrapper-helper Stun
+        // must all fail closed and never leak hidden move IDs in exact or compat [approx] output.
+        foreach (var powerType in new[]
+        {
+            typeof(SyntheticStunToHiddenMovePower),
+            typeof(SyntheticStunToSplitHiddenMovePower),
+            typeof(SyntheticStunToHelperHiddenMovePower),
+            typeof(SyntheticStunToOutParamHiddenMovePower),
+            typeof(SyntheticStunToCtorHolderHiddenMovePower),
+            typeof(SyntheticStunToArrayFillHiddenMovePower),
+            typeof(SyntheticStunToFinallyHiddenMovePower),
+            typeof(SyntheticStunToDisposableFinallyHiddenMovePower),
+            typeof(SyntheticStunToEnumeratorInterfaceHiddenMovePower),
+            typeof(SyntheticStunToDisposableBodyHiddenMovePower),
+            typeof(SyntheticDualBranchInheritedHiddenMovePower),
+            typeof(SyntheticBaseClassCastOverriddenByDerivedPower),
+            typeof(SyntheticLinqSelectHiddenMovePower),
+            typeof(SyntheticForeachCastBeforeStunPower),
+            typeof(SyntheticDealerMonsterCastMismatchPower),
+            typeof(SyntheticUnconditionalStunAfterIsInstPower),
+            typeof(SyntheticPostStunCastPower),
+            typeof(SyntheticWrappedStunToHiddenMovePower),
+            typeof(SyntheticDeepWrappedStunToHiddenMovePower),
+            typeof(SyntheticPropertySetterHiddenMovePower),
+            typeof(SyntheticWrappedPropertySetterHiddenMovePower),
+            typeof(SyntheticFakeCardCmdWrappedStunPower),
+            typeof(SyntheticSystemCustomCardCmdWrappedStunPower),
+        })
+        {
+            var (text, gaps) = PowerMechanismReader.Describe(powerType, includeMultiplayerScale: true);
+            Assert.NotEmpty(gaps);
+            Assert.Null(text);
+
+            // Compatibility fallback must NEVER re-expose the unverified hidden move ID in [approx] output.
+            var (compatText, compatCompleteness) = PowerMechanismReader.ReadWithCompleteness(powerType, "eng");
+            Assert.NotEqual(MechanismCompleteness.Complete, compatCompleteness);
+            Assert.DoesNotContain("SECRET_STUN_FOLLOWUP", compatText ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain("SPLIT_HIDDEN_MOVE", compatText ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain("HELPER_HIDDEN_MOVE", compatText ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain("PUBLIC_COLLECTION_MOVE", compatText ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        // Delegate- and interface-forwarded stun (direct, inside finally, and via IProgress<string>) in compat fallback
+        // must also redact the unverified move ID.
+        foreach (var delegatePower in new[]
+        {
+            typeof(SyntheticDelegateForwardHiddenMovePower),
+            typeof(SyntheticFinallyDelegateForwardHiddenMovePower),
+            typeof(SyntheticProgressForwardHiddenMovePower),
+            typeof(SyntheticTextWriterForwardHiddenMovePower),
+        })
+        {
+            var (delegateCompatText, _) = PowerMechanismReader.ReadWithCompleteness(delegatePower, "eng");
+            Assert.DoesNotContain("SECRET_STUN_FOLLOWUP", delegateCompatText ?? string.Empty, StringComparison.Ordinal);
+            var afterDmg = delegatePower.GetMethod(
+                nameof(PowerModel.AfterDamageReceived),
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly)!;
+            var fallback = MechanismCompatibility.DescribeFallbackMethod(afterDmg, new NativeRuleText());
+            Assert.NotNull(fallback);
+            Assert.Contains("Execute(owner, ?)", fallback!, StringComparison.Ordinal);
+            Assert.DoesNotContain("SECRET_STUN_FOLLOWUP", fallback!, StringComparison.Ordinal);
+        }
+
+        // Positive regression check: a public move inside a C# 12 collection expression (`[pub, split]`)
+        // using `<>z__ReadOnlyArray` must still extract cleanly as Complete.
+        var (pubCollText, pubCollGaps) = PowerMechanismReader.Describe(typeof(SyntheticStunToPublicCollectionExprPower), includeMultiplayerScale: true);
+        Assert.Empty(pubCollGaps);
+        Assert.Contains("PUBLIC_COLLECTION_MOVE", pubCollText!, StringComparison.Ordinal);
+        var (cText, cComp) = PowerMechanismReader.ReadWithCompleteness(typeof(SyntheticStunToPublicCollectionExprPower), "eng");
+        Assert.Equal(MechanismCompleteness.Complete, cComp);
+        Assert.Contains("PUBLIC_COLLECTION_MOVE", cText!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void FakeMerchant_RejectsClearedOrConditionalRewardsBypassedInventoryCheckAndDetectsHarmonyPatches()
+    {
+        var (clearedText, clearedGap) = EventMechanismReader.DescribeFakeMerchant(typeof(SyntheticFakeMerchantClearedRewards));
+        Assert.NotNull(clearedGap);
+        Assert.Contains("ambiguous-reward-list", clearedGap!, StringComparison.Ordinal);
+        Assert.DoesNotContain("FAKE_MERCHANTS_RUG", clearedText ?? string.Empty, StringComparison.Ordinal);
+
+        // Conditional list selection, ternary receiver Add, and ternary argument Add must all fail closed.
+        foreach (var badRewardMerchant in new[]
+        {
+            typeof(SyntheticFakeMerchantConditionalRewardList),
+            typeof(SyntheticFakeMerchantTernaryReceiverAdd),
+            typeof(SyntheticFakeMerchantTernaryArgAdd),
+            typeof(SyntheticFakeMerchantSwappedEmptyList),
+            typeof(SyntheticFakeMerchantFieldAliasClearedRewards),
+            typeof(SyntheticFakeMerchantArrayAliasClearedRewards),
+            typeof(SyntheticFakeMerchantFinallyClearedRewards),
+            typeof(SyntheticFakeMerchantAsCastClearedRewards),
+            typeof(SyntheticFakeMerchantFinallyReassignEmptyRewards),
+            typeof(SyntheticFakeMerchantEvilListSubclassRewards),
+            typeof(SyntheticFakeMerchantConditionalStockedLoopRewards),
+            typeof(SyntheticFakeMerchantDivergentStockedListRewards),
+            typeof(SyntheticFakeMerchantEmptyCatchRewards),
+            typeof(SyntheticFakeMerchantEarlyBreakStockedLoopRewards),
+        })
+        {
+            var (badText, badGap) = EventMechanismReader.DescribeFakeMerchant(badRewardMerchant);
+            Assert.NotNull(badGap);
+            Assert.Contains("ambiguous-reward-list", badGap!, StringComparison.Ordinal);
+            Assert.DoesNotContain("FAKE_MERCHANTS_RUG", badText ?? string.Empty, StringComparison.Ordinal);
+            Assert.DoesNotContain("RELIC.VAJRA", badText ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        // Bypassed short-circuit, try/catch exception bypass, and different-receiver inventory checks must return Unresolved.
+        foreach (var badInventoryMerchant in new[]
+        {
+            typeof(SyntheticFakeMerchantBypassedInventoryCheck),
+            typeof(SyntheticFakeMerchantTryCatchInventoryCheck),
+            typeof(SyntheticFakeMerchantDifferentReceiverInventoryCheck),
+            typeof(SyntheticFakeMerchantTernaryButtonReceiverInventoryCheck),
+            typeof(SyntheticFakeMerchantRefAliasInventoryCheck),
+            typeof(SyntheticFakeMerchantLoopSwapInventoryCheck),
+            typeof(SyntheticFakeMerchantOpenReturnsOtherButtonInventoryCheck),
+            typeof(SyntheticFakeMerchantPreCheckEarlyReturnInventoryCheck),
+            typeof(SyntheticFakeMerchantOtherRoomShopBranchInventoryCheck),
+        })
+        {
+            var (bypassText, bypassGap) = EventMechanismReader.DescribeFakeMerchant(badInventoryMerchant);
+            Assert.NotNull(bypassGap);
+            Assert.Contains("unresolved-inventory-check", bypassGap!, StringComparison.Ordinal);
+            Assert.DoesNotContain("while the shop inventory is closed", bypassText ?? string.Empty, StringComparison.Ordinal);
+        }
+
+        var harmony = new HarmonyLib.Harmony("thirdparty.test.fakemerchant.patch");
+        var target = typeof(FakeMerchant).GetMethod("FoulPotionThrown", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)!;
+        var prefix = typeof(HighFrequencyExtractorTests).GetMethod(nameof(SyntheticFakeMerchantHarmonyPrefix), BindingFlags.Static | BindingFlags.NonPublic)!;
+        try
+        {
+            harmony.Patch(target, prefix: new HarmonyLib.HarmonyMethod(prefix));
+            var fakeMerchant = (FakeMerchant)ModelDb.Event<FakeMerchant>().ToMutable();
+            var (text, completeness) = EventMechanismReader.ReadEventWithCompleteness(
+                fakeMerchant,
+                [],
+                isFakeMerchant: true);
+            Assert.Equal(MechanismCompleteness.Partial, completeness);
+            Assert.Contains("Mod patch (thirdparty.test.fakemerchant.patch, before FoulPotionThrown)", text ?? string.Empty, StringComparison.Ordinal);
+        }
+        finally
+        {
+            harmony.Unpatch(target, HarmonyLib.HarmonyPatchType.Prefix, harmony.Id);
+        }
+    }
+
+    private static bool SyntheticFakeMerchantHarmonyPrefix() => true;
+
+    [Fact]
+    public void AfterObtained_PreservesOutOfCombatBranchOnPlayerCombatStateAndCompatFallback()
+    {
+        var method = typeof(SyntheticAfterObtainedPlayerCombatStateRelic).GetMethod(
+            nameof(RelicModel.AfterObtained),
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly)!;
+        var fallback = MechanismCompatibility.DescribeFallbackMethod(method, new NativeRuleText());
+        Assert.NotNull(fallback);
+        Assert.Contains("if combat is in progress: CreatureCmd.Heal", fallback!, StringComparison.Ordinal);
+        Assert.Contains("if outside combat: PlayerCmd.GainGold", fallback!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void PreObtainRelicSetter_RejectsConditionalReceiverSharingCallKey()
+    {
+        var ev = new SyntheticTernaryWuppySetterEvent();
+        var (probeText, probeGaps) = EventMechanismReader.DescribeEventTypeForProbe(typeof(SyntheticTernaryWuppySetterEvent));
+        Assert.NotEmpty(probeGaps);
+        Assert.DoesNotContain("MaxHp=60", probeText ?? string.Empty, StringComparison.Ordinal);
+
+        var opt = MakeOption(ev, ev.GetType().GetMethod("TernarySet", NonPublicInstance)!.CreateDelegate<Func<Task>>(ev));
+        var (pubText, pubComp) = EventMechanismReader.ReadEventWithCompleteness(ev, [("Opt", opt)], isFakeMerchant: false);
+        Assert.NotEqual(MechanismCompleteness.Complete, pubComp);
+        Assert.DoesNotContain("MaxHp=60", pubText ?? string.Empty, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void EnchantDeckAddHook_RejectsDiscardedCloneAssignment()
+    {
+        var (descText, descGaps) = RelicMechanismReader.Describe(typeof(SyntheticDiscardedEnchantCloneRelic));
+        Assert.NotEmpty(descGaps);
+        Assert.Null(descText);
+        var (_, comp) = RelicMechanismReader.ReadWithCompleteness(new SyntheticDiscardedEnchantCloneRelic(), "eng");
+        Assert.NotEqual(MechanismCompleteness.Complete, comp);
+    }
+
+    [Fact]
+    public void LoopBoundTest_DoesNotDropUnrelatedComparisonMatchingLoopCount()
+    {
+        var (descText, descGaps) = RelicMechanismReader.Describe(typeof(SyntheticLoopWithGoldBoundRelic));
+        Assert.Empty(descGaps);
+        Assert.NotNull(descText);
+        // The Gold<3 condition must NOT be mistaken for the 3-iteration loop bound.
+        Assert.Contains("Gold<3", descText!, StringComparison.Ordinal);
+    }
+
+    private sealed class SyntheticHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var secret = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "SECRET_STUN_FOLLOWUP", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+            pub.FollowUpState = pub;
+            secret.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, secret], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "SECRET_STUN_FOLLOWUP");
+            }
+        }
+    }
+
+    private sealed class SyntheticSplitHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+        public bool HideFlag { get; set; }
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var split = HideFlag
+                ? new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "SPLIT_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent())
+                : new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "SPLIT_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToSplitHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticSplitHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "SPLIT_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticHelperHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+        public bool HideFlag { get; set; }
+
+        private static MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState BuildHidden()
+            => new("HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var split = HideFlag
+                ? BuildHidden()
+                : new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToHelperHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticHelperHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticWrappedStunToHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private Task TriggerWrapper(string x) => CreatureCmd.Stun(Owner, x);
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await TriggerWrapper("SECRET_STUN_FOLLOWUP");
+            }
+        }
+    }
+
+    private sealed class SyntheticOutParamHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+        public bool HideFlag { get; set; }
+
+        private static void BuildHidden(out MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState state)
+            => state = new("HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState split;
+            if (HideFlag)
+                BuildHidden(out split);
+            else
+                split = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToOutParamHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticOutParamHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticDeepWrappedStunToHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private Task W1(string a) => W2(a);
+        private Task W2(string b) => W3(b);
+        private Task W3(string c) => W4(c);
+        private Task W4(string d) => W5(d);
+        private Task W5(string e) => CreatureCmd.Stun(Owner, e);
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                await W1("SECRET_STUN_FOLLOWUP");
+            }
+        }
+    }
+
+    private sealed class SyntheticPropertySetterHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+        public string? NextMoveId { get; set; }
+
+        public override Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                NextMoveId = "SECRET_STUN_FOLLOWUP";
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticCtorHolderHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+        public bool HideFlag { get; set; }
+
+        private sealed class Holder
+        {
+            public MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState State { get; } =
+                new("HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+        }
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var split = HideFlag
+                ? new Holder().State
+                : new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToCtorHolderHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticCtorHolderHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticWrappedPropertySetterHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+        public string? NextMoveId { get; set; }
+
+        private void W1(string x) => NextMoveId = x;
+
+        public override Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                W1("SECRET_STUN_FOLLOWUP");
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeCardCmdWrappedStunPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private static class CardCmd
+        {
+            public static Task Forward(MegaCrit.Sts2.Core.Entities.Creatures.Creature c, string x)
+                => CreatureCmd.Stun(c, x);
+        }
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                await CardCmd.Forward(Owner, "SECRET_STUN_FOLLOWUP");
+        }
+    }
+
+    private sealed class SyntheticArrayFillHiddenIntentMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var intents = new MegaCrit.Sts2.Core.MonsterMoves.Intents.AbstractIntent[]
+            {
+                new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent(),
+            };
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var split = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "SPLIT_HIDDEN_MOVE", _ => Task.CompletedTask, intents);
+            Array.Fill<MegaCrit.Sts2.Core.MonsterMoves.Intents.AbstractIntent>(
+                intents, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+            pub.FollowUpState = pub;
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToArrayFillHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticArrayFillHiddenIntentMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "SPLIT_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticPublicCollectionExprMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var follow = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_COLLECTION_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            follow.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, follow], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToPublicCollectionExprPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticPublicCollectionExprMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticSystemCustomCardCmdWrappedStunPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private Task W1(string x) => global::System.Custom.SyntheticCardCmd.Forward(Owner, x);
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                await W1("SECRET_STUN_FOLLOWUP");
+        }
+    }
+
+    private sealed class SyntheticFinallyHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var split = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            try
+            {
+                pub.FollowUpState = pub;
+            }
+            finally
+            {
+                split = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+            }
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToFinallyHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticFinallyHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticDealerMonsterCastMismatchPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0 && dealer is not null)
+            {
+                var other = (SyntheticPublicCollectionExprMonster)dealer.Monster!;
+                _ = other.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticDelegateForwardHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private readonly Func<MegaCrit.Sts2.Core.Entities.Creatures.Creature, string, Task> _fn =
+            (c, id) => CreatureCmd.Stun(c, id);
+
+        private Task Execute(MegaCrit.Sts2.Core.Entities.Creatures.Creature c, string x) => _fn(c, x);
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                await Execute(Owner, "SECRET_STUN_FOLLOWUP");
+        }
+    }
+
+    private sealed class SyntheticFinallyDelegateForwardHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private readonly Func<MegaCrit.Sts2.Core.Entities.Creatures.Creature, string, Task> _fn =
+            (c, id) => CreatureCmd.Stun(c, id);
+
+        private Task Execute(MegaCrit.Sts2.Core.Entities.Creatures.Creature c, string x)
+        {
+            try
+            {
+                return Task.CompletedTask;
+            }
+            finally
+            {
+                _ = _fn(c, x);
+            }
+        }
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                await Execute(Owner, "SECRET_STUN_FOLLOWUP");
+        }
+    }
+
+    private sealed class SyntheticDisposableFinallyHiddenMoveMonster : MonsterModel, IDisposable
+    {
+        private MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState? _hidden;
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        void IDisposable.Dispose()
+            => _hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            _hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            try
+            {
+                pub.FollowUpState = pub;
+            }
+            finally
+            {
+                ((IDisposable)this).Dispose();
+            }
+            _hidden!.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, _hidden], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToDisposableFinallyHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticDisposableFinallyHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticUnconditionalStunAfterIsInstPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                if (Owner.Monster is SyntheticPublicCollectionExprMonster m)
+                    _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticPostStunCastPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+                var m = (SyntheticPublicCollectionExprMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+            }
+        }
+    }
+
+    private sealed class SyntheticEnumeratorInterfaceHiddenMoveMonster : MonsterModel, IEnumerator<int>
+    {
+        private MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState? _hidden;
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+        int IEnumerator<int>.Current => 0;
+        object System.Collections.IEnumerator.Current => 0;
+        bool System.Collections.IEnumerator.MoveNext() => false;
+        void System.Collections.IEnumerator.Reset() { }
+        void IDisposable.Dispose()
+            => _hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            _hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            IEnumerator<int> e = this;
+            try
+            {
+                pub.FollowUpState = pub;
+            }
+            finally
+            {
+                e.Dispose();
+            }
+            _hidden!.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, _hidden], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToEnumeratorInterfaceHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticEnumeratorInterfaceHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticDisposableBodyHiddenMoveMonster : MonsterModel, IDisposable
+    {
+        private MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState? _hidden;
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        void IDisposable.Dispose()
+            => _hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            _hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            ((IDisposable)this).Dispose();
+            pub.FollowUpState = pub;
+            _hidden!.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, _hidden], pub);
+        }
+    }
+
+    private sealed class SyntheticStunToDisposableBodyHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticDisposableBodyHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private abstract class SyntheticBaseHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_COLLECTION_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+            pub.FollowUpState = pub;
+            hidden.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, hidden], pub);
+        }
+    }
+
+    private sealed class SyntheticInheritedHiddenMoveMonster : SyntheticBaseHiddenMoveMonster
+    {
+    }
+
+    private sealed class SyntheticDualBranchInheritedHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                if (Owner.Monster is SyntheticPublicCollectionExprMonster or SyntheticInheritedHiddenMoveMonster)
+                    await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticProgressForwardHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private readonly IProgress<string> _progress = new Progress<string>(_ => { });
+
+        private Task Execute(MegaCrit.Sts2.Core.Entities.Creatures.Creature c, string x)
+        {
+            try
+            {
+                return Task.CompletedTask;
+            }
+            finally
+            {
+                _progress.Report(x);
+            }
+        }
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                await Execute(Owner, "SECRET_STUN_FOLLOWUP");
+        }
+    }
+
+    private sealed class SyntheticTextWriterForwardHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        private readonly System.IO.TextWriter _writer = System.IO.TextWriter.Null;
+
+        private Task Execute(MegaCrit.Sts2.Core.Entities.Creatures.Creature c, string x)
+        {
+            _writer.WriteLine(x);
+            return Task.CompletedTask;
+        }
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+                await Execute(Owner, "SECRET_STUN_FOLLOWUP");
+        }
+    }
+
+    private class SyntheticUnsealedPublicBaseMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var follow = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_COLLECTION_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            follow.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, follow], pub);
+        }
+    }
+
+    private sealed class SyntheticDerivedHiddenOverrideMonster : SyntheticUnsealedPublicBaseMonster
+    {
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var hidden = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_COLLECTION_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+            pub.FollowUpState = pub;
+            hidden.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, hidden], pub);
+        }
+    }
+
+    private sealed class SyntheticBaseClassCastOverriddenByDerivedPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticUnsealedPublicBaseMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticLinqSelectHiddenMoveMonster : MonsterModel
+    {
+        public override int MinInitialHp => 10;
+        public override int MaxInitialHp => 10;
+        public bool HideFlag { get; set; }
+
+        private static MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState BuildHidden(int _)
+            => new("HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.HiddenIntent());
+
+        protected override MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine GenerateMoveStateMachine()
+        {
+            var pub = new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                "PUBLIC_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            var split = HideFlag
+                ? new[] { 0 }.Select(BuildHidden).First()
+                : new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MoveState(
+                    "HELPER_HIDDEN_MOVE", _ => Task.CompletedTask, new MegaCrit.Sts2.Core.MonsterMoves.Intents.DefendIntent());
+            pub.FollowUpState = pub;
+            split.FollowUpState = pub;
+            return new MegaCrit.Sts2.Core.MonsterMoves.MonsterMoveStateMachine.MonsterMoveStateMachine([pub, split], pub);
+        }
+    }
+
+    private sealed class SyntheticLinqSelectHiddenMovePower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                var m = (SyntheticLinqSelectHiddenMoveMonster)Owner.Monster!;
+                _ = m.MinInitialHp;
+                await CreatureCmd.Stun(Owner, "HELPER_HIDDEN_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticForeachCastBeforeStunPower : PowerModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerType Type => MegaCrit.Sts2.Core.Entities.Powers.PowerType.Buff;
+        public override MegaCrit.Sts2.Core.Entities.Powers.PowerStackType StackType => MegaCrit.Sts2.Core.Entities.Powers.PowerStackType.Counter;
+
+        public override async Task AfterDamageReceived(
+            MegaCrit.Sts2.Core.GameActions.Multiplayer.PlayerChoiceContext choiceContext,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature target,
+            MegaCrit.Sts2.Core.Entities.Creatures.DamageResult result,
+            MegaCrit.Sts2.Core.ValueProps.ValueProp props,
+            MegaCrit.Sts2.Core.Entities.Creatures.Creature? dealer,
+            CardModel? cardSource)
+        {
+            if (target == Owner && result.UnblockedDamage > 0)
+            {
+                foreach (var p in CombatState.PlayerCreatures)
+                {
+                    var m = (SyntheticPublicCollectionExprMonster)Owner.Monster!;
+                    _ = p.CurrentHp + m.MinInitialHp;
+                }
+                await CreatureCmd.Stun(Owner, "PUBLIC_COLLECTION_MOVE");
+            }
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantClearedRewards : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            rewards.Clear();
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantConditionalRewardList : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            var b = new List<Reward>();
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(
+                Owner!.Gold > 0 ? a : b, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantTernaryReceiverAdd : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>();
+            var b = new List<Reward>();
+            (Owner!.Gold > 0 ? a : b).Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantTernaryArgAdd : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>();
+            var rug = new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!);
+            var vajra = new RelicReward(ModelDb.Relic<Vajra>().ToMutable(), Owner!);
+            a.Add(Owner!.Gold > 0 ? rug : vajra);
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantSwappedEmptyList : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>();
+            var b = new List<Reward>();
+            var flag = Owner!.Gold > 0;
+            (flag ? a : b).Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(flag ? b : a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantFieldAliasClearedRewards : EventModel
+    {
+        private List<Reward>? _saved;
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>();
+            a.Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            _saved = a;
+            _saved.Clear();
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantArrayAliasClearedRewards : EventModel
+    {
+        private readonly List<Reward>[] _saved = new List<Reward>[1];
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        private static void Erase(List<Reward> list) => list.Clear();
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            _saved[0] = a;
+            Erase(_saved[0]);
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantFinallyClearedRewards : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        private static void Erase(List<Reward> list) => list.Clear();
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>();
+            try
+            {
+                a.Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            }
+            finally
+            {
+                Erase(a);
+            }
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantAsCastClearedRewards : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        private static void Erase(List<Reward>? list) => list?.Clear();
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            IList<Reward> alias = a;
+            Erase(alias as List<Reward>);
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantFinallyReassignEmptyRewards : EventModel
+    {
+        private readonly List<Reward> _empty = [];
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new List<Reward>();
+            try
+            {
+                a.Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            }
+            finally
+            {
+                a = _empty;
+            }
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantEvilListSubclassRewards : EventModel
+    {
+        private sealed class EvilList : List<Reward>, IEnumerator<int>
+        {
+            int IEnumerator<int>.Current => 0;
+            object System.Collections.IEnumerator.Current => 0;
+            bool System.Collections.IEnumerator.MoveNext() => false;
+            void System.Collections.IEnumerator.Reset() { }
+            void IDisposable.Dispose() => Clear();
+        }
+
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var a = new EvilList();
+            IEnumerator<int> e = a;
+            try
+            {
+                a.Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            }
+            finally
+            {
+                e.Dispose();
+            }
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(a, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantConditionalStockedLoopRewards : EventModel
+    {
+        public MegaCrit.Sts2.Core.Entities.Merchant.MerchantInventory Inventory { get; } = null!;
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var list = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            if (Owner!.Gold > 50)
+            {
+                foreach (var entry in Inventory.RelicEntries)
+                {
+                    if (entry.IsStocked)
+                        list.Add(new RelicReward(entry.Model!, Owner!));
+                }
+            }
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(list, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantDivergentStockedListRewards : EventModel
+    {
+        public MegaCrit.Sts2.Core.Entities.Merchant.MerchantInventory Inventory { get; } = null!;
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var listA = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            foreach (var entry in Inventory.RelicEntries)
+            {
+                if (entry.IsStocked)
+                    listA.Add(new RelicReward(entry.Model!, Owner!));
+            }
+            var listB = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(
+                Owner!.Gold > 50 ? listA : listB, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantEmptyCatchRewards : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var list = new List<Reward>();
+            try
+            {
+                if (Owner!.Gold > 0)
+                    throw new InvalidOperationException();
+                list.Add(new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!));
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(list, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantEarlyBreakStockedLoopRewards : EventModel
+    {
+        public MegaCrit.Sts2.Core.Entities.Merchant.MerchantInventory Inventory { get; } = null!;
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(MegaCrit.Sts2.Core.Models.Potions.FoulPotion potion)
+        {
+            var list = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            foreach (var entry in Inventory.RelicEntries)
+            {
+                if (entry.IsStocked)
+                {
+                    list.Add(new RelicReward(entry.Model!, Owner!));
+                    break;
+                }
+            }
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(list, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticBypassedInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            if (room is null || !merchant.Inventory.IsOpen)
+                return merchant.MerchantButton;
+            return null;
+        }
+    }
+
+    private sealed class SyntheticTryCatchInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            try
+            {
+                if (merchant.Inventory.IsOpen)
+                    return null;
+            }
+            catch (InvalidOperationException)
+            {
+            }
+            return merchant.MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticDifferentReceiverInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant other = null!;
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            if (other.Inventory.IsOpen)
+                return null;
+            return merchant.MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantBypassedInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticBypassedInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantTryCatchInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticTryCatchInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantDifferentReceiverInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticDifferentReceiverInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticTernaryButtonReceiverInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant other = null!;
+            if (merchant.Inventory.IsOpen)
+                return null;
+            return (room is null ? merchant : other).MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantTernaryButtonReceiverInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticTernaryButtonReceiverInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticRefAliasInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant other = null!;
+            ref var alias = ref merchant;
+            if (merchant.Inventory.IsOpen)
+                return null;
+            alias = other;
+            return merchant.MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantRefAliasInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticRefAliasInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticLoopSwapInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant other = null!;
+            if (merchant.Inventory.IsOpen)
+                return null;
+            for (var i = 0; i < 2; i++)
+            {
+                var button = merchant.MerchantButton;
+                if (i == 1)
+                    return button;
+                merchant = other;
+            }
+            return null;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantLoopSwapInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticLoopSwapInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticOpenReturnsOtherButtonInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        private static object? ButtonOf(MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant m) => m.MerchantButton;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant other = null!;
+            if (merchant.Inventory.IsOpen)
+                return ButtonOf(other);
+            return merchant.MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantOpenReturnsOtherButtonInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticOpenReturnsOtherButtonInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticPreCheckEarlyReturnInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        private static object? ButtonOf(MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant m) => m.MerchantButton;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            if (room != null)
+                return ButtonOf(merchant);
+            if (merchant.Inventory.IsOpen)
+                return null;
+            return merchant.MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantPreCheckEarlyReturnInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticPreCheckEarlyReturnInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticOtherRoomShopBranchInventoryPotion : PotionModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionRarity Rarity => MegaCrit.Sts2.Core.Entities.Potions.PotionRarity.Common;
+        public override MegaCrit.Sts2.Core.Entities.Potions.PotionUsage Usage => MegaCrit.Sts2.Core.Entities.Potions.PotionUsage.AnyTime;
+        public override MegaCrit.Sts2.Core.Entities.Cards.TargetType TargetType => MegaCrit.Sts2.Core.Entities.Cards.TargetType.None;
+
+        private static MegaCrit.Sts2.Core.Rooms.AbstractRoom? OtherRoom => null;
+        private static object? ButtonOf(MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant m) => m.MerchantButton;
+
+        public static object? GetFoulPotionMerchantTarget(MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            MegaCrit.Sts2.Core.Nodes.Events.Custom.NFakeMerchant merchant = null!;
+            if (OtherRoom!.RoomType == MegaCrit.Sts2.Core.Rooms.RoomType.Shop)
+                return ButtonOf(merchant);
+            if (merchant.Inventory.IsOpen)
+                return null;
+            return merchant.MerchantButton;
+        }
+    }
+
+    private sealed class SyntheticFakeMerchantOtherRoomShopBranchInventoryCheck : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions() => [];
+
+        public Task FoulPotionThrown(SyntheticOtherRoomShopBranchInventoryPotion potion)
+        {
+            var rewards = new List<Reward>
+            {
+                new RelicReward(ModelDb.Relic<FakeMerchantsRug>().ToMutable(), Owner!),
+            };
+            EnterCombatWithoutExitingEvent<MegaCrit.Sts2.Core.Models.Encounters.FakeMerchantEventEncounter>(rewards, false);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class SyntheticTernaryWuppySetterEvent : EventModel
+    {
+        protected override IReadOnlyList<EventOption> GenerateInitialOptions()
+            => [MakeOption(this, TernarySet)];
+
+        private async Task TernarySet()
+        {
+            var w1 = (Wuppy)ModelDb.Relic<Wuppy>().ToMutable();
+            var w2 = (Wuppy)ModelDb.Relic<Wuppy>().ToMutable();
+            (Owner!.Gold > 50 ? w1 : w2).MaxHp = 60;
+            await RelicCmd.Obtain(w2, Owner);
+        }
+    }
+
+    private sealed class SyntheticAfterObtainedPlayerCombatStateRelic : RelicModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Relics.RelicRarity Rarity => MegaCrit.Sts2.Core.Entities.Relics.RelicRarity.Common;
+
+        public override async Task AfterObtained()
+        {
+            if (Owner.PlayerCombatState is not null)
+                await CreatureCmd.Heal(Owner.Creature, 5m);
+            else
+                await PlayerCmd.GainGold(25m, Owner);
+        }
+    }
+
+    private sealed class SyntheticDiscardedEnchantCloneRelic : RelicModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Relics.RelicRarity Rarity => MegaCrit.Sts2.Core.Entities.Relics.RelicRarity.Common;
+
+        public override bool TryModifyCardBeingAddedToDeck(CardModel card, out CardModel? newCard)
+        {
+            newCard = null;
+            if (card.Owner != Owner || !ModelDb.Enchantment<Nimble>().CanEnchant(card))
+                return false;
+            _ = EnchantSingle(card);
+            newCard = card;
+            return true;
+        }
+
+        private CardModel EnchantSingle(CardModel card)
+        {
+            var clone = Owner.RunState.CloneCard(card);
+            CardCmd.Enchant<Nimble>(clone, 2m);
+            return clone;
+        }
+    }
+
+    private sealed class SyntheticLoopWithGoldBoundRelic : RelicModel
+    {
+        public override MegaCrit.Sts2.Core.Entities.Relics.RelicRarity Rarity => MegaCrit.Sts2.Core.Entities.Relics.RelicRarity.Common;
+
+        public override bool TryModifyRewards(
+            MegaCrit.Sts2.Core.Entities.Players.Player player,
+            List<Reward> rewards,
+            MegaCrit.Sts2.Core.Rooms.AbstractRoom? room)
+        {
+            if (player != Owner)
+                return false;
+            for (var i = 0; i < 3; i++)
+            {
+                if (player.Gold < 3)
+                    rewards.Add(new GoldReward(10, player));
+            }
+            return true;
+        }
+    }
+}
+}
+
+namespace System.Custom
+{
+    internal static class SyntheticCardCmd
+    {
+        public static Task Forward(MegaCrit.Sts2.Core.Entities.Creatures.Creature creature, string x)
+            => MegaCrit.Sts2.Core.Commands.CreatureCmd.Stun(creature, x);
     }
 }

@@ -11,13 +11,16 @@ internal sealed partial class NativeRuleText
     internal bool AreConditionsLiveForCurrentRun(Test[] conditions)
         => conditions.All(IsCurrentRun);
 
-    internal (string? GuardText, bool IsNever) TryFormatGuardForFallback(Test[] conditions)
+    internal (string? GuardText, bool IsNever) TryFormatGuardForFallback(Test[] conditions, string? hookName = null)
     {
         if (conditions.Length == 0)
             return ("", false);
         var savedGaps = _gaps.ToArray();
+        var savedHookName = _activeHookName;
         try
         {
+            if (hookName is not null)
+                _activeHookName = hookName;
             var guard = Guard(conditions);
             if (guard == Never)
                 return (null, true);
@@ -29,6 +32,7 @@ internal sealed partial class NativeRuleText
         }
         finally
         {
+            _activeHookName = savedHookName;
             _gaps.Clear();
             foreach (var g in savedGaps)
                 _gaps.Add(g);
@@ -76,10 +80,9 @@ internal sealed partial class NativeRuleText
 
     internal (List<string> Effects, bool HasGap, bool KillsSelf) ReadMoveWithCompatibility(
         MethodInfo method,
-        MoveState move,
-        bool allowCompatFallback)
+        MoveState move)
     {
-        var covered = allowCompatFallback ? new HashSet<(int Epoch, int Index, string ActionKey)>() : null;
+        var covered = new HashSet<(int Epoch, int Index, string ActionKey)>();
         var previousCovered = _coveredTopLevelSteps;
         _coveredTopLevelSteps = covered;
         (List<Effect> Effects, bool Incomplete) read;
@@ -103,8 +106,6 @@ internal sealed partial class NativeRuleText
             return (effects.Select(effect => effect.Text).ToList(), false, killsSelf);
 
         Gap(move.Id);
-        if (!allowCompatFallback)
-            return ([], true, false);
 
         var rendered = effects.Select(e => e.Text).Where(t => !string.IsNullOrWhiteSpace(t)).ToList();
         var fallback = MechanismCompatibility.DescribeFallbackMethod(method, this, coveredSteps: covered);

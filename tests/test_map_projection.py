@@ -512,8 +512,14 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
     )
     progress = Progress(acts=3, act=3, floor=34, position="map:0:0", room_type="ancient")
 
+    # Fail closed by default unless the caller explicitly enables MAP-screen event-pool delivery.
+    default_view = json.loads(project_map(raw_with_unknown, progress, None).to_json())
+    assert "unknown_event_pool" not in default_view
+
     # Emitted when choosing destinations on MAP and at least one '?' room remains reachable.
-    view = json.loads(project_map(raw_with_unknown, progress, None).to_json())
+    view = json.loads(
+        project_map(raw_with_unknown, progress, None, allow_unknown_event_pool=True).to_json()
+    )
     assert view["unknown_event_pool"] == {
         "eligible_events": [{"name": "脑蛭", "definition_id": "EVENT.BRAIN_LEECH"}],
         "forced_override": {
@@ -522,7 +528,7 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         },
     }
 
-    # Omit forced_override cleanly when absent OR explicit null on the wire.
+    # Omit forced_override when absent or null on the wire, and normalize outer null.
     raw_without_override = PublicMap.model_validate_json(
         '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"}],'
         '"unknown_event_pool":{'
@@ -534,7 +540,9 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         '{"position":"map:2:0","room_type":"boss","children":[]}],'
         '"legal_destinations":["map:1:0"]}'
     )
-    view_without_override = json.loads(project_map(raw_without_override, progress, None).to_json())
+    view_without_override = json.loads(
+        project_map(raw_without_override, progress, None, allow_unknown_event_pool=True).to_json()
+    )
     assert "forced_override" not in view_without_override["unknown_event_pool"]
 
     raw_null_override = PublicMap.model_validate_json(
@@ -549,17 +557,36 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         '{"position":"map:2:0","room_type":"boss","children":[]}],'
         '"legal_destinations":["map:1:0"]}'
     )
-    view_null_override = json.loads(project_map(raw_null_override, progress, None).to_json())
+    view_null_override = json.loads(
+        project_map(raw_null_override, progress, None, allow_unknown_event_pool=True).to_json()
+    )
     assert "forced_override" not in view_null_override["unknown_event_pool"]
+
+    raw_null_pool = PublicMap.model_validate_json(
+        '{"bosses":[{"name":"女王","definition_id":"ENCOUNTER.QUEEN_BOSS"}],'
+        '"unknown_event_pool":null,"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0"]},'
+        '{"position":"map:1:0","room_type":"unknown","children":["map:2:0"],'
+        '"odds":{"monster":0.1,"elite":0,"event":0.85,"shop":0.03,"treasure":0.02}},'
+        '{"position":"map:2:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0"]}'
+    )
+    assert raw_null_pool.unknown_event_pool is MISSING
+    assert "unknown_event_pool" not in json.loads(
+        project_map(raw_null_pool, progress, None, allow_unknown_event_pool=True).to_json()
+    )
+    stripped_map = raw_with_unknown.without_unknown_event_pool()
+    assert stripped_map.unknown_event_pool is MISSING
+    assert "unknown_event_pool" not in json.loads(stripped_map.to_json())
 
     # Omitted when travel is blocked (legal_destinations is None or empty).
     blocked_none = raw_with_unknown.model_copy(update={"legal_destinations": None})
     assert "unknown_event_pool" not in json.loads(
-        project_map(blocked_none, progress, None).to_json()
+        project_map(blocked_none, progress, None, allow_unknown_event_pool=True).to_json()
     )
     blocked_empty = raw_with_unknown.model_copy(update={"legal_destinations": ()})
     assert "unknown_event_pool" not in json.loads(
-        project_map(blocked_empty, progress, None).to_json()
+        project_map(blocked_empty, progress, None, allow_unknown_event_pool=True).to_json()
     )
 
     # Omitted when legal_destinations restricts travel to a branch with no '?'
@@ -577,7 +604,7 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         '"legal_destinations":["map:1:0"]}'
     )
     assert "unknown_event_pool" not in json.loads(
-        project_map(sibling_inaccessible, progress, None).to_json()
+        project_map(sibling_inaccessible, progress, None, allow_unknown_event_pool=True).to_json()
     )
 
     # End-to-end Run Context gating: emitted on MAP, omitted on non-map screens
@@ -602,6 +629,10 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         "EVENT.WAR_HISTORIAN_REPY"
     )
 
+    from sts2_harness.client.models import MapData
+    from sts2_harness.llm.messages import ToolCall
+    from sts2_harness.results import QueryToolResult, ReadCompleted
+
     for non_map_screen in (RunScreen.SHOP, RunScreen.SELECTION, RunScreen.EVENT, RunScreen.REST):
         non_map_obs = map_obs.model_copy(
             update={
@@ -613,6 +644,58 @@ def test_unknown_event_pool_projection_sanitization_and_context_gating() -> None
         non_map_context.append_task(RunActInput(), non_map_obs)
         rendered_non_map = json.loads(non_map_context.model_input()[-1].text)["observation"]["map"]
         assert "unknown_event_pool" not in rendered_non_map
+
+        # Context.append_tool_result also strips unknown_event_pool from map inspect off MAP.
+        non_map_context.append_tool_result(
+            ToolCall(id="call-map", name="run_inspect", arguments="{}"),
+            QueryToolResult(ReadCompleted(), non_map_obs, MapData(map=raw_with_unknown)),
+        )
+        rendered_inspect = json.loads(non_map_context.model_input()[-1].text)
+        assert "unknown_event_pool" not in rendered_inspect["data"]["map"]
+
+    # Combat and focused-deck contexts also strip unknown_event_pool from MapData inspect results.
+    combat_obs = Observation.model_validate_json(COMBAT).model_copy(
+        update={"map": raw_with_unknown}
+    )
+    combat_context = Context(DecisionOwner.COMBAT)
+    combat_context.append_task(CombatActInput(), combat_obs)
+    combat_context.append_tool_result(
+        ToolCall(id="call-combat-map", name="combat_inspect", arguments="{}"),
+        QueryToolResult(ReadCompleted(), combat_obs, MapData(map=raw_with_unknown)),
+    )
+    assert (
+        "unknown_event_pool" not in json.loads(combat_context.model_input()[-1].text)["data"]["map"]
+    )
+
+    focused_deck_context = Context(DecisionOwner.RUN, focused_deck=True)
+    focused_deck_context.append_task(RunActInput(), map_obs)
+    focused_deck_context.append_tool_result(
+        ToolCall(id="call-deck-map", name="run_inspect", arguments="{}"),
+        QueryToolResult(ReadCompleted(), map_obs, MapData(map=raw_with_unknown)),
+    )
+    assert (
+        "unknown_event_pool"
+        not in json.loads(focused_deck_context.model_input()[-1].text)["data"]["map"]
+    )
+
+    # On RunScreen.MAP, non-focused Run inspect(area="map") retains unknown_event_pool only when
+    # '?' is reachable from legal_destinations.
+    context.append_tool_result(
+        ToolCall(id="call-run-map", name="run_inspect", arguments="{}"),
+        QueryToolResult(ReadCompleted(), map_obs, MapData(map=raw_with_unknown)),
+    )
+    assert (
+        json.loads(context.model_input()[-1].text)["data"]["map"]["unknown_event_pool"][
+            "eligible_events"
+        ][0]["definition_id"]
+        == "EVENT.BRAIN_LEECH"
+    )
+    for blocked_map in (blocked_none, blocked_empty, sibling_inaccessible):
+        context.append_tool_result(
+            ToolCall(id="call-run-map-blocked", name="run_inspect", arguments="{}"),
+            QueryToolResult(ReadCompleted(), map_obs, MapData(map=blocked_map)),
+        )
+        assert "unknown_event_pool" not in json.loads(context.model_input()[-1].text)["data"]["map"]
 
     sanitizer = ReasonDisplaySanitizer()
     sanitizer.observe(map_obs)
@@ -675,11 +758,23 @@ def test_normal_combats_and_weak_combats_left_projection_and_run_context() -> No
     flying_skip_view = json.loads(project_map(flying_skip, progress, None).to_json())
     assert flying_skip_view["branch_summaries"]["map:2:0"]["monsters"] == [1, 1]
 
-    merged_entry = monster_stretch.model_copy(update={"legal_destinations": ("map:1:0", "map:2:0")})
-    merged_progress = Progress(acts=3, act=1, floor=1, position="map:0:0", room_type="ancient")
-    merged_view = json.loads(project_map(merged_entry, merged_progress, None).to_json())
-    assert merged_view["branch_summaries"]["s1"]["monsters"] == [2, 2]
-    assert merged_view["branch_summaries"]["map:2:0"]["monsters"] == [1, 1]
+    # Fork at map:0:0 so stretch s2 starts at map:1:0 ([map:1:0, map:2:0, map:3:0]).
+    # From position map:1:0 with legal_destinations (map:1:0, map:2:0), both destinations
+    # map to entry key "s2", exercising the same-entry merge branch ([1, 2]).
+    forked_stretch = PublicMap.model_validate_json(
+        '{"bosses":[],"nodes":['
+        '{"position":"map:0:0","room_type":"ancient","children":["map:1:0","map:1:1"]},'
+        '{"position":"map:1:0","room_type":"monster","children":["map:2:0"]},'
+        '{"position":"map:2:0","room_type":"restsite","children":["map:3:0"]},'
+        '{"position":"map:3:0","room_type":"monster","children":["map:4:0"]},'
+        '{"position":"map:1:1","room_type":"shop","children":["map:4:0"]},'
+        '{"position":"map:4:0","room_type":"boss","children":[]}],'
+        '"legal_destinations":["map:1:0","map:2:0"]}'
+    )
+    merged_progress = Progress(acts=3, act=1, floor=1, position="map:1:0", room_type="monster")
+    merged_view = json.loads(project_map(forked_stretch, merged_progress, None).to_json())
+    assert set(merged_view["branch_summaries"]) == {"s2"}
+    assert merged_view["branch_summaries"]["s2"]["monsters"] == [1, 2]
 
     # Act 1 start (0/3 -> 3 left), partial (2/3 -> 1 left), and exhausted past pool (5/3 -> 0 left).
     for normal_count, weak_total, expected_left in (

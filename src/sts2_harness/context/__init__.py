@@ -8,6 +8,7 @@ from typing import overload
 from pydantic import MISSING, JsonValue, TypeAdapter
 
 from sts2_harness.client import models as native
+from sts2_harness.context.map_projection import has_reachable_unknown_from_legal
 from sts2_harness.context.models import (
     ActContent,
     AutomaticProgress,
@@ -141,6 +142,7 @@ class Context:
     ) -> None:
         self._role = role
         self._minimal = minimal
+        self._focused_deck = focused_deck
         self._history: list[TextMessage | AssistantMessage | ToolResultMessage] = list(system)
         self._system = system
         self._combat_delivery = RunDelivery(role=native.DecisionOwner.COMBAT)
@@ -628,10 +630,22 @@ class Context:
             if result.observation is not None and not defer
             else None
         )
+        data = result.data if isinstance(result, QueryToolResult) else MISSING
+        if isinstance(data, native.MapData) and not (
+            self._role is native.DecisionOwner.RUN
+            and not self._focused_deck
+            and result.observation is not None
+            and isinstance(result.observation.state, native.RunState)
+            and result.observation.state.screen is native.RunScreen.MAP
+            and has_reachable_unknown_from_legal(data.map)
+        ):
+            sanitized_map = data.map.without_unknown_event_pool()
+            if sanitized_map is not data.map:
+                data = native.MapData(map=sanitized_map)
         content = RunProjectedResult(
             outcome=result.outcome,
             observation=observation,
-            data=result.data if isinstance(result, QueryToolResult) else MISSING,
+            data=data,
         )
         self._history.append(
             RunResultMessage(

@@ -11,10 +11,10 @@ internal static class RelicMechanismReader
 {
     private const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-    private sealed record CacheKey(string RelicId, string Language, int AscensionLevel, MegaCrit.Sts2.Core.Runs.GameMode Mode, bool CompatEnabled);
+    private sealed record CacheKey(string RelicId, string Language, int AscensionLevel, MegaCrit.Sts2.Core.Runs.GameMode Mode);
 
     private static readonly ConcurrentDictionary<CacheKey, (string? Text, MechanismCompleteness Completeness)> Cache = new();
-    private static readonly ConcurrentDictionary<(Type RelicType, bool CompatEnabled), Type[]> ReferencedPowerCache = new();
+    private static readonly ConcurrentDictionary<Type, Type[]> ReferencedPowerCache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedErrors = new(StringComparer.Ordinal);
 
     public static string? Read(RelicModel relic, string language)
@@ -23,9 +23,8 @@ internal static class RelicMechanismReader
     public static (string? Text, MechanismCompleteness Completeness) ReadWithCompleteness(RelicModel relic, string language)
     {
         var relicType = relic.GetType();
-        var compat = MechanismCompatibility.IsEnabled;
         (string? Text, MechanismCompleteness Completeness) baseResult;
-        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(relicType)
+        if (MechanismCompatibility.HasInstanceDeclaredMechanism(relicType)
             && MechanismCompatibility.TryReadDeclaredMechanism(relicType, relic, language) is { } liveDeclared)
         {
             baseResult = (liveDeclared, MechanismCompleteness.Complete);
@@ -37,8 +36,7 @@ internal static class RelicMechanismReader
                 relic.Id.ToString(),
                 language,
                 runState?.AscensionLevel ?? 0,
-                runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard,
-                compat);
+                runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard);
 
             if (!Cache.TryGetValue(key, out baseResult))
             {
@@ -62,13 +60,10 @@ internal static class RelicMechanismReader
                             var id = relic.Id.ToString();
                             if (LoggedErrors.TryAdd($"gaps:{id}", 0) && MegaCrit.Sts2.Core.Nodes.NGame.Instance is not null)
                                 Godot.GD.PushWarning($"[sts2agent] Unresolved native relic rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
-                            if (compat)
-                            {
-                                text = DescribeFallback(relicType);
-                                completeness = text is not null
-                                    ? MechanismCompleteness.Partial
-                                    : MechanismCompleteness.Unavailable;
-                            }
+                            text = DescribeFallback(relicType);
+                            completeness = text is not null
+                                ? MechanismCompleteness.Partial
+                                : MechanismCompleteness.Unavailable;
                         }
                         else if (!string.IsNullOrWhiteSpace(described))
                         {
@@ -89,16 +84,13 @@ internal static class RelicMechanismReader
             }
         }
 
-        if (compat)
+        var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+            MechanismCompatibility.CollectInspectableMethods(relicType));
+        if (hasPatches)
         {
-            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
-                MechanismCompatibility.CollectInspectableMethods(relicType));
-            if (hasPatches)
-            {
-                return (
-                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
-                    MechanismCompleteness.Partial);
-            }
+            return (
+                MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                MechanismCompleteness.Partial);
         }
 
         return baseResult;
@@ -143,8 +135,7 @@ internal static class RelicMechanismReader
 
     internal static Type[] ReferencedPowers(Type relicType)
     {
-        var cacheKey = (relicType, MechanismCompatibility.IsEnabled);
-        if (ReferencedPowerCache.TryGetValue(cacheKey, out var cached))
+        if (ReferencedPowerCache.TryGetValue(relicType, out var cached))
             return cached;
 
         var powers = new HashSet<Type>();
@@ -175,7 +166,7 @@ internal static class RelicMechanismReader
         }
 
         var result = powers.OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
-        ReferencedPowerCache[cacheKey] = result;
+        ReferencedPowerCache[relicType] = result;
         return result;
     }
 

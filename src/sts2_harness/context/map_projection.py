@@ -488,12 +488,17 @@ def _has_reachable_unknown_from_legal(
     return False
 
 
+def has_reachable_unknown_from_legal(public_map: native.PublicMap) -> bool:
+    nodes = {node.position: node for node in public_map.nodes}
+    return _has_reachable_unknown_from_legal(nodes, public_map.legal_destinations)
+
+
 def project_map(
     public_map: native.PublicMap,
     progress: native.Progress,
     plan: RoutePlan | None,
     *,
-    allow_unknown_event_pool: bool = True,
+    allow_unknown_event_pool: bool = False,
 ) -> MapView:
     graph = split_stretches(public_map)
     nodes = {node.position: node for node in public_map.nodes}

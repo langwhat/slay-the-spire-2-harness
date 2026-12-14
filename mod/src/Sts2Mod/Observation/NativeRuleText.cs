@@ -1992,7 +1992,7 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 if (nextMoveArg is null or Constant { Data: null })
                     return new Effect($"attempt to stun owner for one action{cbSuffix}");
                 var followUp = nextMoveArg is Constant { Data: string literal } ? literal : MoveIdFromStateId(nextMoveArg);
-                if (followUp is not null && (ShowableMove(followUp) || (monster is null && IsVerifiedMonsterMoveLiteral(caller, followUp))))
+                if (followUp is not null && (ShowableMove(followUp) || (monster is null && IsVerifiedMonsterMoveLiteral(caller, args[0], matching, followUp))))
                 {
                     if (monster is not null)
                         _forcedMoves.Add(followUp);
@@ -2350,7 +2350,7 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 return new Effect($"{goldWho} gains {goldAmt} Gold");
             if (effect == "LoseGold" && args.Length >= 2
                 && ValueText(args[0]) is { } lostGoldAmt && ValueText(args[1]) is { } lostGoldWho)
-                return lostGoldAmt.EndsWith(" Gold", StringComparison.Ordinal)
+                return IsPlayerGoldAmount(args[0])
                     ? new Effect($"{lostGoldWho} loses all of {lostGoldAmt}")
                     : new Effect($"{lostGoldWho} loses {lostGoldAmt} Gold");
         }
@@ -2754,70 +2754,644 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
         return null;
     }
 
-    private static bool IsVerifiedMonsterMoveLiteral(MethodInfo caller, string moveId)
+    private static bool IsPlayerGoldAmount(Value? value) => value switch
     {
-        if (string.IsNullOrWhiteSpace(moveId))
+        Call { Method.Name: "get_Gold", Method.DeclaringType: var dt }
+            when dt == typeof(MegaCrit.Sts2.Core.Entities.Players.Player) => true,
+        Call { Method.Name: "op_Implicit" or "op_Explicit", Arguments: [var inner] } => IsPlayerGoldAmount(inner),
+        Operation { Operator: "conv.i4" or "conv.i8" or "conv.r4" or "conv.r8", Left: var inner } => IsPlayerGoldAmount(inner),
+        _ => false,
+    };
+
+    private bool IsVerifiedMonsterMoveLiteral(MethodInfo caller, Value targetCreature, EffectStep[] stunSteps, string moveId)
+    {
+        if (string.IsNullOrWhiteSpace(moveId) || stunSteps.Length == 0)
             return false;
-        // Find concrete MonsterModel type cast from Owner.Monster in caller and verify moveId is passed
-        // specifically as the state-ID argument to a `new MoveState(moveId, ...)` constructor (never a
-        // ConditionalBranchState or arbitrary string literal).
+        // Find concrete MonsterModel type(s) proven to hold on EVERY execution path reaching this Stun call
+        // (either via `targetCreature.Monster is ConcreteMonster` in the Stun step's own conditions, or via
+        // a throwing `castclass` on `targetCreature.Monster` whose conditions are implied by every Stun step).
         var body = NativeRuleBody.Read(caller);
-        var castMonsterTypes = body.Calls
-            .SelectMany(s => CollectCastMonsterTypes(s.Call))
-            .Distinct()
-            .ToArray();
-        foreach (var mt in castMonsterTypes)
+        var targetKey = ValueKey(targetCreature);
+
+        var provenMonsterTypes = new HashSet<Type>();
+        foreach (var stunStep in stunSteps)
         {
-            var gen = mt.GetMethod("GenerateMoveStateMachine", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            if (gen?.GetMethodBody() is null)
-                continue;
-            var insts = ReadOriginalInstructions(gen);
-            for (var j = 0; j < insts.Count; j++)
+            var stepTypes = new HashSet<Type>();
+
+            // 1. `if (Owner.Monster is ConcreteMonster m) { ... Stun(Owner, ...); }`
+            foreach (var cond in stunStep.Conditions)
             {
-                if (insts[j].opcode != System.Reflection.Emit.OpCodes.Newobj
-                    || insts[j].operand is not ConstructorInfo ctor
-                    || ctor.DeclaringType != typeof(MoveState))
+                if (cond is
+                    {
+                        Expected: true,
+                        Value: Operation
+                        {
+                            Operator: "isinst",
+                            Left: Call { Method.Name: "get_Monster", Receiver: var mRec },
+                            Right: Constant { Data: Type isType },
+                        },
+                    }
+                    && typeof(MonsterModel).IsAssignableFrom(isType)
+                    && (IsOwner(mRec) || string.Equals(ValueKey(mRec), targetKey, StringComparison.Ordinal)))
                 {
+                    stepTypes.Add(isType);
+                }
+            }
+
+            // 2. Throwing `castclass` `(ConcreteMonster)Owner.Monster` executed at or before the Stun step on EVERY
+            // execution path reaching `stunStep` (blocks casts inside a possibly-empty foreach loop before Stun).
+            var stunTerminals = body.Terminals
+                .Where(t => t.Visited.Contains((stunStep.Epoch, stunStep.Index)))
+                .ToArray();
+            if (stunTerminals.Length > 0)
+            {
+                foreach (var callStep in body.Calls)
+                {
+                    if (callStep.Index > stunStep.Index
+                        || callStep.Epoch != stunStep.Epoch
+                        || !ConditionsImply(stunStep.Conditions, callStep.Conditions))
+                    {
+                        continue;
+                    }
+                    var callSite = (callStep.Epoch, callStep.Index);
+                    if (!stunTerminals.All(t => t.Visited.Contains(callSite)))
+                        continue;
+                    foreach (var mt in CollectCastClassMonsterTypesForCreature(callStep.Call, targetKey))
+                        stepTypes.Add(mt);
+                }
+            }
+
+            if (stepTypes.Count == 0)
+                return false;
+
+            foreach (var mt in stepTypes)
+                provenMonsterTypes.Add(mt);
+        }
+
+        if (provenMonsterTypes.Count == 0)
+            return false;
+
+        foreach (var mt in provenMonsterTypes)
+        {
+            var gen = mt.GetMethod("GenerateMoveStateMachine", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+            if (gen?.GetMethodBody() is null)
+                return false;
+            // A base-class cast cannot prove runtime safety if any loaded derived subclass overrides GenerateMoveStateMachine.
+            if (!mt.IsSealed && !gen.IsFinal && HasDerivedStateMachineOverride(mt))
+                return false;
+            var ownerType = gen.DeclaringType ?? mt;
+            var matchedThisType = false;
+            if (!VerifyMoveLiteralInStateMethod(gen, gen, ownerType, moveId, [], depth: 0, ref matchedThisType) || !matchedThisType)
+                return false;
+        }
+        return true;
+    }
+
+    private static bool HasDerivedStateMachineOverride(Type baseMonsterType)
+    {
+        foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+        {
+            Type[] types;
+            try
+            {
+                types = asm.GetTypes();
+            }
+            catch (ReflectionTypeLoadException ex)
+            {
+                types = ex.Types.Where(t => t is not null).ToArray()!;
+            }
+            catch
+            {
+                continue;
+            }
+            foreach (var t in types)
+            {
+                if (t is null || t == baseMonsterType || !baseMonsterType.IsAssignableFrom(t))
+                    continue;
+                if (t.GetMethod("GenerateMoveStateMachine", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly) is not null)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool VerifyMoveLiteralInStateMethod(
+        MethodInfo method,
+        MethodInfo rootStateMachineMethod,
+        Type monsterType,
+        string moveId,
+        HashSet<MethodInfo> visiting,
+        int depth,
+        ref bool matchedAny)
+    {
+        if (depth > 2 || !visiting.Add(method))
+            return false;
+        try
+        {
+            var execMethod = NativeRuleBody.ResolveExecutionMethod(method);
+            var rawInstructions = execMethod is not null ? PatchProcessor.GetOriginalInstructions(execMethod) : null;
+            if (execMethod is null || rawInstructions is null)
+                return false;
+            var locals = execMethod.GetMethodBody()?.LocalVariables;
+            if (locals is not null)
+            {
+                foreach (var loc in locals)
+                {
+                    if (IsIntentArrayOrCollectionType(loc.LocalType))
+                        return false;
+                }
+            }
+            var inHandlerStack = new Stack<bool>();
+            for (var instIdx = 0; instIdx < rawInstructions.Count; instIdx++)
+            {
+                var inst = rawInstructions[instIdx];
+                foreach (var block in inst.blocks)
+                {
+                    if (block.blockType == HarmonyLib.ExceptionBlockType.BeginExceptionBlock)
+                    {
+                        inHandlerStack.Push(false);
+                    }
+                    else if (block.blockType == HarmonyLib.ExceptionBlockType.BeginFinallyBlock)
+                    {
+                        if (inHandlerStack.Count > 0)
+                            inHandlerStack.Pop();
+                        inHandlerStack.Push(true);
+                    }
+                    else if (block.blockType is HarmonyLib.ExceptionBlockType.BeginCatchBlock
+                        or HarmonyLib.ExceptionBlockType.BeginFaultBlock
+                        or HarmonyLib.ExceptionBlockType.BeginExceptFilterBlock)
+                    {
+                        // GenerateMoveStateMachine should never rely on catch/fault/filter handlers.
+                        return false;
+                    }
+                }
+
+                // NativeRuleBody skips exception handlers; inside a finally block, permit ONLY pure compiler-generated
+                // trusted-BCL enumerator disposal (blocks custom IDisposable.Dispose mutating monster state).
+                if (inHandlerStack.Contains(true)
+                    && !IsBenignBclEnumeratorFinallyInstruction(rawInstructions, instIdx, locals))
+                {
+                    return false;
+                }
+
+                if ((inst.opcode == System.Reflection.Emit.OpCodes.Ldfld
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Ldsfld
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Ldflda
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Ldsflda)
+                    && inst.operand is FieldInfo fi
+                    && (ReturnsMonsterStateOrCollection(fi.FieldType)
+                        || IsIntentArrayOrCollectionType(fi.FieldType)
+                        || fi.FieldType == typeof(object)))
+                {
+                    var isLocalClosureField = !fi.IsStatic
+                        && fi.DeclaringType?.DeclaringType == monsterType
+                        && fi.DeclaringType.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), inherit: false);
+                    if (!isLocalClosureField && !IsPrivateMonsterFieldUnassignedBeforeStateMachine(monsterType, fi, rootStateMachineMethod))
+                        return false;
+                }
+
+                foreach (var block in inst.blocks)
+                {
+                    if (block.blockType == HarmonyLib.ExceptionBlockType.EndExceptionBlock && inHandlerStack.Count > 0)
+                        inHandlerStack.Pop();
+                }
+            }
+
+            var genBody = NativeRuleBody.Read(method);
+            if (genBody.Incomplete)
+                return false;
+            foreach (var step in genBody.Calls)
+            {
+                if (step.Call.Method is ConstructorInfo ctor)
+                {
+                    if (ctor.DeclaringType == typeof(MoveState))
+                    {
+                        // Dynamic MoveState ID cannot be proven disjoint from moveId.
+                        if (step.Call.Arguments.Length < 3 || step.Call.Arguments[0] is not Constant { Data: string s })
+                            return false;
+                        if (!string.Equals(s, moveId, StringComparison.Ordinal) || string.Equals(s, "UNSET", StringComparison.Ordinal))
+                            continue;
+                        if (!AreMoveStateIntentsProvablyPublic(step.Call.Arguments[2]))
+                            return false;
+                        matchedAny = true;
+                        continue;
+                    }
+
+                    if (!IsSafeStateMachineConstructorCall(ctor, monsterType))
+                        return false;
                     continue;
                 }
-                for (var k = j - 1; k >= Math.Max(0, j - 25); k--)
+
+                // Follow private/non-virtual helpers on the monster type recursively regardless of return type
+                // (catches `out MoveState`, `object` return, or custom wrappers); fail closed on any unknown
+                // virtual/external/deep/incomplete helper that could construct a hidden MoveState.
+                if (step.Call.Method is MethodInfo helperMethod
+                    && !IsSafeStateMachineHelperCall(helperMethod))
                 {
-                    if (insts[k].opcode == System.Reflection.Emit.OpCodes.Newobj
-                        && insts[k].operand is ConstructorInfo priorCtor
-                        && typeof(MonsterState).IsAssignableFrom(priorCtor.DeclaringType))
+                    if (helperMethod.IsVirtual
+                        || helperMethod.DeclaringType != monsterType
+                        || helperMethod.GetMethodBody() is null)
                     {
-                        break;
+                        return false;
                     }
-                    if (insts[k].opcode == System.Reflection.Emit.OpCodes.Ldstr && insts[k].operand is string s)
+                    if (!VerifyMoveLiteralInStateMethod(helperMethod, rootStateMachineMethod, monsterType, moveId, visiting, depth + 1, ref matchedAny))
+                        return false;
+                }
+            }
+            return true;
+        }
+        finally
+        {
+            visiting.Remove(method);
+        }
+    }
+
+    private static bool IsPrivateMonsterFieldUnassignedBeforeStateMachine(Type monsterType, FieldInfo field, MethodInfo stateMachineMethod)
+    {
+        if (field.IsStatic || !field.IsPrivate || field.DeclaringType != monsterType)
+            return false;
+        const BindingFlags DeclaredAll = BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+        foreach (var ctor in monsterType.GetConstructors(DeclaredAll))
+        {
+            var ctorInstructions = PatchProcessor.GetOriginalInstructions(ctor);
+            if (ctorInstructions is null)
+                return false;
+            foreach (var inst in ctorInstructions)
+            {
+                if ((inst.opcode == System.Reflection.Emit.OpCodes.Stfld
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Stsfld
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Ldflda)
+                    && Equals(inst.operand, field))
+                {
+                    return false;
+                }
+                if ((inst.opcode == System.Reflection.Emit.OpCodes.Call
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Callvirt
+                        || inst.opcode == System.Reflection.Emit.OpCodes.Newobj)
+                    && inst.operand is MethodBase called)
+                {
+                    if (called is ConstructorInfo c && c.DeclaringType == monsterType.BaseType)
+                        continue;
+                    return false;
+                }
+            }
+        }
+
+        // Verify no method on monsterType (or any nested type) other than stateMachineMethod writes to `field`,
+        // except private non-virtual setters called exclusively from stateMachineMethod (e.g. TerrorEel.set_TerrorState).
+        var allowedPrivateWriters = new HashSet<MethodBase>();
+        var allDeclaredMethods = monsterType.GetMethods(DeclaredAll);
+        foreach (var m in allDeclaredMethods)
+        {
+            if (m == stateMachineMethod || m.GetMethodBody() is null)
+                continue;
+            var exec = NativeRuleBody.ResolveExecutionMethod(m);
+            var insts = exec is not null ? PatchProcessor.GetOriginalInstructions(exec) : null;
+            if (insts is null)
+                return false;
+            var writesField = insts.Any(inst =>
+                (inst.opcode == System.Reflection.Emit.OpCodes.Stfld
+                    || inst.opcode == System.Reflection.Emit.OpCodes.Stsfld
+                    || inst.opcode == System.Reflection.Emit.OpCodes.Ldflda)
+                && Equals(inst.operand, field));
+            if (!writesField)
+                continue;
+            if (!m.IsPrivate || m.IsVirtual)
+                return false;
+            allowedPrivateWriters.Add(m);
+        }
+
+        foreach (var nested in monsterType.GetNestedTypes(BindingFlags.Public | BindingFlags.NonPublic))
+        {
+            foreach (var nm in nested.GetMethods(DeclaredAll).Cast<MethodBase>().Concat(nested.GetConstructors(DeclaredAll)))
+            {
+                if (nm.GetMethodBody() is null)
+                    continue;
+                var insts = PatchProcessor.GetOriginalInstructions(nm);
+                if (insts is null)
+                    return false;
+                foreach (var inst in insts)
+                {
+                    if ((inst.opcode == System.Reflection.Emit.OpCodes.Stfld
+                            || inst.opcode == System.Reflection.Emit.OpCodes.Stsfld
+                            || inst.opcode == System.Reflection.Emit.OpCodes.Ldflda)
+                        && Equals(inst.operand, field))
                     {
-                        if (s == moveId)
-                            return true;
-                        break;
+                        return false;
                     }
+                    if (allowedPrivateWriters.Count > 0
+                        && inst.operand is MethodBase called
+                        && allowedPrivateWriters.Contains(called))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+
+        if (allowedPrivateWriters.Count > 0)
+        {
+            foreach (var m in allDeclaredMethods)
+            {
+                if (m == stateMachineMethod || allowedPrivateWriters.Contains(m) || m.GetMethodBody() is null)
+                    continue;
+                var exec = NativeRuleBody.ResolveExecutionMethod(m);
+                var insts = exec is not null ? PatchProcessor.GetOriginalInstructions(exec) : null;
+                if (insts is null)
+                    return false;
+                if (insts.Any(inst => inst.operand is MethodBase called && allowedPrivateWriters.Contains(called)))
+                    return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsTrustedBclEnumeratorType(Type? type)
+    {
+        // Only trust concrete BCL value-type enumerators (e.g. List<T>.Enumerator); never trust interfaces
+        // like IEnumerator<T> or IDisposable that a custom MonsterModel could implement with side effects.
+        if (type is null || type.IsInterface || !type.IsValueType || !MechanismCompatibility.IsTrustedBclType(type))
+            return false;
+        return type.IsGenericType && type.GetGenericTypeDefinition() == typeof(List<>.Enumerator);
+    }
+
+    private static bool TryGetLocalSlotForStateMachine(HarmonyLib.CodeInstruction inst, out int slot)
+    {
+        var op = inst.opcode;
+        if (op == System.Reflection.Emit.OpCodes.Ldloc_0) { slot = 0; return true; }
+        if (op == System.Reflection.Emit.OpCodes.Ldloc_1) { slot = 1; return true; }
+        if (op == System.Reflection.Emit.OpCodes.Ldloc_2) { slot = 2; return true; }
+        if (op == System.Reflection.Emit.OpCodes.Ldloc_3) { slot = 3; return true; }
+        if ((op == System.Reflection.Emit.OpCodes.Ldloc
+                || op == System.Reflection.Emit.OpCodes.Ldloc_S
+                || op == System.Reflection.Emit.OpCodes.Ldloca
+                || op == System.Reflection.Emit.OpCodes.Ldloca_S)
+            && inst.operand is not null)
+        {
+            slot = inst.operand is LocalVariableInfo lvi ? lvi.LocalIndex : Convert.ToInt32(inst.operand);
+            return true;
+        }
+        slot = -1;
+        return false;
+    }
+
+    private static bool IsBenignBclEnumeratorFinallyInstruction(
+        IReadOnlyList<HarmonyLib.CodeInstruction> instructions,
+        int idx,
+        IList<LocalVariableInfo>? locals)
+    {
+        var inst = instructions[idx];
+        var op = inst.opcode;
+        if (op == System.Reflection.Emit.OpCodes.Nop
+            || op == System.Reflection.Emit.OpCodes.Endfinally
+            || op == System.Reflection.Emit.OpCodes.Brfalse
+            || op == System.Reflection.Emit.OpCodes.Brfalse_S
+            || op == System.Reflection.Emit.OpCodes.Brtrue
+            || op == System.Reflection.Emit.OpCodes.Brtrue_S)
+        {
+            return true;
+        }
+        if (TryGetLocalSlotForStateMachine(inst, out var slot))
+            return locals is not null && slot >= 0 && slot < locals.Count && IsTrustedBclEnumeratorType(locals[slot].LocalType);
+        if (op == System.Reflection.Emit.OpCodes.Constrained && inst.operand is Type ct)
+            return IsTrustedBclEnumeratorType(ct);
+        if ((op == System.Reflection.Emit.OpCodes.Call || op == System.Reflection.Emit.OpCodes.Callvirt)
+            && inst.operand is MethodBase mb
+            && mb.Name == "Dispose"
+            && (mb.DeclaringType == typeof(IDisposable) || IsTrustedBclEnumeratorType(mb.DeclaringType)))
+        {
+            if (idx <= 0 || inst.labels.Count > 0)
+                return false;
+            var prev = instructions[idx - 1];
+            if (prev.opcode == System.Reflection.Emit.OpCodes.Constrained)
+                return prev.operand is Type pct && IsTrustedBclEnumeratorType(pct);
+            return TryGetLocalSlotForStateMachine(prev, out var pSlot)
+                && locals is not null && pSlot >= 0 && pSlot < locals.Count
+                && IsTrustedBclEnumeratorType(locals[pSlot].LocalType);
+        }
+        return false;
+    }
+
+    private static bool IsIntentArrayOrCollectionType(Type type)
+    {
+        if (type == typeof(Array))
+            return true;
+        if (type.IsArray && type.GetElementType() is { } elem)
+            return typeof(AbstractIntent).IsAssignableFrom(elem) || elem == typeof(object);
+        if (type.IsGenericType)
+        {
+            var gtd = type.GetGenericTypeDefinition();
+            var isCollectionOrSpan = gtd == typeof(List<>)
+                || gtd == typeof(IList<>)
+                || gtd == typeof(ICollection<>)
+                || gtd == typeof(Span<>)
+                || gtd == typeof(Memory<>);
+            if (isCollectionOrSpan)
+            {
+                foreach (var ga in type.GetGenericArguments())
+                {
+                    if (typeof(AbstractIntent).IsAssignableFrom(ga) || ga == typeof(object))
+                        return true;
                 }
             }
         }
         return false;
     }
 
-    private static IEnumerable<Type> CollectCastMonsterTypes(Value? v)
+    private static bool IsSafeStateMachineConstructorCall(ConstructorInfo ctor, Type monsterType)
+    {
+        var dt = ctor.DeclaringType;
+        if (dt is null)
+            return false;
+        if (MechanismCompatibility.IsTrustedBclType(dt))
+            return true;
+        var coreAssembly = typeof(MonsterModel).Assembly;
+        if (dt.Assembly == coreAssembly
+            && (dt == typeof(ConditionalBranchState)
+                || dt == typeof(RandomBranchState)
+                || dt == typeof(MonsterMoveStateMachine)
+                || typeof(AbstractIntent).IsAssignableFrom(dt)))
+        {
+            return true;
+        }
+        // Compiler-generated C# 12 collection-expression read-only wrappers (`<>z__ReadOnlyArray`,
+        // `<>z__ReadOnlySingleElementList`) and closure display classes nested in the monster type
+        // are safe only when their constructor has no calls beyond object..ctor.
+        var isCompilerGenerated = dt.IsDefined(typeof(System.Runtime.CompilerServices.CompilerGeneratedAttribute), inherit: false);
+        var isClosureCtor = isCompilerGenerated
+            && dt.DeclaringType == monsterType
+            && ctor.GetParameters().Length == 0;
+        var isReadOnlyCollectionExprCtor = isCompilerGenerated
+            && dt.Assembly == monsterType.Assembly
+            && dt.Name.StartsWith("<>z__ReadOnly", StringComparison.Ordinal);
+        if (isClosureCtor || isReadOnlyCollectionExprCtor)
+        {
+            var ctorBody = NativeRuleBody.Read(ctor);
+            return !ctorBody.Incomplete
+                && ctorBody.Calls.All(s => s.Call.Method is ConstructorInfo c && c.DeclaringType == typeof(object));
+        }
+        return false;
+    }
+
+    private static bool IsSafeStateMachineHelperCall(MethodInfo method)
+    {
+        var dt = method.DeclaringType;
+        if (dt is null)
+            return false;
+        if (MechanismCompatibility.IsTrustedBclType(dt))
+        {
+            // Never whitelist interface virtual calls or higher-order BCL helpers taking delegates
+            // (e.g. Enumerable.Select(BuildHidden), IDisposable.Dispose) that can execute arbitrary callbacks.
+            if (dt.IsInterface
+                || method.GetParameters().Any(p => typeof(Delegate).IsAssignableFrom(p.ParameterType)))
+            {
+                return false;
+            }
+            if (dt == typeof(Array))
+                return method.Name == nameof(Array.Empty);
+            if (dt == typeof(Enumerable)
+                || dt == typeof(Math)
+                || dt == typeof(decimal)
+                || dt == typeof(int)
+                || dt == typeof(string))
+            {
+                return true;
+            }
+            if (dt.IsGenericType)
+            {
+                var gtd = dt.GetGenericTypeDefinition();
+                if (gtd == typeof(List<>))
+                {
+                    var elem = dt.GetGenericArguments()[0];
+                    if (typeof(AbstractIntent).IsAssignableFrom(elem) || elem == typeof(object))
+                        return false;
+                    return method.Name is "Add" or "AddRange" or "get_Count" or "get_Item" or "ToArray" or "GetEnumerator";
+                }
+                if (gtd == typeof(List<>.Enumerator))
+                    return true;
+            }
+            return false;
+        }
+        var coreAssembly = typeof(MonsterModel).Assembly;
+        if (dt == typeof(MonsterState)
+            || dt == typeof(MoveState)
+            || dt == typeof(ConditionalBranchState)
+            || dt == typeof(RandomBranchState)
+            || dt == typeof(MonsterMoveStateMachine)
+            || (dt.Assembly == coreAssembly && typeof(AbstractIntent).IsAssignableFrom(dt)))
+        {
+            return true;
+        }
+        if (dt.Assembly != coreAssembly)
+            return false;
+        if (method.IsSpecialName
+            && (method.Name.StartsWith("set_", StringComparison.Ordinal)
+                || (method.Name.StartsWith("get_", StringComparison.Ordinal)
+                    && !ReturnsMonsterStateOrCollection(method.ReturnType)
+                    && method.ReturnType != typeof(object))))
+        {
+            return true;
+        }
+        if (dt == typeof(MegaCrit.Sts2.Core.Helpers.AscensionHelper)
+            || dt.Name is "Rng" or "RunState" or "CombatState" or "MonsterModel")
+        {
+            return !ReturnsMonsterStateOrCollection(method.ReturnType) && method.ReturnType != typeof(object);
+        }
+        return false;
+    }
+
+    private static bool ReturnsMonsterStateOrCollection(Type returnType)
+    {
+        if (typeof(MonsterState).IsAssignableFrom(returnType))
+            return true;
+        if (returnType.IsArray && returnType.GetElementType() is { } elem && typeof(MonsterState).IsAssignableFrom(elem))
+            return true;
+        if (returnType.IsGenericType)
+        {
+            foreach (var ga in returnType.GetGenericArguments())
+            {
+                if (typeof(MonsterState).IsAssignableFrom(ga))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AreMoveStateIntentsProvablyPublic(Value intentsArg)
+    {
+        var items = intentsArg switch
+        {
+            ArrayValue array when array.Elements.Length > 0 => array.Elements,
+            Call single => [single],
+            _ => null,
+        };
+        if (items is null || items.Length == 0)
+            return false;
+
+        foreach (var item in items)
+        {
+            if (item is not Call { Method: ConstructorInfo { DeclaringType: { } intentType } }
+                || !typeof(AbstractIntent).IsAssignableFrom(intentType)
+                || !IsProvablyPublicIntentType(intentType))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool IsProvablyPublicIntentType(Type intentType)
+    {
+        if (intentType == typeof(HiddenIntent)
+            || string.Equals(intentType.Name, "UnknownIntent", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        var getter = intentType.GetProperty("IntentType", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetGetMethod(nonPublic: true);
+        if (getter is null || getter.IsAbstract)
+            return false;
+        var getterBody = NativeRuleBody.Read(getter);
+        if (getterBody.Incomplete || getterBody.Returns.Count == 0)
+            return false;
+        foreach (var ret in getterBody.Returns)
+        {
+            if (ret.Value is not Constant { Data: int raw }
+                || !Enum.IsDefined(typeof(IntentType), raw)
+                || (IntentType)raw is IntentType.Hidden or IntentType.Unknown)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private IEnumerable<Type> CollectCastClassMonsterTypesForCreature(Value? v, string targetCreatureKey)
     {
         if (v is null) yield break;
-        if (v is Operation { Operator: "castclass" or "isinst", Right: Constant { Data: Type castType } }
-            && typeof(MonsterModel).IsAssignableFrom(castType))
+        if (v is Operation
+            {
+                Operator: "castclass",
+                Left: Call { Method.Name: "get_Monster", Receiver: var mRec },
+                Right: Constant { Data: Type castType },
+            }
+            && typeof(MonsterModel).IsAssignableFrom(castType)
+            && (IsOwner(mRec) || string.Equals(ValueKey(mRec), targetCreatureKey, StringComparison.Ordinal)))
         {
             yield return castType;
         }
         if (v is Call c)
         {
-            foreach (var mt in CollectCastMonsterTypes(c.Receiver)) yield return mt;
+            foreach (var mt in CollectCastClassMonsterTypesForCreature(c.Receiver, targetCreatureKey)) yield return mt;
             foreach (var a in c.Arguments)
-                foreach (var mt in CollectCastMonsterTypes(a)) yield return mt;
+                foreach (var mt in CollectCastClassMonsterTypesForCreature(a, targetCreatureKey)) yield return mt;
         }
         else if (v is Operation op)
         {
-            foreach (var mt in CollectCastMonsterTypes(op.Left)) yield return mt;
-            foreach (var mt in CollectCastMonsterTypes(op.Right)) yield return mt;
+            foreach (var mt in CollectCastClassMonsterTypesForCreature(op.Left, targetCreatureKey)) yield return mt;
+            foreach (var mt in CollectCastClassMonsterTypesForCreature(op.Right, targetCreatureKey)) yield return mt;
         }
     }
 
@@ -3566,6 +4140,8 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 return expected ? "former owner still attached to combat" : "former owner detached from combat";
             if (name == "get_CombatState" && IsOwner(call.Receiver))
                 return expected ? "combat state is active" : "no combat state";
+            if (name == "get_PlayerCombatState" && IsOwner(call.Receiver))
+                return expected ? "combat is in progress" : "outside combat";
             if (name == "CreateCard" && call.Method.DeclaringType is { } createCondDecl
                 && typeof(ICombatState).IsAssignableFrom(createCondDecl))
                 return expected ? "card was created" : "no card created";
@@ -3699,8 +4275,9 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
             && ValueText(value) is { } reference)
             return expected ? $"{reference}≠none" : $"{reference}=none";
 
-        return NativeRuleBody.TryTruth(value, out var truth)
-            ? (truth == expected ? "" : "never")
+        var assumeCombat = !string.Equals(_activeHookName, "AfterObtained", StringComparison.Ordinal);
+        return NativeRuleBody.TryTruth(value, out var truth, assumeCombatInProgress: assumeCombat)
+            ? (truth == expected ? "" : Never)
             : null;
     }
 
@@ -3941,9 +4518,6 @@ internal sealed partial class NativeRuleText(MonsterModel? monster = null)
                 => $"{Possessive(gvWho)} turn number",
             Call { Method.Name: "GetValueOrDefault", Receiver: Call { Method.Name: ".ctor", Arguments: [var nullableInner] } }
                 => ValueText(nullableInner),
-            Call { Method.Name: "get_Gold", Method.DeclaringType: var goldOwnerDecl, Receiver: var goldOwner }
-                when goldOwnerDecl == typeof(MegaCrit.Sts2.Core.Entities.Players.Player) && ValueText(goldOwner) is { } goldOwnerWho
-                => $"all of {Possessive(goldOwnerWho)} Gold",
             Call { Method.Name: "get_Count", Receiver: Call { Method.Name: "get_Players", Receiver: Call { Method.Name: "get_RunState" } } }
                 => "number of players in the run",
             Call { Method.Name: "get_CurrentRoomCount", Receiver: Call { Method.Name: "get_RunState" } }

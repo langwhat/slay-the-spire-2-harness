@@ -17,7 +17,7 @@ internal static class EncounterMechanismReader
     private const string FirstMovePrefix = "First move: ";
     private const string InitialSelectionPrefix = "Initial selection: ";
 
-    private sealed record CacheKey(string EncounterId, int AscensionLevel, GameMode Mode, string Language, bool CompatEnabled);
+    private sealed record CacheKey(string EncounterId, int AscensionLevel, GameMode Mode, string Language);
 
     private sealed record IntSetter(PropertyInfo Property, int? ConstantValue, Call? RngSource, int RngOffset, int[]? ExactDomain);
 
@@ -78,8 +78,7 @@ internal static class EncounterMechanismReader
     {
         var started = Stopwatch.GetTimestamp();
         var id = encounter.Id.ToString();
-        var compat = MechanismCompatibility.IsEnabled;
-        var key = new CacheKey(id, ascensionLevel, gameMode, language, compat);
+        var key = new CacheKey(id, ascensionLevel, gameMode, language);
         CachedEncounter baseEntry;
         if (Cache.TryGetValue(key, out var cached))
         {
@@ -106,7 +105,7 @@ internal static class EncounterMechanismReader
                 {
                     // Unresolved native paths are extractor work items. They stay in the diagnostics log;
                     // completeness tells the consumer when an encounter omits or approximates unresolved paths.
-                    (text, var gaps, hoistedPowers, summons) = DescribeWithDetails(encounter, allowCompatFallback: compat, language: language, collectedMethods: compat ? methods : null);
+                    (text, var gaps, hoistedPowers, summons) = DescribeWithDetails(encounter, language: language, collectedMethods: methods);
                     inspectableMethods = methods;
                     completeness = EnemyMechanismReader.ClassifyCompleteness(text, gaps.Count);
                     if (gaps.Count > 0 && LoggedGaps.TryAdd(id, 0))
@@ -133,7 +132,7 @@ internal static class EncounterMechanismReader
 
         var finalText = baseEntry.Text;
         var finalCompleteness = baseEntry.Completeness;
-        if (compat && baseEntry.InspectableMethods.Count > 0)
+        if (baseEntry.InspectableMethods.Count > 0)
         {
             var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(baseEntry.InspectableMethods);
             if (hasPatches)
@@ -164,7 +163,6 @@ internal static class EncounterMechanismReader
         IReadOnlyList<Type> HoistedPowers,
         IReadOnlyList<EnemyMechanismReader.SummonedMonsterRule> Summons) DescribeWithDetails(
         EncounterModel encounter,
-        bool allowCompatFallback = false,
         string language = "",
         List<MethodBase>? collectedMethods = null)
     {
@@ -202,14 +200,14 @@ internal static class EncounterMechanismReader
             collectedMethods?.AddRange(EnemyMechanismReader.CollectEnemyInspectableMethods(monster, monster.MoveStateMachine));
             string? ruleText;
             var usedDeclared = false;
-            if (allowCompatFallback && MechanismCompatibility.TryReadDeclaredMechanism(spawn.MonsterType, monster, language) is { } declaredMonster)
+            if (MechanismCompatibility.TryReadDeclaredMechanism(spawn.MonsterType, monster, language) is { } declaredMonster)
             {
                 ruleText = declaredMonster;
                 usedDeclared = true;
             }
             else
             {
-                var (monsterText, monsterGaps, _, monsterHoisted, monsterSummons) = EnemyMechanismReader.DescribeWithDetails(monster, allowCompatFallback);
+                var (monsterText, monsterGaps, _, monsterHoisted, monsterSummons) = EnemyMechanismReader.DescribeWithDetails(monster);
                 ruleText = monsterText;
                 foreach (var gap in monsterGaps)
                     gaps.Add($"{spawn.MonsterType.Name}/{gap}");
@@ -227,7 +225,7 @@ internal static class EncounterMechanismReader
                         var isSequential = rngSetters.Length == 1
                             && rngSetters[0].RngSource is not null
                             && sequentialRngGroups.Contains((rngSetters[0].RngSource!, rngSetters[0].Property.Name));
-                        ruleText = ReplaceFirstMoveWithRngVariants(spawn, combinations, isSequential, ruleText, gaps, allowCompatFallback);
+                        ruleText = ReplaceFirstMoveWithRngVariants(spawn, combinations, isSequential, ruleText, gaps);
                     }
                     else
                     {
@@ -406,8 +404,7 @@ internal static class EncounterMechanismReader
         IReadOnlyList<List<(PropertyInfo Property, int Value)>> combinations,
         bool sequentialAcrossCopies,
         string baselineText,
-        HashSet<string> gaps,
-        bool allowCompatFallback)
+        HashSet<string> gaps)
     {
         var lines = baselineText.Split('\n');
         if (lines.Length == 0 || !IsInitialMoveLine(lines[0]))
@@ -418,7 +415,7 @@ internal static class EncounterMechanismReader
         foreach (var combo in combinations)
         {
             var sample = CreateConfiguredMonster(spawn.MonsterType, spawn.Setters, combo);
-            var (sampleText, sampleGaps, _, _, _) = EnemyMechanismReader.DescribeWithDetails(sample, allowCompatFallback);
+            var (sampleText, sampleGaps, _, _, _) = EnemyMechanismReader.DescribeWithDetails(sample);
             foreach (var gap in sampleGaps)
                 gaps.Add($"{spawn.MonsterType.Name}/{gap}");
             if (sampleText is null)

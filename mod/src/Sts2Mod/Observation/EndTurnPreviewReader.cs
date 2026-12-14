@@ -1198,17 +1198,14 @@ internal static class EndTurnPreviewReader
             : 0;
         var hasPreEnemyTurnEnemyRisk = lightningTargetUncertain || hasUnmodeledTurnEndHandCard;
         var externalPatchInvalidatesBaseline = false;
-        if (MechanismCompatibility.IsEnabled)
+        var sharedPatchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners(SharedEndTurnCommandMethods);
+        if (sharedPatchOwners.Count > 0)
         {
-            var sharedPatchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners(SharedEndTurnCommandMethods);
-            if (sharedPatchOwners.Count > 0)
-            {
-                externalPatchInvalidatesBaseline = true;
-                hasPreEnemyTurnEnemyRisk = true;
-                uncertain.Add($"external mod patch ({string.Join(", ", sharedPatchOwners)}) on shared end-turn combat command");
-            }
+            externalPatchInvalidatesBaseline = true;
+            hasPreEnemyTurnEnemyRisk = true;
+            uncertain.Add($"external mod patch ({string.Join(", ", sharedPatchOwners)}) on shared end-turn combat command");
         }
-        if (MechanismCompatibility.IsEnabled && !takesExtraTurn && !combatEndsInOrbStage && !combatEndsBeforeEnemyTurn)
+        if (!takesExtraTurn && !combatEndsInOrbStage && !combatEndsBeforeEnemyTurn)
         {
             foreach (var enemy in livingEnemies)
             {
@@ -1384,7 +1381,6 @@ internal static class EndTurnPreviewReader
         ref bool externalPatchInvalidatesBaseline,
         List<string> uncertain)
     {
-        var compatEnabled = MechanismCompatibility.IsEnabled;
         foreach (var model in combat.IterateHookListeners())
         {
             var type = model.GetType();
@@ -1393,15 +1389,12 @@ internal static class EndTurnPreviewReader
                 continue;
 
             // External Harmony patches on any audited end-turn hook invalidate modeled/benign assumptions.
-            if (compatEnabled)
+            var patchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners(auditedMethods);
+            if (patchOwners.Count > 0)
             {
-                var patchOwners = MechanismCompatibility.FindExternalHarmonyPatchOwners(auditedMethods);
-                if (patchOwners.Count > 0)
-                {
-                    externalPatchInvalidatesBaseline = true;
-                    hasPreEnemyTurnEnemyRisk = true;
-                    uncertain.Add($"external mod patch ({string.Join(", ", patchOwners)}) on end-of-turn hook: {FormatModel(model)}");
-                }
+                externalPatchInvalidatesBaseline = true;
+                hasPreEnemyTurnEnemyRisk = true;
+                uncertain.Add($"external mod patch ({string.Join(", ", patchOwners)}) on end-of-turn hook: {FormatModel(model)}");
             }
 
             if (EndTurnHookRegistry.ModeledModels.Contains(type) || EndTurnHookRegistry.BenignModels.Contains(type))

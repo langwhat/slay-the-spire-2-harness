@@ -15,8 +15,7 @@ internal static class PowerMechanismReader
         int AscensionLevel,
         bool IsDread,
         MegaCrit.Sts2.Core.Runs.GameMode Mode,
-        bool IncludeMultiplayerScale,
-        bool CompatEnabled);
+        bool IncludeMultiplayerScale);
 
     private static readonly ConcurrentDictionary<CacheKey, (string? Text, MechanismCompleteness Completeness)> Cache = new();
     private static readonly ConcurrentDictionary<CacheKey, bool> StandaloneCache = new();
@@ -39,8 +38,7 @@ internal static class PowerMechanismReader
         var ascension = runState?.AscensionLevel ?? 0;
         var mode = runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard;
         var isDread = MegaCrit.Sts2.Core.Helpers.AscensionHelper.IsDread();
-        var compat = MechanismCompatibility.IsEnabled;
-        var key = new CacheKey(id, "", ascension, isDread, mode, includeMultiplayerScale, compat);
+        var key = new CacheKey(id, "", ascension, isDread, mode, includeMultiplayerScale);
         if (StandaloneCache.TryGetValue(key, out var cached))
             return cached;
 
@@ -79,11 +77,9 @@ internal static class PowerMechanismReader
             return (null, MechanismCompleteness.Complete);
 
         var id = MechanismCompatibility.SafeModelId(powerType);
-        var compat = MechanismCompatibility.IsEnabled;
 
         (string? Text, MechanismCompleteness Completeness) baseResult;
-        if (compat
-            && MechanismCompatibility.HasInstanceDeclaredMechanism(powerType)
+        if (MechanismCompatibility.HasInstanceDeclaredMechanism(powerType)
             && MechanismCompatibility.TryReadDeclaredMechanism(
                 powerType,
                 instance,
@@ -98,7 +94,7 @@ internal static class PowerMechanismReader
             var ascension = runState?.AscensionLevel ?? 0;
             var mode = runState?.GameMode ?? MegaCrit.Sts2.Core.Runs.GameMode.Standard;
             var isDread = MegaCrit.Sts2.Core.Helpers.AscensionHelper.IsDread();
-            var key = new CacheKey(id, language, ascension, isDread, mode, includeMultiplayerScale, compat);
+            var key = new CacheKey(id, language, ascension, isDread, mode, includeMultiplayerScale);
             if (!Cache.TryGetValue(key, out baseResult))
             {
                 string? text = null;
@@ -119,13 +115,10 @@ internal static class PowerMechanismReader
                                 PushWarning(
                                     $"[sts2agent] Unresolved native power rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
                             }
-                            if (compat)
-                            {
-                                text = DescribeFallback(powerType, includeMultiplayerScale);
-                                completeness = text is not null
-                                    ? MechanismCompleteness.Partial
-                                    : MechanismCompleteness.Unavailable;
-                            }
+                            text = DescribeFallback(powerType, includeMultiplayerScale);
+                            completeness = text is not null
+                                ? MechanismCompleteness.Partial
+                                : MechanismCompleteness.Unavailable;
                         }
                         else
                         {
@@ -145,16 +138,13 @@ internal static class PowerMechanismReader
             }
         }
 
-        if (compat)
+        var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+            MechanismCompatibility.CollectInspectableMethods(powerType));
+        if (hasPatches)
         {
-            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
-                MechanismCompatibility.CollectInspectableMethods(powerType));
-            if (hasPatches)
-            {
-                return (
-                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
-                    MechanismCompleteness.Partial);
-            }
+            return (
+                MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                MechanismCompleteness.Partial);
         }
 
         return baseResult;

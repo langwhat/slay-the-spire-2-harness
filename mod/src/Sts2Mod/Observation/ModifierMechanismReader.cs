@@ -15,7 +15,7 @@ internal static class ModifierMechanismReader
 {
     private const BindingFlags DeclaredInstance = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
 
-    private sealed record SimpleCacheKey(string ModelId, string Language, bool CompatEnabled);
+    private sealed record SimpleCacheKey(string ModelId, string Language);
 
     private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> EnchantmentCache = new();
     private static readonly ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> AfflictionCache = new();
@@ -82,16 +82,15 @@ internal static class ModifierMechanismReader
         ConcurrentDictionary<SimpleCacheKey, (string? Text, MechanismCompleteness Completeness)> cache,
         Func<Type, (string? Text, IReadOnlySet<string> Gaps)> describe)
     {
-        var compat = MechanismCompatibility.IsEnabled;
         (string? Text, MechanismCompleteness Completeness) baseResult;
-        if (compat && MechanismCompatibility.HasInstanceDeclaredMechanism(type)
+        if (MechanismCompatibility.HasInstanceDeclaredMechanism(type)
             && MechanismCompatibility.TryReadDeclaredMechanism(type, instance, language) is { } liveDeclared)
         {
             baseResult = (liveDeclared, MechanismCompleteness.Complete);
         }
         else
         {
-            var key = new SimpleCacheKey(id, language, compat);
+            var key = new SimpleCacheKey(id, language);
             if (!cache.TryGetValue(key, out baseResult))
             {
                 string? text = null;
@@ -110,7 +109,7 @@ internal static class ModifierMechanismReader
                         {
                             if (LoggedGaps.TryAdd($"{kindTag}:{id}", 0))
                                 PushWarning($"[sts2agent] Unresolved native {kindTag} rules for {id}: {string.Join(", ", gaps.Order(StringComparer.Ordinal))}");
-                            if (compat && DescribeModifierFallbackForGaps(type, gaps) is { } fallback)
+                            if (DescribeModifierFallbackForGaps(type, gaps) is { } fallback)
                             {
                                 text = MergeFallbackText(text, fallback);
                                 completeness = MechanismCompleteness.Partial;
@@ -134,16 +133,13 @@ internal static class ModifierMechanismReader
             }
         }
 
-        if (compat)
+        var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
+            MechanismCompatibility.CollectInspectableMethods(type));
+        if (hasPatches)
         {
-            var (patchLines, hasPatches) = MechanismCompatibility.ReadExternalHarmonyPatches(
-                MechanismCompatibility.CollectInspectableMethods(type));
-            if (hasPatches)
-            {
-                return (
-                    MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
-                    MechanismCompleteness.Partial);
-            }
+            return (
+                MechanismCompatibility.AppendExternalPatchLines(baseResult.Text, patchLines),
+                MechanismCompleteness.Partial);
         }
 
         return baseResult;

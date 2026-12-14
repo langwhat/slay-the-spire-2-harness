@@ -615,7 +615,7 @@ internal sealed class GameObserver(
             _mechanisms.ToImmutableArray(),
             CaptureRunRules())
         {
-            Map = MapObserver.Observe(run),
+            Map = MapObserver.Observe(run, includeUnknownEventPool: false),
             Encounter = encounter is null
                 ? null
                 : new NamedDefinition(encounter.Title.GetFormattedText(), encounter.Id.ToString()),
@@ -819,7 +819,7 @@ internal sealed class GameObserver(
             BattleCardsPlayed = battleCardsPlayed,
         };
 
-        var mapView = MapObserver.Observe(run);
+        var mapView = MapObserver.Observe(run, includeUnknownEventPool: screen == RunScreen.Map);
         if (mapView is not null)
         {
             var upcomingBosses = RemainingBossEncounters(includeCurrentCombatBoss: false).ToArray();

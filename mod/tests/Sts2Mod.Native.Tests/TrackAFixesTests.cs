@@ -398,12 +398,26 @@ public sealed class TrackAFixesTests
             .Values.Sum(list => list.Count);
         Assert.Equal(1, disallowedBefore);
         Assert.False(MapObserver.HasAvailableRelicsReadOnly(disallowedOnlyBag, run));
-        var poolWithoutAllowedRelics = MapObserver.CaptureUnknownEventPool(run);
+        var poolWithoutAllowedRelics = MapObserver.ObserveUnknownEventPoolCached(run);
         Assert.NotNull(poolWithoutAllowedRelics);
         Assert.DoesNotContain(poolWithoutAllowedRelics!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
         var disallowedAfter = ((Dictionary<RelicRarity, List<RelicModel>>)dequesField.GetValue(disallowedOnlyBag)!)
             .Values.Sum(list => list.Count);
         Assert.Equal(1, disallowedAfter);
+
+        // Adding an allowed relic to RelicGrabBag must invalidate the cached pool immediately.
+        var cachedBeforeGrabBagChange = MapObserver.ObserveUnknownEventPoolCached(run);
+        Assert.Same(poolWithoutAllowedRelics, cachedBeforeGrabBagChange);
+        var disallowedDeques = (Dictionary<RelicRarity, List<RelicModel>>)dequesField.GetValue(disallowedOnlyBag)!;
+        if (!disallowedDeques.TryGetValue(RelicRarity.Common, out var commonList))
+        {
+            commonList = [];
+            disallowedDeques[RelicRarity.Common] = commonList;
+        }
+        commonList.Add(ModelDb.Relic<Vajra>());
+        var poolAfterGrabBagAdd = MapObserver.ObserveUnknownEventPoolCached(run);
+        Assert.NotSame(poolWithoutAllowedRelics, poolAfterGrabBagAdd);
+        Assert.Contains(poolAfterGrabBagAdd!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
 
         // Mixed bag with disallowed MassiveScroll + allowed Vajra: LuminousChoir is eligible and _deques stays untouched.
         var grabBag = new RelicGrabBag(refreshAllowed: false);
@@ -499,6 +513,238 @@ public sealed class TrackAFixesTests
         Assert.NotNull(act3ExhaustedWithKey);
         Assert.Empty(act3ExhaustedWithKey!.EligibleEvents);
         Assert.Equal("EVENT.WAR_HISTORIAN_REPY", act3ExhaustedWithKey.ForcedOverride!.DefinitionId);
+
+        // Cached observation reuses the exact instance on unchanged state and invalidates when state changes.
+        var cachedA = MapObserver.ObserveUnknownEventPoolCached(run);
+        var cachedB = MapObserver.ObserveUnknownEventPoolCached(run);
+        Assert.Same(cachedA, cachedB);
+        visitedSet.Clear();
+        var cachedAfterReset = MapObserver.ObserveUnknownEventPoolCached(run);
+        Assert.NotSame(cachedA, cachedAfterReset);
+        Assert.NotEmpty(cachedAfterReset!.EligibleEvents);
+
+        // 1. Dynamic ModifyNextEvent toggle with unchanged RunState must NOT return a stale cached ForcedOverride.
+        // 2. When eligible == 0 and only 2 unvisited/ineligible events remain, a selective hook targeting those exact 2
+        //    unvisited events must still probe the full act/shared universe and return ForcedOverride == null.
+        var selectiveHarmony = new HarmonyLib.Harmony("thirdparty.test.selective.modifynextevent");
+        var modifyMethod = typeof(LanternKey).GetMethod(
+            nameof(LanternKey.ModifyNextEvent),
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly)!;
+        var prefix = typeof(TrackAFixesTests).GetMethod(
+            nameof(SelectiveModifyNextEventPrefix),
+            BindingFlags.Static | BindingFlags.NonPublic)!;
+        try
+        {
+            _selectiveHookActive = true;
+            _selectiveHookTargetEntries = null; // override ALL events when active
+            selectiveHarmony.Patch(modifyMethod, prefix: new HarmonyLib.HarmonyMethod(prefix));
+
+            var cachedWhenActive = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(cachedWhenActive?.ForcedOverride);
+            Assert.Equal("EVENT.WAR_HISTORIAN_REPY", cachedWhenActive!.ForcedOverride!.DefinitionId);
+
+            // Toggle listener off without mutating any RunState field: cached observation must clear ForcedOverride.
+            _selectiveHookActive = false;
+            var cachedWhenDisabled = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(cachedWhenDisabled);
+            Assert.Null(cachedWhenDisabled!.ForcedOverride);
+
+            // Mark every event visited EXCEPT exactly 2 unvisited ineligible events so eligible == 0 and
+            // unvisitedCandidates.Count == 2; the hook overrides those exact 2 events and must still return null.
+            var allActAndShared = run.Act.AllEvents.Concat(ModelDb.AllSharedEvents)
+                .Where(ev => ev is not null)
+                .DistinctBy(ev => ev.Id)
+                .ToList();
+            foreach (var ev in act3WithKey.EligibleEvents)
+                visitedSet.Add(ModelId.Deserialize(ev.DefinitionId));
+            var unvisitedIneligibleModels = allActAndShared
+                .Where(ev => !visitedSet.Contains(ev.Id))
+                .ToList();
+            Assert.True(unvisitedIneligibleModels.Count >= 2, "Expected at least 2 unvisited ineligible events.");
+            var keptTwo = unvisitedIneligibleModels.Take(2).ToList();
+            foreach (var extra in unvisitedIneligibleModels.Skip(2))
+                visitedSet.Add(extra.Id);
+            _selectiveHookActive = true;
+            _selectiveHookTargetEntries = keptTwo.Select(ev => ev.Id.Entry).ToHashSet(StringComparer.Ordinal);
+            var selectivePool = MapObserver.CaptureUnknownEventPool(run);
+            Assert.Null(selectivePool);
+        }
+        finally
+        {
+            _selectiveHookActive = false;
+            _selectiveHookTargetEntries = null;
+            selectiveHarmony.Unpatch(modifyMethod, HarmonyLib.HarmonyPatchType.Prefix, selectiveHarmony.Id);
+        }
+
+        // 3. External Harmony patch on an EventModel subclass's IsAllowed(IRunState) that toggles availability
+        //    without mutating RunState must bypass the eligibility cache rather than serving stale eligible events.
+        visitedSet.Clear();
+        var eligibleIds = MapObserver.ObserveUnknownEventPoolCached(run)!.EligibleEvents
+            .Select(e => e.DefinitionId)
+            .ToHashSet(StringComparer.Ordinal);
+        var toggledEvent = run.Act.AllEvents.Concat(ModelDb.AllSharedEvents)
+            .First(ev => eligibleIds.Contains(ev.Id.ToString())
+                && ev.GetType().GetMethod(
+                    nameof(EventModel.IsAllowed),
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly,
+                    binder: null,
+                    types: [typeof(IRunState)],
+                    modifiers: null) is not null);
+        var isAllowedMethod = toggledEvent.GetType().GetMethod(
+            nameof(EventModel.IsAllowed),
+            BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly,
+            binder: null,
+            types: [typeof(IRunState)],
+            modifiers: null)!;
+        var toggleHarmony = new HarmonyLib.Harmony("thirdparty.test.dynamic.isallowed");
+        var togglePrefix = typeof(TrackAFixesTests).GetMethod(
+            nameof(ToggleIsAllowedPrefix),
+            BindingFlags.Static | BindingFlags.NonPublic)!;
+        try
+        {
+            _toggleIsAllowedTargetId = toggledEvent.Id.ToString();
+            _toggleIsAllowedResult = true;
+            toggleHarmony.Patch(isAllowedMethod, prefix: new HarmonyLib.HarmonyMethod(togglePrefix));
+            var poolWhenAllowed = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolWhenAllowed);
+            Assert.Contains(poolWhenAllowed!.EligibleEvents, ev => ev.DefinitionId == toggledEvent.Id.ToString());
+
+            _toggleIsAllowedResult = false;
+            var poolWhenDisallowed = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolWhenDisallowed);
+            Assert.DoesNotContain(poolWhenDisallowed!.EligibleEvents, ev => ev.DefinitionId == toggledEvent.Id.ToString());
+        }
+        finally
+        {
+            _toggleIsAllowedResult = true;
+            _toggleIsAllowedTargetId = null;
+            toggleHarmony.Unpatch(isAllowedMethod, HarmonyLib.HarmonyPatchType.Prefix, toggleHarmony.Id);
+        }
+
+        // 4. Third-party RelicModel in RelicGrabBag._mpFallbackDequeue toggling IsAllowedInternal without
+        //    mutating RunState must bypass the eligibility cache so LuminousChoir does not go stale.
+        typeof(RunState).GetField("<Acts>k__BackingField", Hidden)!.SetValue(run, (IReadOnlyList<ActModel>)[act1Overgrowth, act2Hive, act3Glory]);
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 0);
+        visitedSet.Clear();
+        typeof(Player).GetField("_gold", Hidden)!.SetValue(player, 200);
+        var bag = player.RelicGrabBag;
+        var deques = (System.Collections.IDictionary)typeof(RelicGrabBag).GetField("_deques", Hidden)!.GetValue(bag)!;
+        foreach (System.Collections.DictionaryEntry entry in deques)
+        {
+            if (entry.Value is System.Collections.IList list)
+                list.Clear();
+        }
+        typeof(RelicGrabBag).GetField("_refreshAllowed", Hidden)!.SetValue(bag, false);
+        var fallbackField = typeof(RelicGrabBag).GetField("_mpFallbackDequeue", Hidden)!;
+        var toggleRelic = (SyntheticToggleRelic)RuntimeHelpers.GetUninitializedObject(typeof(SyntheticToggleRelic));
+        typeof(AbstractModel).GetField("<Id>k__BackingField", Hidden)!.SetValue(toggleRelic, ModelDb.Relic<Vajra>().Id);
+        fallbackField.SetValue(bag, new List<RelicModel> { toggleRelic });
+        try
+        {
+            SyntheticToggleRelic.Allowed = true;
+            var poolWithRelic = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolWithRelic);
+            Assert.Contains(poolWithRelic!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+
+            SyntheticToggleRelic.Allowed = false;
+            var poolWithoutRelic = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolWithoutRelic);
+            Assert.DoesNotContain(poolWithoutRelic!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+        }
+        finally
+        {
+            SyntheticToggleRelic.Allowed = true;
+            fallbackField.SetValue(bag, new List<RelicModel>());
+        }
+
+        // 5. Mutating LuminousChoir's DynamicVars.Gold.BaseValue must invalidate the cached pool immediately.
+        var choirEvent = ModelDb.Event<LuminousChoir>();
+        var originalThreshold = choirEvent.DynamicVars.Gold.BaseValue;
+        var choirBag = new RelicGrabBag(refreshAllowed: false);
+        choirBag.Populate([ModelDb.Relic<Vajra>()], new Rng(11));
+        typeof(Player).GetField("<RelicGrabBag>k__BackingField", Hidden)!.SetValue(player, choirBag);
+        try
+        {
+            choirEvent.DynamicVars.Gold.BaseValue = 149m;
+            var poolAt149 = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolAt149);
+            Assert.Contains(poolAt149!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+
+            choirEvent.DynamicVars.Gold.BaseValue = 201m;
+            var poolAt201 = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolAt201);
+            Assert.DoesNotContain(poolAt201!.EligibleEvents, ev => ev.DefinitionId == "EVENT.LUMINOUS_CHOIR");
+        }
+        finally
+        {
+            choirEvent.DynamicVars.Gold.BaseValue = originalThreshold;
+        }
+
+        // 6. A mutating Harmony patch on ModifyNextEvent must NOT be invoked during read-only map observation.
+        typeof(RunState).GetField("_currentActIndex", Hidden)!.SetValue(run, 2);
+        var mutatingHarmony = new HarmonyLib.Harmony("thirdparty.test.mutating.modifynextevent");
+        var mutatingPrefix = typeof(TrackAFixesTests).GetMethod(
+            nameof(MutatingModifyNextEventPrefix),
+            BindingFlags.Static | BindingFlags.NonPublic)!;
+        _mutatingModifyNextEventCalls = 0;
+        try
+        {
+            mutatingHarmony.Patch(modifyMethod, prefix: new HarmonyLib.HarmonyMethod(mutatingPrefix));
+            var poolWithMutatingHook = MapObserver.ObserveUnknownEventPoolCached(run);
+            Assert.NotNull(poolWithMutatingHook);
+            Assert.Null(poolWithMutatingHook!.ForcedOverride);
+            Assert.Equal(0, _mutatingModifyNextEventCalls);
+        }
+        finally
+        {
+            mutatingHarmony.Unpatch(modifyMethod, HarmonyLib.HarmonyPatchType.Prefix, mutatingHarmony.Id);
+            _mutatingModifyNextEventCalls = 0;
+        }
+    }
+
+    private static int _mutatingModifyNextEventCalls;
+
+    private static bool MutatingModifyNextEventPrefix(EventModel currentEvent, ref EventModel __result)
+    {
+        _mutatingModifyNextEventCalls++;
+        __result = currentEvent;
+        return false;
+    }
+
+    private sealed class SyntheticToggleRelic : RelicModel
+    {
+        public static bool Allowed { get; set; } = true;
+        public override MegaCrit.Sts2.Core.Entities.Relics.RelicRarity Rarity => MegaCrit.Sts2.Core.Entities.Relics.RelicRarity.Common;
+        protected override bool IsAllowedInternal(IRunState runState) => Allowed;
+    }
+
+    private static bool _selectiveHookActive;
+    private static HashSet<string>? _selectiveHookTargetEntries;
+    private static bool _toggleIsAllowedResult = true;
+    private static string? _toggleIsAllowedTargetId;
+
+    private static bool ToggleIsAllowedPrefix(EventModel __instance, ref bool __result)
+    {
+        if (!_toggleIsAllowedResult
+            && string.Equals(__instance.Id.ToString(), _toggleIsAllowedTargetId, StringComparison.Ordinal))
+        {
+            __result = false;
+            return false;
+        }
+        return true;
+    }
+
+    private static bool SelectiveModifyNextEventPrefix(EventModel currentEvent, ref EventModel __result)
+    {
+        if (!_selectiveHookActive)
+        {
+            __result = currentEvent;
+            return false;
+        }
+        if (_selectiveHookTargetEntries is null || _selectiveHookTargetEntries.Contains(currentEvent.Id.Entry))
+            return true;
+        __result = currentEvent;
+        return false;
     }
 
     [Fact]
