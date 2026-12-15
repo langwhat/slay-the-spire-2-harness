@@ -14,15 +14,34 @@
 
 ## Results
 
-**Six-character rotation, Ascension 10, 72 livestream runs (12 per character), 46 wins and 26 losses (63.9% win rate), with a best streak of 9 wins.**
+### Latest: All six characters, Ascension 10, 42 runs with [`sts2-short-guides`](https://github.com/langwhat/sts2-short-guides) (`v0.115.0`)
 
-All 72 runs used the default minimal mode and played from start to the game's own victory or defeat.
+**All six characters, Ascension 10, 42 runs (7 per character), 39 wins and 3 losses (92.9% win rate, Wilson 95% CI 81.0%–97.5%), with a best streak of 37 consecutive wins.**
+
+All 42 runs played from start to the game's own victory or defeat without save/load or viewer input, across three consecutive zero-change headless sub-batches on a fixed core commit, fixed [`sts2-short-guides`](https://github.com/langwhat/sts2-short-guides) strategy-guide extension revision, and fixed model (`Batch 1`: Fool/Necrobinder × 5 = 10W–0L; `Batch 2`: Ironclad/Silent/Regent/Defect × 5 = 20W–0L; `Batch 3`: two 6-character rotation rounds = 9W–3L, with the first 7 wins extending the unbroken streak to 37).
 
 | Item | Configuration |
 | --- | --- |
-| Game | Slay the Spire 2 v0.114.0 (Standard, Ascension 10) |
-| Model | `gpt-6.2-astra`, Responses protocol, reasoning effort `xhigh` |
-| Mode | Minimal mode (default) |
+| Game | Slay the Spire 2 `v0.115.0` (`5b7e59a8`, Standard, Ascension 10) |
+| Core & Guides | Core [`138f682`](https://github.com/langwhat/slay-the-spire-2-harness/commit/138f6821c9b374b165e9f75893e9bd40087a3908) + [`sts2-short-guides`](https://github.com/langwhat/sts2-short-guides) ([`09dd2da`](https://github.com/langwhat/sts2-short-guides/commit/09dd2da012f7c870850bd755c7333bd19ea1f110)) |
+| Model | `gpt-6.3-astra`, Responses protocol, reasoning effort `high` |
+| Mode | Minimal mode (`STS2_MINIMAL=true`, `STS2_SHADOW_AHEAD=false`, headless `--presentation instant`) |
+
+| Character | Record | Win rate |
+| --- | --- | ---: |
+| Ironclad | 7W – 0L | 100.0% |
+| Regent | 7W – 0L | 100.0% |
+| Defect | 7W – 0L | 100.0% |
+| Silent | 6W – 1L | 85.7% |
+| Necrobinder | 6W – 1L | 85.7% |
+| Fool | 6W – 1L | 85.7% |
+
+- **Median time and usage** across all 42 headless runs were **29.4 minutes**, 7.98M input tokens (7.23M cached), and 36.0K output tokens, with a **90.4%** overall input cache hit rate (`11,070` requests, `2` transient retries, `0` failures, `0` archive gaps). Across the 39 wins, the medians were **29.3 minutes**, 8.07M input tokens (7.37M cached), and 35.8K output tokens.
+- **Public archives and verification** include all 42 SQLite journals, native `.run` histories, seeds, final floors, defeating encounters, and token breakdowns. See [docs/results.md](docs/results.md) and [`sts2-harness-runs/2026-12-15-a10-short-guides`](https://github.com/langwhat/sts2-harness-runs/tree/main/2026-12-15-a10-short-guides).
+
+### Earlier baseline: Six-character rotation, Ascension 10, 72 livestream runs (`v0.114.0`)
+
+**Six-character rotation, Ascension 10, 72 livestream runs (12 per character: 36 standalone core + 36 early short guides), 46 wins and 26 losses (63.9% win rate), with a best streak of 9 wins** (`gpt-6.2-astra`, Responses protocol, reasoning effort `xhigh`, minimal mode).
 
 | Character | Record | Win rate |
 | --- | --- | ---: |
@@ -33,8 +52,7 @@ All 72 runs used the default minimal mode and played from start to the game's ow
 | Ironclad | 8W – 4L | 66.7% |
 | Fool | 3W – 9L | 25.0% |
 
-- **Median time and usage** across all 72 runs were **49.6 minutes**, 6.52M input tokens (5.73M cached), and 41.8K output tokens. The overall input cache hit rate was 87.4%. Across the 46 wins, the medians were **52.4 minutes**, 6.96M input tokens (6.08M cached), and 43.7K output tokens.
-- **Full records and verification** include per-run seeds, final floors, defeating encounters, token counts, version details, and archive links. See [docs/results.md](docs/results.md).
+- **Median time and usage** across all 72 GUI runs were **49.6 minutes**, 6.52M input tokens (5.73M cached), and 41.8K output tokens (87.4% cache hit rate). Full per-run details and archives are in [docs/results.md](docs/results.md).
 
 ## Quick start (recommended: model API + default minimal mode)
 
@@ -64,7 +82,7 @@ The backend attaches in Pause; **click your character portrait in the top bar** 
 
 ### Minimal mode (default) vs full mode
 
-Built-in driving **defaults to minimal mode**, cutting pauses between turns for a faster, smoother watching experience while keeping core decision quality intact (the 72-run Ascension 10 rotation above ran in minimal mode). **Full mode** adds post-battle reviews and cross-node strategy notes, which **may improve win rate** at the cost of extra model calls, longer waits between fights, and slower pacing:
+Built-in driving **defaults to minimal mode**, cutting pauses between turns for a faster, smoother watching experience while keeping core decision quality intact (both the 42-run `v0.115.0` short-guides batch and the 72-run `v0.114.0` rotation above ran in minimal mode). **Full mode** adds post-battle reviews and cross-node strategy notes, which **may improve win rate** at the cost of extra model calls, longer waits between fights, and slower pacing:
 
 | Capability | Minimal mode (default, `STS2_MINIMAL=true`) | Full mode (`STS2_MINIMAL=false`) |
 | --- | --- | --- |
@@ -127,7 +145,7 @@ With `sts2_harness_eval`, you can run software-only offline replays, frozen deci
 
 ## Documentation
 
-- [Results](docs/results.md): 72-run rotation breakdown, setup, version history, and archive index.
+- [Results](docs/results.md): full per-run breakdowns (`v0.115.0` 42-run batch & `v0.114.0` 72-run baseline), setup, version history, and archive index.
 - [Custom knowledge guide](docs/custom-knowledge.md): authoring your own strategy guides to strengthen gameplay.
 - [Architecture](docs/architecture.md): modules, three roles, context projection, and tool protocol.
 - [Glossary](GLOSSARY.md): domain terms.

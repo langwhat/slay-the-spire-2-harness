@@ -14,15 +14,34 @@
 
 ## 实测成绩
 
-**全六角色轮换，进阶 10，共 72 局直播对局（每角色 12 局），46 胜 26 负（63.9%），最高 9 连胜。**
+### 最新成绩：全六角色进阶 10，42 局挂载 [`sts2-short-guides`](https://github.com/langwhat/sts2-short-guides) 短指南扩展（`v0.115.0`）
 
-全 72 局均使用默认精简模式，每局从开局一直打到游戏自行判定胜负。
+**全六角色，标准模式进阶 10，共 42 局随机种子（每角色 7 局），39 胜 3 负（92.9%，Wilson 95% 置信区间 81.0%–97.5%），最高连续 37 连胜。**
+
+全部 42 局无 S/L、无人工干预，在完全固定的 Core 版本、[`sts2-short-guides`](https://github.com/langwhat/sts2-short-guides) 短指南扩展版本、模型与 `v0.115.0` 游戏构建下，通过三段零改动连续 headless 子批次打完（批 1：愚者/亡灵各 5 局 = 10 胜 0 负；批 2：战士/猎手/储君/故障各 5 局 = 20 胜 0 负；批 3：两轮 6 角色轮换 = 9 胜 3 负，其中前 7 胜将连续不败纪录延续至 37 连胜）。
 
 | 项目 | 配置 |
 | --- | --- |
-| 游戏 | 《杀戮尖塔 2》v0.114.0（标准模式，进阶 10） |
-| 模型 | `gpt-6.2-astra`，Responses 协议，reasoning effort `xhigh` |
-| 模式 | 精简模式（默认） |
+| 游戏 | 《杀戮尖塔 2》`v0.115.0`（`5b7e59a8`，标准模式，进阶 10） |
+| 核心与扩展 | Core [`138f682`](https://github.com/langwhat/slay-the-spire-2-harness/commit/138f6821c9b374b165e9f75893e9bd40087a3908) + [`sts2-short-guides`](https://github.com/langwhat/sts2-short-guides)（[`09dd2da`](https://github.com/langwhat/sts2-short-guides/commit/09dd2da012f7c870850bd755c7333bd19ea1f110)） |
+| 模型 | `gpt-6.3-astra`，Responses 协议，reasoning effort `high` |
+| 模式 | 精简模式（`STS2_MINIMAL=true`，`STS2_SHADOW_AHEAD=false`，headless `--presentation instant`） |
+
+| 角色 | 战绩 | 胜率 |
+| --- | --- | ---: |
+| 铁甲战士（Ironclad） | 7 胜 0 负 | 100.0% |
+| 储君（Regent） | 7 胜 0 负 | 100.0% |
+| 故障机器人（Defect） | 7 胜 0 负 | 100.0% |
+| 静默猎手（Silent） | 6 胜 1 负 | 85.7% |
+| 亡灵契约师（Necrobinder） | 6 胜 1 负 | 85.7% |
+| 愚者（Fool） | 6 胜 1 负 | 85.7% |
+
+- 全部 42 局 headless 对局的**耗时与开销中位数**为 **29.4 分钟**、输入 7.98M token（缓存命中 7.23M）、输出 36.0K token，总输入缓存命中率达 **90.4%**（`11,070` 次请求、`2` 次瞬时重试、`0` 失败、`0` 归档断档）。39 局胜局中位数为 **29.3 分钟**、输入 8.07M token（缓存命中 7.37M）、输出 35.8K token。
+- **公开记录与核验**包含全部 42 局完整 SQLite 归档、原生 `.run` 战绩、逐局种子、终局层数、击杀遭遇与 token 明细，见 [docs/results.md](docs/results.md) 与 [`sts2-harness-runs/2026-12-15-a10-short-guides`](https://github.com/langwhat/sts2-harness-runs/tree/main/2026-12-15-a10-short-guides)。
+
+### 早期基线：全六角色轮换，进阶 10，72 局直播对局（`v0.114.0`）
+
+**全六角色轮换，进阶 10，共 72 局直播对局（每角色 12 局：前 36 局纯开箱 Core + 后 36 局早期短指南），46 胜 26 负（63.9%），最高 9 连胜**（`gpt-6.2-astra`，Responses 协议，reasoning effort `xhigh`，精简模式）。
 
 | 角色 | 战绩 | 胜率 |
 | --- | --- | ---: |
@@ -33,17 +52,16 @@
 | 铁甲战士（Ironclad） | 8 胜 4 负 | 66.7% |
 | 愚者（Fool） | 3 胜 9 负 | 25.0% |
 
-- 全部 72 局的**耗时与开销中位数**为 **49.6 分钟**、输入 6.52M token（缓存命中 5.73M）、输出 41.8K token，总输入缓存率为 87.4%。46 局胜局的中位数为 **52.4 分钟**、输入 6.96M token（缓存命中 6.08M）、输出 43.7K token。
-- **公开记录与核验**包括逐局种子、终局层数、击杀遭遇、token 明细、版本说明与存档链接，见 [docs/results.md](docs/results.md)。
+- 全部 72 局 GUI 对局的**耗时与开销中位数**为 **49.6 分钟**、输入 6.52M token（缓存命中 5.73M）、输出 41.8K token（总缓存命中率 87.4%）。逐局明细与归档见 [docs/results.md](docs/results.md)。
 
 ## 快速开始（推荐：接入模型 API + 默认精简模式）
 
 ### 环境要求
 
 - Python 3.12+ 与 [uv](https://docs.astral.sh/uv/)。
-- Steam `public-beta` 分支上的 **《杀戮尖塔 2》v0.114.0**，并安装 [`sts2agent` Mod](mod/README.md)（仓库不含游戏程序集；从源码编译 Mod 需 **.NET 9 SDK**，支持 Windows / macOS / Linux，Windows 可直接运行 `dotnet build mod/src/Sts2Mod/Sts2Mod.csproj -c Release`）。
+- Steam `public-beta` 分支上的 **《杀戮尖塔 2》v0.115.0**，并安装 [`sts2agent` Mod](mod/README.md)（仓库不含游戏程序集；从源码编译 Mod 需 **.NET 9 SDK**，支持 Windows / macOS / Linux，Windows 可直接运行 `dotnet build mod/src/Sts2Mod/Sts2Mod.csproj -c Release`）。
 - 一个支持 **OpenAI Responses**、**Chat Completions** 或 **Anthropic Messages** 协议的模型 API（官方接口或兼容中转均可）。仅使用外部 Agent 驱动时不需要配置模型。
-- 开发者并发 headless 模式仅支持 macOS（普通 GUI 游玩三平台均支持）。
+- 普通 GUI 游玩与隔离并发 headless 模式均支持 macOS、Windows 与 Linux。
 
 ### 安装与开玩
 
@@ -64,7 +82,7 @@ uv run sts2 start
 
 ### 精简模式（默认）vs 完整模式
 
-内置驱动**默认使用精简模式**，在保留核心决策能力的条件下大幅减少等待停顿，更适合日常游玩与观看（上方 72 局进阶 10 轮换即在精简模式下跑出）。**完整模式**加入了战后复盘与跨节点策略笔记闭环，**可能进一步提升胜率**，但会在战后与切换节点时增加额外模型调用，拖慢单局节奏并影响观战体验：
+内置驱动**默认使用精简模式**，在保留核心决策能力的条件下大幅减少等待停顿，更适合日常游玩与观看（上方 `v0.115.0` 42 局短指南实测与 `v0.114.0` 72 局轮换均在精简模式下跑出）。**完整模式**加入了战后复盘与跨节点策略笔记闭环，**可能进一步提升胜率**，但会在战后与切换节点时增加额外模型调用，拖慢单局节奏并影响观战体验：
 
 | 对比项 | 精简模式（默认，`STS2_MINIMAL=true`） | 完整模式（`STS2_MINIMAL=false`） |
 | --- | --- | --- |
@@ -100,7 +118,7 @@ uv run sts2 start --set STS2_MINIMAL=false
   ```
 - **对局实时意见互动（HTTP 输入队列）。** 启用 `STS2_USER_INPUT=true` 后，可通过本机 HTTP 接口（`POST http://127.0.0.1:17879/inputs`）随时向当前决策角色发送你的建议或直播弹幕，按顺序排队注入下一次模型请求（详见 [docs/running.md](docs/running.md#live-user-input)）。
 - **自定义策略 / 把核心当库用。** 实现统一的 `DecisionSource` 协议即可把 Run、Deck 或 Combat 任意替换成固定代码策略，同时复用全部执行、结算、暂停与录档能力（见 [docs/library.md](docs/library.md)）。
-- **多实例并发 Headless 评测（仅 macOS）。** 每个实例拥有独立存档、端口与录档，且自动旁路所有 GUI 视觉节奏以全速跑局：
+- **多实例并发 Headless 评测（macOS、Windows、Linux）。** 每个实例拥有独立存档、端口与录档，且自动旁路所有 GUI 视觉节奏以全速跑局：
   ```console
   uv run sts2 headless --game /absolute/Game.app/Contents/MacOS/Game \
     --template /absolute/template.manifest.json --character IRONCLAD --ascension 0
@@ -129,7 +147,7 @@ uv run sts2 journal --archive runs/<run-directory>/archive.sqlite
 
 以下文档均为英文。
 
-- [实测成绩](docs/results.md)：72 局轮换明细、设置、版本记录与归档索引。
+- [实测成绩](docs/results.md)：`v0.115.0` 42 局实测与 `v0.114.0` 72 局基线的逐局明细、配置、版本记录与归档索引。
 - [自定义攻略指南](docs/custom-knowledge.md)：自己写攻略知识提升局内表现的完整指南。
 - [架构设计](docs/architecture.md)：核心模块、三角色分工、上下文投影与工具协议。
 - [术语表](GLOSSARY.md)：领域术语。
