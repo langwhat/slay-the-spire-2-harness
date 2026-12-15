@@ -201,7 +201,30 @@ public sealed record PublicProgress(
 
 public sealed record AscensionRule(int Level, string Name, string Text);
 
-public sealed record RunRules(int Ascension, ImmutableArray<AscensionRule> Rules);
+public sealed record DominionRule(
+    string DefinitionId,
+    string BossId,
+    string Name,
+    string Text)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Mechanism { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MechanismCompleteness? Completeness { get; init; }
+}
+
+public sealed record RunRules(int Ascension, ImmutableArray<AscensionRule> Rules)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GameMode { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public ImmutableArray<string>? ModeRules { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DominionRule? Dominion { get; init; }
+}
 
 public sealed record PublicPower(
     string Name,

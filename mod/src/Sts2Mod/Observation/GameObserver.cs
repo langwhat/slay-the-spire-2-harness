@@ -901,15 +901,62 @@ internal sealed class GameObserver(
             BossesLeft = CountBossesLeft(),
         };
 
-    private RunRules CaptureRunRules() =>
-        new(
-            run.AscensionLevel,
-            Enumerable.Range(1, run.AscensionLevel)
-                .Select(level => new AscensionRule(
-                    level,
-                    AscensionHelper.GetTitle(level, run.GameMode).GetFormattedText(),
-                    AscensionHelper.GetDescription(level, run.GameMode).GetFormattedText()))
-                .ToImmutableArray());
+    private RunRules CaptureRunRules()
+    {
+        var rules = Enumerable.Range(1, run.AscensionLevel)
+            .Select(level => new AscensionRule(
+                level,
+                AscensionHelper.GetTitle(level, run.GameMode).GetFormattedText(),
+                AscensionHelper.GetDescription(level, run.GameMode).GetFormattedText()))
+            .ToImmutableArray();
+
+        if (run.GameMode == GameMode.Standard)
+            return new RunRules(run.AscensionLevel, rules);
+
+        ImmutableArray<string>? modeRules = null;
+        DominionRule? dominionRule = null;
+        if (run.GameMode == GameMode.Dread)
+        {
+            modeRules = Enumerable.Range(1, 4)
+                .Select(i => new LocString("ascension", $"DREAD_RULE_{i:D2}").GetFormattedText())
+                .Where(text => !string.IsNullOrWhiteSpace(text))
+                .ToImmutableArray();
+            if (run.Dominion is { } dominion && run.Act?.DominionBossEncounter is { } dominionBoss)
+            {
+                var titleLoc = new LocString("ascension", "DREAD.title");
+                titleLoc.Add("BossName", dominionBoss.Title);
+                string descriptionText;
+                try
+                {
+                    descriptionText = dominion.Description.GetFormattedText();
+                }
+                catch
+                {
+                    descriptionText = "";
+                }
+                var (mechanism, completeness) = DominionMechanismReader.ReadWithCompleteness(
+                    dominion,
+                    run.Players.Count,
+                    gameLanguage);
+                dominionRule = new DominionRule(
+                    dominion.Id.ToString(),
+                    dominionBoss.Id.ToString(),
+                    titleLoc.GetFormattedText(),
+                    descriptionText)
+                {
+                    Mechanism = mechanism,
+                    Completeness = completeness == MechanismCompleteness.Complete ? null : completeness,
+                };
+            }
+        }
+
+        return new RunRules(run.AscensionLevel, rules)
+        {
+            GameMode = run.GameMode.ToString().ToLowerInvariant(),
+            ModeRules = modeRules is { IsDefaultOrEmpty: false } ? modeRules : null,
+            Dominion = dominionRule,
+        };
+    }
 
     private IEnumerable<EncounterModel> RemainingBossEncounters(bool includeCurrentCombatBoss)
     {

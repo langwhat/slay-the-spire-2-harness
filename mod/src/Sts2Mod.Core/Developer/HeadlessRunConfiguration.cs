@@ -44,6 +44,34 @@ public sealed class StandardCharacterConverter : JsonConverter<StandardCharacter
         });
 }
 
+[JsonConverter(typeof(HeadlessGameModeConverter))]
+public enum HeadlessGameMode
+{
+    Standard,
+    Dread,
+}
+
+public sealed class HeadlessGameModeConverter : JsonConverter<HeadlessGameMode>
+{
+    public override HeadlessGameMode Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        reader.TokenType == JsonTokenType.String
+            ? reader.GetString() switch
+            {
+                "standard" => HeadlessGameMode.Standard,
+                "dread" => HeadlessGameMode.Dread,
+                _ => throw new JsonException("Unsupported headless game mode."),
+            }
+            : throw new JsonException("Expected a string game mode identifier.");
+
+    public override void Write(Utf8JsonWriter writer, HeadlessGameMode value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value switch
+        {
+            HeadlessGameMode.Standard => "standard",
+            HeadlessGameMode.Dread => "dread",
+            _ => throw new JsonException("Unknown headless game mode."),
+        });
+}
+
 public enum HeadlessStartOutcome
 {
     Completed,
@@ -85,7 +113,8 @@ public sealed record HeadlessRunConfiguration(
     [property: JsonRequired] StandardCharacter Character,
     int Ascension = 0,
     string? Seed = null,
-    bool ContinueExistingRun = false)
+    bool ContinueExistingRun = false,
+    HeadlessGameMode GameMode = HeadlessGameMode.Standard)
 {
     public static HeadlessRunConfiguration Parse(string json)
     {
@@ -94,10 +123,12 @@ public sealed record HeadlessRunConfiguration(
             var value = JsonContract.DeserializeUnique<HeadlessRunConfiguration>(json)
                         ?? throw new ArgumentException("Headless run configuration cannot be empty.");
             if (!Enum.IsDefined(value.Character)
+                || !Enum.IsDefined(value.GameMode)
                 || value.Ascension is < 0 or > 10
+                || (value.GameMode == HeadlessGameMode.Dread && value.Ascension != 10)
                 || value.Seed is { Length: 0 })
             {
-                throw new ArgumentException("Invalid headless run character, ascension level, or seed.");
+                throw new ArgumentException("Invalid headless run character, game mode, ascension level, or seed.");
             }
             return value;
         }

@@ -172,6 +172,11 @@ class StandardCharacter(StrEnum):
     FOOL = "FOOL"
 
 
+class HeadlessGameMode(StrEnum):
+    STANDARD = "standard"
+    DREAD = "dread"
+
+
 class NativeStartReceipt(native.WireModel):
     status: Literal["completed"]
     effect_verified: Literal[True]
@@ -182,6 +187,7 @@ class NativeStartReceipt(native.WireModel):
 class HeadlessInitialConditions(native.WireModel):
     requested_character: StandardCharacter
     requested_ascension: Annotated[int, Field(ge=0, le=10)]
+    requested_game_mode: HeadlessGameMode | MISSING = MISSING
     effective_settings_sha256: str
     game_assembly_sha256: str
     mod_version: str

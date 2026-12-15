@@ -22,7 +22,16 @@ from types import TracebackType
 from typing import Annotated, Self
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
+from pydantic import (
+    MISSING,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 
 from sts2_harness.capacity import CapacityPolicy
 from sts2_harness.child_output import BoundedChildOutput, ChildStream, capture_probe
@@ -41,6 +50,7 @@ from sts2_harness.headless_audio import (
 )
 from sts2_harness.journal import (
     DeckContextPolicy,
+    HeadlessGameMode,
     HeadlessInitialConditions,
     Manifest,
     NativeStartReceipt,
@@ -71,6 +81,13 @@ class StandardRunRecipe(native.WireModel):
     ascension: Annotated[int, Field(ge=0, le=10)] = 0
     seed: native.Nonempty | None = None
     continue_existing_run: bool = False
+    game_mode: HeadlessGameMode = HeadlessGameMode.STANDARD
+
+    @model_validator(mode="after")
+    def _validate_mode_ascension(self) -> Self:
+        if self.game_mode is HeadlessGameMode.DREAD and self.ascension != 10:
+            raise ValueError("Dread mode uses fixed ascension 10.")
+        return self
 
 
 DEFAULT_HEADLESS_MAX_FPS = 30
@@ -897,12 +914,18 @@ class OwnedHeadlessInstance:
             start = self.directory / "start.json"
             if self._mode is HeadlessLaunchMode.CONTINUE_SAVE:
                 recipe = self.options.recipe.model_copy(update={"continue_existing_run": True})
-                start.write_text(recipe.model_dump_json(), encoding="utf-8")
+                excluded = (
+                    {"game_mode"} if recipe.game_mode is HeadlessGameMode.STANDARD else set[str]()
+                )
+                start.write_text(recipe.model_dump_json(exclude=excluded), encoding="utf-8")
                 self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
             elif self._mode is HeadlessLaunchMode.RECIPE:
-                # Omit continue_existing_run so start.json stays compatible with baseline Mods.
+                # Omit continue_existing_run (and default game_mode) for baseline Mod compatibility.
+                excluded = {"continue_existing_run"}
+                if self.options.recipe.game_mode is HeadlessGameMode.STANDARD:
+                    excluded.add("game_mode")
                 start.write_text(
-                    self.options.recipe.model_dump_json(exclude={"continue_existing_run"}),
+                    self.options.recipe.model_dump_json(exclude=excluded),
                     encoding="utf-8",
                 )
                 self.environment["STS2AGENT_START_RUN_FILE"] = str(start)
@@ -1153,6 +1176,11 @@ class OwnedHeadlessInstance:
                     if self._mode is HeadlessLaunchMode.CONTINUE_SAVE
                     else isinstance(observation.state, native.RunState)
                 )
+                effective_game_mode = (
+                    observation.run_rules.game_mode
+                    if isinstance(observation.run_rules.game_mode, str)
+                    else HeadlessGameMode.STANDARD.value
+                )
                 if (
                     status.control_intent is not native.ControlIntent.PAUSED
                     or status.location != observation.location
@@ -1160,6 +1188,10 @@ class OwnedHeadlessInstance:
                     or not state_ok
                     or observation.state.player.definition_id
                     != f"CHARACTER.{recipe.character.value}"
+                    or (
+                        self._mode is HeadlessLaunchMode.RECIPE
+                        and effective_game_mode != recipe.game_mode.value
+                    )
                     or observation.run_rules.ascension != recipe.ascension
                     or (expected_seed and self.receipt.seed != expected_seed)
                 ):
@@ -1534,6 +1566,11 @@ async def run_headless(
                         "run_id": instance.opening.location.run_id,
                         "seed": instance.receipt.seed,
                         "character": options.recipe.character.value,
+                        **(
+                            {"game_mode": options.recipe.game_mode.value}
+                            if options.recipe.game_mode is not HeadlessGameMode.STANDARD
+                            else {}
+                        ),
                         "ascension": options.recipe.ascension,
                         "instance_dir": str(instance.directory),
                         "presentation": options.presentation.value,
@@ -1600,6 +1637,11 @@ async def run_headless(
                 headless=HeadlessInitialConditions(
                     requested_character=options.recipe.character,
                     requested_ascension=options.recipe.ascension,
+                    requested_game_mode=(
+                        options.recipe.game_mode
+                        if options.recipe.game_mode is not HeadlessGameMode.STANDARD
+                        else MISSING
+                    ),
                     effective_settings_sha256=instance.template.settings_sha256,
                     game_assembly_sha256=instance.template.game_assembly_sha256,
                     mod_version=instance.mod_version,

@@ -27,7 +27,14 @@ from sts2_harness.headless import (
     run_headless,
 )
 from sts2_harness.interactive import InteractiveOptions, run_interactive
-from sts2_harness.journal import ArchiveError, DependencyKind, Journal, StandardCharacter, evidence
+from sts2_harness.journal import (
+    ArchiveError,
+    DependencyKind,
+    HeadlessGameMode,
+    Journal,
+    StandardCharacter,
+    evidence,
+)
 from sts2_harness.llm.client import Llm
 from sts2_harness.llm.messages import ModelUnavailable
 from sts2_harness.user_input import UserInputQueue, serving_user_input
@@ -153,7 +160,12 @@ def _build_parser() -> _Parser:
     parser.add_argument(
         "--character", choices=[item.value for item in StandardCharacter], default="SILENT"
     )
-    parser.add_argument("--ascension", type=int, default=0)
+    parser.add_argument(
+        "--game-mode",
+        choices=[item.value for item in HeadlessGameMode],
+        default=HeadlessGameMode.STANDARD.value,
+    )
+    parser.add_argument("--ascension", type=int, default=None)
     parser.add_argument("--seed")
     parser.add_argument(
         "--minimal", action="store_true", help="Play with current decision context and fewer tools."
@@ -241,14 +253,23 @@ def _headless_options(arguments: argparse.Namespace) -> HeadlessOptions:
     instance: Path | None = arguments.instance
     port: int | None = arguments.port
     character: str = arguments.character
-    ascension: int = arguments.ascension
+    game_mode = HeadlessGameMode(arguments.game_mode)
+    raw_ascension: int | None = arguments.ascension
+    ascension = (
+        raw_ascension
+        if raw_ascension is not None
+        else (10 if game_mode is HeadlessGameMode.DREAD else 0)
+    )
     seed: str | None = arguments.seed
     try:
         recipe = StandardRunRecipe(
-            character=StandardCharacter(character), ascension=ascension, seed=seed
+            character=StandardCharacter(character),
+            ascension=ascension,
+            seed=seed,
+            game_mode=game_mode,
         )
     except ValidationError:
-        raise ConfigurationError("Invalid standard headless run recipe.") from None
+        raise ConfigurationError("Invalid headless run recipe.") from None
     headless_output: Path = arguments.output
     presentation_arg: str | None = arguments.presentation
     presentation = (

@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Ftue;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
+using MegaCrit.Sts2.Core.Nodes.Screens.Dread;
 using MegaCrit.Sts2.Core.Nodes.Screens.MainMenu;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
@@ -39,6 +40,8 @@ internal sealed class HeadlessRunStarter
         TutorialsDismissed = 1 << 6,
         AscensionFtueDismissed = 1 << 7,
         ConfirmReleased = 1 << 8,
+        DreadDisclaimerDismissed = 1 << 9,
+        RotationTickboxCleared = 1 << 10,
     }
 
     private static readonly FieldInfo? MainMenuContinueButtonField =
@@ -112,8 +115,10 @@ internal sealed class HeadlessRunStarter
                 return;
 
             var seed = run.Rng.StringSeed;
+            var expectedMode = ExpectedGameMode(config.GameMode);
             var receipt = HeadlessStartReceipt.Completed(seed);
             if (playerDefinitionId != $"CHARACTER.{CharacterEntry(config.Character)}"
+                || (!config.ContinueExistingRun && run.GameMode != expectedMode)
                 || run.AscensionLevel != config.Ascension
                 || (!string.IsNullOrWhiteSpace(config.Seed)
                     && seed != SeedHelper.CanonicalizeSeed(config.Seed)))
@@ -129,7 +134,7 @@ internal sealed class HeadlessRunStarter
                 GD.PrintErr("[sts2agent] The started run did not match the requested recipe.");
                 return;
             }
-            GD.Print($"[sts2agent] Headless run started: character={config.Character}, ascension={config.Ascension}, seed={seed}.");
+            GD.Print($"[sts2agent] Headless run started: mode={config.GameMode}, character={config.Character}, ascension={config.Ascension}, seed={seed}.");
             return;
         }
 
@@ -172,7 +177,7 @@ internal sealed class HeadlessRunStarter
         if (saveManager.HasRunSave)
             throw new InvalidOperationException("Headless automatic run start found an unexpected existing run save.");
 
-        ValidateAscensionUnlocked(saveManager, config);
+        ValidateModeUnlocked(saveManager, config);
 
         if (NModalContainer.Instance?.OpenModal is NEarlyAccessDisclaimer disclaimer)
         {
@@ -186,6 +191,12 @@ internal sealed class HeadlessRunStarter
 
         if (DismissVisibleFtues())
             return;
+
+        if (config.GameMode == HeadlessGameMode.Dread)
+        {
+            AdvanceDreadStart(tree, config);
+            return;
+        }
 
         var screen = FindVisibleNode<NCharacterSelectScreen>(tree.Root);
         if (screen is null)
@@ -259,6 +270,100 @@ internal sealed class HeadlessRunStarter
         }
     }
 
+    private void AdvanceDreadStart(SceneTree tree, HeadlessRunConfiguration config)
+    {
+        var dreadScreen = FindVisibleNode<NDreadScreen>(tree.Root);
+        if (dreadScreen is null)
+        {
+            var submenu = FindVisibleNode<NSingleplayerSubmenu>(tree.Root);
+            if (submenu is null)
+            {
+                var mainMenu = FindVisibleNode<NMainMenu>(tree.Root);
+                var singleplayerButton = mainMenu is null
+                    ? null
+                    : FindNamedNode<NMainMenuTextButton>(mainMenu, "SingleplayerButton");
+                if (singleplayerButton is { Visible: true, IsEnabled: true } && !_stages.HasFlag(Stage.SingleplayerOpened))
+                {
+                    _stages |= Stage.SingleplayerOpened;
+                    singleplayerButton.EmitSignal(NClickableControl.SignalName.Released, singleplayerButton);
+                }
+                return;
+            }
+
+            var dreadButton = FindNamedNode<NButton>(submenu, "DreadButton");
+            if (dreadButton is { Visible: true, IsEnabled: true } && !_stages.HasFlag(Stage.StandardOpened))
+            {
+                _stages |= Stage.StandardOpened;
+                dreadButton.EmitSignal(NClickableControl.SignalName.Released, dreadButton);
+            }
+            return;
+        }
+
+        var disclaimer = NodeHierarchy.Descendants(dreadScreen)
+            .OfType<NDreadInfoDisclaimer>()
+            .FirstOrDefault(node => node.IsVisibleInTree());
+        if (disclaimer is not null)
+        {
+            if (!_stages.HasFlag(Stage.DreadDisclaimerDismissed))
+            {
+                var okButton = disclaimer.GetNodeOrNull<NDreadDisclaimerConfirmButton>("%ConfirmButton")
+                               ?? NodeHierarchy.Descendants(disclaimer).OfType<NDreadDisclaimerConfirmButton>().FirstOrDefault();
+                if (okButton is { Visible: true, IsEnabled: true })
+                {
+                    _stages |= Stage.DreadDisclaimerDismissed;
+                    okButton.EmitSignal(NClickableControl.SignalName.Released, okButton);
+                }
+            }
+            return;
+        }
+
+        var expectedEntry = CharacterEntry(config.Character);
+        var charButton = NodeHierarchy.Descendants(dreadScreen)
+            .OfType<NCharacterSelectButton>()
+            .FirstOrDefault(button => !button.IsRandom && button.Character?.Id.Entry == expectedEntry);
+        if (charButton is null)
+            return;
+        if (charButton.IsLocked)
+            throw new InvalidOperationException($"Requested character '{config.Character}' is locked in the active profile.");
+
+        if (!_stages.HasFlag(Stage.CharacterSelected))
+        {
+            _stages |= Stage.CharacterSelected;
+            charButton.Select();
+            return;
+        }
+
+        var tickbox = dreadScreen.GetNodeOrNull<NDreadBeginRotationTickbox>("%RotatingTickbox");
+        if (tickbox is { Visible: true, IsEnabled: true, IsTicked: true })
+        {
+            if (!_stages.HasFlag(Stage.RotationTickboxCleared))
+            {
+                _stages |= Stage.RotationTickboxCleared;
+                tickbox.ForceToggleTick();
+            }
+            return;
+        }
+
+        if (!_stages.HasFlag(Stage.SeedApplied))
+        {
+            _stages |= Stage.SeedApplied;
+            NGame.Instance!.DebugSeedOverride = string.IsNullOrWhiteSpace(config.Seed)
+                ? null
+                : SeedHelper.CanonicalizeSeed(config.Seed);
+        }
+
+        if (DismissVisibleFtues())
+            return;
+
+        var confirm = dreadScreen.GetNodeOrNull<NConfirmButton>("%ConfirmButton")
+                      ?? dreadScreen.GetNodeOrNull<NConfirmButton>("ConfirmButton");
+        if (confirm is { Visible: true, IsEnabled: true })
+        {
+            _stages |= Stage.ConfirmReleased;
+            confirm.EmitSignal(NClickableControl.SignalName.Released, confirm);
+        }
+    }
+
     private bool DismissVisibleFtues()
     {
         if (Engine.GetMainLoop() is not SceneTree tree)
@@ -308,8 +413,25 @@ internal sealed class HeadlessRunStarter
         _ => throw new ArgumentOutOfRangeException(nameof(character)),
     };
 
-    private static void ValidateAscensionUnlocked(SaveManager saveManager, HeadlessRunConfiguration config)
+    private static GameMode ExpectedGameMode(HeadlessGameMode mode) => mode switch
     {
+        HeadlessGameMode.Standard => GameMode.Standard,
+        HeadlessGameMode.Dread => GameMode.Dread,
+        _ => throw new ArgumentOutOfRangeException(nameof(mode)),
+    };
+
+    private static void ValidateModeUnlocked(SaveManager saveManager, HeadlessRunConfiguration config)
+    {
+        if (config.GameMode == HeadlessGameMode.Dread)
+        {
+            if (!saveManager.IsEpochRevealed<DreadEpoch>())
+            {
+                throw new InvalidOperationException(
+                    "Requested game mode 'Dread' is not unlocked in the active profile.");
+            }
+            return;
+        }
+
         if (config.Ascension == 0)
             return;
 

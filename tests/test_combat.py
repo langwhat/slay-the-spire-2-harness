@@ -603,3 +603,107 @@ def test_plain_code_role_needs_no_model_and_does_not_use_new_battle_boundary(
     assert isinstance(result, CombatHandoff) and result.review is None
     assert result.report.after.hp == battle.opening.state.player.hp
     assert len(source.tasks) == 2 and len(source.accepted) == 1 and battle.inputs == []
+
+
+def test_combat_agent_injects_run_rules_only_for_non_standard_mode_or_dominion(
+    tmp_path: Path,
+) -> None:
+    standard = BattleHTTP(
+        [
+            reply(("c1", "combat_act", '{"steps":[{"kind":"end_turn"}]}')),
+            reply(text="Done."),
+        ]
+    )
+    asyncio.run(standard.run(tmp_path / "std"))
+    assert standard.inputs
+    std_items = standard.inputs[0]["input"]
+    assert isinstance(std_items, list)
+    assert all(
+        not (
+            isinstance(item, dict)
+            and isinstance((content := item.get("content")), str)
+            and '"run_rules"' in content
+        )
+        for item in std_items
+    )
+
+    dread = BattleHTTP(
+        [
+            reply(("c1", "combat_act", '{"steps":[{"kind":"end_turn"}]}')),
+            reply(text="Done."),
+        ]
+    )
+    dread.opening = dread.opening.model_copy(
+        update={
+            "run_rules": native.RunRules(
+                ascension=10,
+                rules=(),
+                game_mode="dread",
+                mode_rules=("3. Enemies gain additional abilities from the upcoming boss.",),
+                dominion=native.DominionRule(
+                    definition_id="DOMINION.CEREMONIAL_BEAST_DOMINION",
+                    boss_id="ENCOUNTER.CEREMONIAL_BEAST_BOSS",
+                    name="Ceremonial Beast's Dominion",
+                    text="All enemies gain 1 Ritual.",
+                    mechanism="Non-Boss combats only. Applies 1 POWER.RITUAL_POWER.",
+                ),
+            )
+        }
+    )
+    asyncio.run(dread.run(tmp_path / "dread"))
+    assert dread.inputs
+    dread_items = dread.inputs[0]["input"]
+    assert isinstance(dread_items, list)
+    rules_items = [
+        item
+        for item in dread_items
+        if isinstance(item, dict)
+        and item.get("role") == "system"
+        and isinstance((content := item.get("content")), str)
+        and '"run_rules"' in content
+    ]
+    assert len(rules_items) == 1
+    content = rules_items[0]["content"]
+    assert isinstance(content, str)
+    decoded = json.loads(content)["run_rules"]
+    assert decoded["game_mode"] == "dread"
+    assert "dominion" not in decoded
+    # Live dominion is delivered dynamically as an observation section across roles.
+    user_items = [
+        item
+        for item in dread_items
+        if isinstance(item, dict)
+        and item.get("role") == "user"
+        and isinstance((u_content := item.get("content")), str)
+        and '"dominion"' in u_content
+    ]
+    assert len(user_items) == 1
+    u_content = user_items[0]["content"]
+    assert isinstance(u_content, str)
+    obs_dominion = json.loads(u_content)["observation"]["dominion"]
+    assert obs_dominion["definition_id"] == "DOMINION.CEREMONIAL_BEAST_DOMINION"
+    assert obs_dominion["mechanism"] == "Non-Boss combats only. Applies 1 POWER.RITUAL_POWER."
+
+    # Verify dominion clears dynamically to null in Run context on entering Boss.
+    from sts2_harness.context import Context, same_observation
+    from sts2_harness.context.models import RunActInput
+
+    run_obs_with_dom = native.Observation.model_validate_json(RUN).model_copy(
+        update={
+            "run_rules": dread.opening.run_rules,
+        }
+    )
+    run_obs_boss_cleared = run_obs_with_dom.model_copy(
+        update={
+            "run_rules": run_obs_with_dom.run_rules.model_copy(update={"dominion": None}),
+        }
+    )
+    assert not same_observation(native.DecisionOwner.RUN, run_obs_with_dom, run_obs_boss_cleared)
+    ctx = Context(native.DecisionOwner.RUN, system=())
+    ctx.append_task(RunActInput(), run_obs_with_dom)
+    ctx.append_task(RunActInput(), run_obs_boss_cleared)
+    model_messages = ctx.model_input()
+    first_obs = model_messages[-2]
+    second_obs = model_messages[-1]
+    assert '"DOMINION.CEREMONIAL_BEAST_DOMINION"' in first_obs.text
+    assert '"dominion":null' in second_obs.text

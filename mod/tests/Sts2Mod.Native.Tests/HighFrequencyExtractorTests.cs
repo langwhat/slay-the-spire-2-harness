@@ -763,6 +763,77 @@ public sealed class HighFrequencyExtractorTests
     }
 
     [Fact]
+    public void DreadDominionsAndActTransition_ExtractAllTwelveWithoutGaps()
+    {
+        var gameAssembly = typeof(MonsterModel).Assembly;
+        foreach (var dt in gameAssembly.GetTypes().Where(t =>
+                     !t.IsAbstract && typeof(MegaCrit.Sts2.Core.Models.Dread.DominionModel).IsAssignableFrom(t)))
+        {
+            try { ModelDb.Inject(dt); }
+            catch { }
+        }
+
+        var expectedSnippets = new Dictionary<string, string[]>(StringComparer.Ordinal)
+        {
+            ["DOMINION.AEONGLASS_DOMINION"] = ["Non-Boss combats only", "POWER.AEONGLASS_DOMINION_POWER", "CARD.WITHER"],
+            ["DOMINION.CEREMONIAL_BEAST_DOMINION"] = ["1 POWER.RITUAL_POWER", "newly spawned"],
+            ["DOMINION.INSATIABLE_DOMINION"] = ["POWER.INSATIABLE_DOMINION_POWER", "(2 + turn number)", "3 on turn 1"],
+            ["DOMINION.KAISER_CRAB_DOMINION"] = ["7 POWER.PLATING_POWER", "newly spawned"],
+            ["DOMINION.KIN_DOMINION"] = ["2 POWER.WEAK_POWER", "2 POWER.FRAIL_POWER"],
+            ["DOMINION.KNOWLEDGE_DEMON_DOMINION"] = ["CARD.SLOTH", "3 POWER.SLOTH_POWER", "CARD.AMNESIA", "1 POWER.AMNESIA_POWER"],
+            ["DOMINION.LAGAVULIN_MATRIARCH_DOMINION"] = ["POWER.LAGAVULIN_MATRIARCH_DOMINION_POWER", "POWER.STRENGTH_POWER", "POWER.DEXTERITY_POWER"],
+            ["DOMINION.QUEEN_DOMINION"] = ["3 POWER.YOU_ARE_MINE_POWER", "POWER.VULNERABLE_POWER"],
+            ["DOMINION.SOUL_FYSH_DOMINION"] = ["1 CARD.BECKON", "6 unblockable unpowered damage"],
+            ["DOMINION.TEST_SUBJECT_DOMINION"] = ["3 POWER.STRENGTH_POWER", "newly spawned"],
+            ["DOMINION.VANTOM_DOMINION"] = ["1 POWER.SLIPPERY_POWER to Normal enemies and 2 to Elite enemies", "1 stack(s) to newly spawned"],
+            ["DOMINION.WATERFALL_GIANT_DOMINION"] = ["3 in multi-enemy fights (including multi-enemy Elites)", "4 in weak single-enemy fights", "5 in other strong single-enemy fights", "7 in single-enemy Elite fights", "POWER.MINION_POWER"],
+        };
+
+        var tested = 0;
+        foreach (var dt in gameAssembly.GetTypes()
+                     .Where(t => !t.IsAbstract
+                                 && typeof(MegaCrit.Sts2.Core.Models.Dread.DominionModel).IsAssignableFrom(t)
+                                 && !t.Name.Contains("Mock", StringComparison.Ordinal)))
+        {
+            var dom = ModelDb.GetByIdOrNull<MegaCrit.Sts2.Core.Models.Dread.DominionModel>(ModelDb.GetId(dt));
+            Assert.NotNull(dom);
+            var id = dom!.Id.ToString();
+            var (_, gaps) = DominionMechanismReader.Describe(dt, playerCount: 1, language: "eng");
+            Assert.Empty(gaps);
+
+            var (text, completeness) = DominionMechanismReader.ReadWithCompleteness(dom, playerCount: 1, language: "eng");
+            Assert.Equal(MechanismCompleteness.Complete, completeness);
+            Assert.NotNull(text);
+            Assert.DoesNotContain("[approx]", text!, StringComparison.Ordinal);
+            Assert.True(expectedSnippets.TryGetValue(id, out var snippets), $"Unexpected dominion {id}");
+            foreach (var snippet in snippets!)
+                Assert.Contains(snippet, text!, StringComparison.Ordinal);
+            tested++;
+        }
+
+        Assert.Equal(expectedSnippets.Count, tested);
+
+        // Inherited Dominion subclass without overridden hooks must still resolve inherited rules.
+        var (inheritedClauses, inheritedGaps) = DominionMechanismReader.Describe(
+            typeof(SyntheticInheritedTestSubjectDominion),
+            playerCount: 1,
+            language: "eng");
+        Assert.Empty(inheritedGaps);
+        Assert.Contains(inheritedClauses, c => c.Contains("3 POWER.STRENGTH_POWER", StringComparison.Ordinal));
+
+        var stdAct = EventMechanismReader.DescribeActTransition(hasWearyTraveler: true, isDread: false);
+        var dreadAct = EventMechanismReader.DescribeActTransition(hasWearyTraveler: true, isDread: true);
+        Assert.NotNull(stdAct);
+        Assert.NotNull(dreadAct);
+        Assert.DoesNotContain("CARD.ASCENDERS_BANE", stdAct!, StringComparison.Ordinal);
+        Assert.Contains("CARD.ASCENDERS_BANE", dreadAct!, StringComparison.Ordinal);
+        Assert.DoesNotContain("[approx]", dreadAct!, StringComparison.Ordinal);
+    }
+
+    private sealed class SyntheticInheritedTestSubjectDominion
+        : MegaCrit.Sts2.Core.Models.Dread.Dominions.TestSubjectDominion;
+
+    [Fact]
     public void SyntheticFailClosedCounterexamples_RejectSideEffectsInvertedLogicAndMisboundValues()
     {
         // 0. B1: AfterObtained preserves real out-of-combat branch AND still emits alongside unresolved later macro hooks.

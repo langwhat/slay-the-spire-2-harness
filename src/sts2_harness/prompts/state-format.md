@@ -14,7 +14,7 @@ Numbers are exact; `"X"` follows the card's rule. Null or empty fields are norma
 
 Tool results report `outcome` (`completed`, `rejected` = nothing happened, `stopped` = listed steps ran only, `unknown` = read state before acting, `failed` = read failed) and changed sections. Continue from returned state; never repeat completed steps.
 
-`progress.acts` is total acts; `progress.bosses_left` counts remaining required Bosses this act (including the current one); `player.empty_potion_slot_count` counts free potion slots; `run_rules` lists ascension level and active rules. Room codes: `M` (Monster), `E` (Elite), `R` (rest site), `$` (shop), `T` (treasure), `?` (unknown), `B` (Boss), `A` (Ancient).
+`progress.acts` is total acts; `progress.bosses_left` counts remaining required Bosses this act (including the current one); `player.empty_potion_slot_count` counts free potion slots; `run_rules` lists ascension level and active mode rules (`game_mode`, `mode_rules` in non-standard modes such as Dread); when an act `dominion` section is present, it applies to non-Boss combats only and clears to null on entering the Act Boss. Room codes: `M` (Monster), `E` (Elite), `R` (rest site), `$` (shop), `T` (treasure), `?` (unknown), `B` (Boss), `A` (Ancient).
 
 ## Combat fields
 

@@ -394,6 +394,44 @@ def test_native_run_length_and_rules_survive_http_decoding(act: int) -> None:
     asyncio.run(read())
 
 
+def test_dread_run_rules_and_dominion_decode_cleanly() -> None:
+    payload = json.loads(RUN)
+    payload["run_rules"] = {
+        "ascension": 10,
+        "rules": [{"level": 10, "name": "Double Boss", "text": "Two bosses."}],
+        "game_mode": "dread",
+        "mode_rules": ["1. All Ascension modifiers are enabled."],
+        "dominion": {
+            "definition_id": "DOMINION.VANTOM_DOMINION",
+            "boss_id": "ENCOUNTER.VANTOM_BOSS",
+            "name": "Vantom's Dominion",
+            "text": "Normal enemies gain 1 Slippery. Elites gain 2 Slippery.",
+            "mechanism": "Non-Boss combats only.",
+        },
+    }
+
+    async def read() -> None:
+        async with ModClient(
+            "http://mod.test",
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"status": "completed", "observation": payload})
+            ),
+        ) as client:
+            reply = await client.state()
+        assert isinstance(reply, StateCompleted)
+        from sts2_harness.client.models import DominionRule
+
+        rules = reply.observation.run_rules
+        assert rules.game_mode == "dread"
+        assert rules.mode_rules == ("1. All Ascension modifiers are enabled.",)
+        assert isinstance(rules.dominion, DominionRule)
+        assert rules.dominion.definition_id == "DOMINION.VANTOM_DOMINION"
+        assert rules.dominion.boss_id == "ENCOUNTER.VANTOM_BOSS"
+        assert rules.dominion.mechanism == "Non-Boss combats only."
+
+    asyncio.run(read())
+
+
 def test_combat_and_terminal_player_facing_wire_contract() -> None:
     from pydantic import MISSING, ValidationError
 

@@ -14,7 +14,7 @@ The current stretch ID in `map.next` continues from the current room; a node ID 
 
 # Run length
 
-`progress` gives current act, total acts, and floor; `run_rules` lists active ascension rules. The run ends after every required final-act Boss (including a second Boss when required); nothing has value afterward. Later acts' maps are unknown. A deck change is worth the fights left in which it is drawn, and a plan needing cards is worth starting only while enough rewards remain.
+`progress` gives current act, total acts, and floor; `run_rules` lists active ascension and mode rules, and `dominion` shows any active act Dominion buff. The run ends after every required final-act Boss (including a second Boss when required); nothing has value afterward. Later acts' maps are unknown. A deck change is worth the fights left in which it is drawn, and a plan needing cards is worth starting only while enough rewards remain.
 
 # How a run is won
 

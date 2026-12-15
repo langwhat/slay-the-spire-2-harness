@@ -183,6 +183,11 @@ def visible_observation(
                 else entry.definition_id in identities
             )
         )
+        dominion = (
+            observation.run_rules.dominion
+            if isinstance(observation.run_rules.dominion, native.DominionRule)
+            else MISSING
+        )
         return VisibleObservation(
             state=_short_state(observation, False, role),
             objects=objects,
@@ -202,6 +207,7 @@ def visible_observation(
             },
             mechanisms=mechanisms,
             map=observation.map,
+            dominion=dominion,
         )
     excluded = set[str]() if own_menu else _menu_refs(observation)
     objects = {
@@ -232,6 +238,11 @@ def visible_observation(
         if role is native.DecisionOwner.COMBAT and isinstance(observation.state, native.CombatState)
         else MISSING
     )
+    dominion = (
+        observation.run_rules.dominion
+        if isinstance(observation.run_rules.dominion, native.DominionRule)
+        else MISSING
+    )
     return VisibleObservation(
         state=_short_state(observation, own_menu, role),
         objects=objects,
@@ -252,4 +263,5 @@ def visible_observation(
         mechanisms=mechanisms,
         map=observation.map if role is native.DecisionOwner.RUN else MISSING,
         bosses=combat_bosses,
+        dominion=dominion,
     )

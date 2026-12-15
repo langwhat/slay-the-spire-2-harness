@@ -539,10 +539,17 @@ class NativeRestorer:
     def _launch_recipe(self, plan: AdmissionPlan) -> StandardRunRecipe:
         conditions = plan.manifest.headless
         assert conditions is not None
+        from sts2_harness.journal import HeadlessGameMode
+
         recipe = StandardRunRecipe(
             character=conditions.requested_character,
             ascension=conditions.requested_ascension,
             seed=plan.manifest.seed,
+            game_mode=(
+                conditions.requested_game_mode
+                if isinstance(conditions.requested_game_mode, HeadlessGameMode)
+                else HeadlessGameMode.STANDARD
+            ),
         )
         template = NativeTemplate(self.launch.template_manifest)
         if (

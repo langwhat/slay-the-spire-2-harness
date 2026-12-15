@@ -1327,3 +1327,67 @@ def test_windows_subprocess_flags_reap_child_port_owners_and_zero_symlink_close(
         await inst_close.aclose()
 
     asyncio.run(scenario())
+
+
+def test_dread_headless_recipe_and_cli_defaults(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    from sts2_harness.cli import (
+        _build_parser,  # pyright: ignore[reportPrivateUsage]
+        _headless_options,  # pyright: ignore[reportPrivateUsage]
+    )
+    from sts2_harness.config import ConfigurationError
+    from sts2_harness.headless import StandardRunRecipe
+    from sts2_harness.journal import HeadlessGameMode, StandardCharacter
+
+    dread = StandardRunRecipe(
+        character=StandardCharacter.DEFECT,
+        ascension=10,
+        game_mode=HeadlessGameMode.DREAD,
+    )
+    assert dread.game_mode is HeadlessGameMode.DREAD
+    assert dread.ascension == 10
+
+    with pytest.raises(ValidationError):
+        StandardRunRecipe(
+            character=StandardCharacter.DEFECT,
+            ascension=0,
+            game_mode=HeadlessGameMode.DREAD,
+        )
+
+    parser = _build_parser()
+    args = parser.parse_args(
+        [
+            "headless",
+            "--game",
+            str(tmp_path / "game"),
+            "--template",
+            str(tmp_path / "template.json"),
+            "--character",
+            "DEFECT",
+            "--game-mode",
+            "dread",
+        ]
+    )
+    opts = _headless_options(args)
+    assert opts.recipe.game_mode is HeadlessGameMode.DREAD
+    assert opts.recipe.ascension == 10
+    assert opts.recipe.character is StandardCharacter.DEFECT
+
+    bad_args = parser.parse_args(
+        [
+            "headless",
+            "--game",
+            str(tmp_path / "game"),
+            "--template",
+            str(tmp_path / "template.json"),
+            "--character",
+            "DEFECT",
+            "--game-mode",
+            "dread",
+            "--ascension",
+            "5",
+        ]
+    )
+    with pytest.raises(ConfigurationError):
+        _headless_options(bad_args)

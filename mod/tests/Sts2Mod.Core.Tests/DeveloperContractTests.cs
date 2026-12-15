@@ -289,4 +289,58 @@ public sealed class DeveloperContractTests
         Assert.Equal(0.5f, scale.ApplyHitStop(0.2f), precision: 4);
         Assert.Throws<ArgumentOutOfRangeException>(() => ReplayTimeScale.Parse("5.0", headless: true, replay: true));
     }
+
+    [Fact]
+    public void DreadHeadlessConfigAndRunRulesContract_ValidateAndStripRichText()
+    {
+        var standard = HeadlessRunConfiguration.Parse("""{"character":"DEFECT","ascension":10}""");
+        Assert.Equal(HeadlessGameMode.Standard, standard.GameMode);
+
+        var dread = HeadlessRunConfiguration.Parse("""{"character":"DEFECT","ascension":10,"game_mode":"dread"}""");
+        Assert.Equal(HeadlessGameMode.Dread, dread.GameMode);
+        Assert.Equal(10, dread.Ascension);
+
+        Assert.Throws<ArgumentException>(() =>
+            HeadlessRunConfiguration.Parse("""{"character":"DEFECT","ascension":5,"game_mode":"dread"}"""));
+        Assert.Throws<ArgumentException>(() =>
+            HeadlessRunConfiguration.Parse("""{"character":"DEFECT","ascension":10,"game_mode":"blitz"}"""));
+
+        var plainStandard = JsonContract.Serialize(new RunRules(10, []));
+        using (var doc = JsonDocument.Parse(plainStandard))
+        {
+            Assert.False(doc.RootElement.TryGetProperty("game_mode", out _));
+            Assert.False(doc.RootElement.TryGetProperty("mode_rules", out _));
+            Assert.False(doc.RootElement.TryGetProperty("dominion", out _));
+        }
+
+        var dreadRules = new RunRules(10, [])
+        {
+            GameMode = "dread",
+            ModeRules = ["2. At the end of each Act, an [purple]Ascender's Bane[/purple] is added to your [gold]Deck[/gold]."],
+            Dominion = new DominionRule(
+                "DOMINION.VANTOM_DOMINION",
+                "ENCOUNTER.VANTOM_BOSS",
+                "[gold]Vantom's Dominion[/gold]",
+                "Normal enemies gain [blue]1[/blue] [gold]Slippery[/gold]. Elites gain [blue]2[/blue] [gold]Slippery[/gold].")
+            {
+                Mechanism = "Non-Boss combats only (removed on entering the Act Boss). Applies [blue]1[/blue] POWER.SLIPPERY_POWER.",
+                Completeness = MechanismCompleteness.Partial,
+            },
+        };
+        var cleaned = SemanticText.Json(JsonContract.Serialize(dreadRules), "eng");
+        using var cleanedDoc = JsonDocument.Parse(cleaned);
+        Assert.Equal("dread", cleanedDoc.RootElement.GetProperty("game_mode").GetString());
+        Assert.Equal(
+            "2. At the end of each Act, an Ascender's Bane is added to your Deck.",
+            cleanedDoc.RootElement.GetProperty("mode_rules")[0].GetString());
+        var dom = cleanedDoc.RootElement.GetProperty("dominion");
+        Assert.Equal("DOMINION.VANTOM_DOMINION", dom.GetProperty("definition_id").GetString());
+        Assert.Equal("ENCOUNTER.VANTOM_BOSS", dom.GetProperty("boss_id").GetString());
+        Assert.Equal("Vantom's Dominion", dom.GetProperty("name").GetString());
+        Assert.Equal("Normal enemies gain 1 Slippery. Elites gain 2 Slippery.", dom.GetProperty("text").GetString());
+        Assert.Equal(
+            "Non-Boss combats only (removed on entering the Act Boss). Applies 1 POWER.SLIPPERY_POWER.",
+            dom.GetProperty("mechanism").GetString());
+        Assert.Equal("partial", dom.GetProperty("completeness").GetString());
+    }
 }

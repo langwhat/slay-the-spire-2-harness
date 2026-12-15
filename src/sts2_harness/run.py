@@ -750,7 +750,11 @@ class RunAgent(Agent):
             TextMessage(
                 TextRole.SYSTEM,
                 json.dumps(
-                    {"run_rules": observation.run_rules.model_dump(mode="json")},
+                    {
+                        "run_rules": observation.run_rules.model_dump(
+                            mode="json", exclude={"dominion"}
+                        )
+                    },
                     ensure_ascii=False,
                     separators=(",", ":"),
                 ),

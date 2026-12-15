@@ -29,7 +29,7 @@ internal static class EventMechanismReader
     private static readonly PropertyInfo? OptionChosen = typeof(EventOption).GetProperty(
         "OnChosen",
         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
-    private static readonly ConcurrentDictionary<bool, string?> ActCache = new();
+    private static readonly ConcurrentDictionary<(bool HasWearyTraveler, bool IsDread, string Language), string?> ActCache = new();
     private static readonly ConcurrentDictionary<MethodInfo, NativeRuleBody> BodyCache = new();
     private static readonly ConcurrentDictionary<string, byte> LoggedGaps = new(StringComparer.Ordinal);
 
@@ -71,11 +71,14 @@ internal static class EventMechanismReader
                 return null;
 
             var hasWearyTraveler = HasWearyTraveler(run);
-            if (ActCache.TryGetValue(hasWearyTraveler, out var cached))
+            var isDread = run.GameMode == GameMode.Dread;
+            var language = LocManager.Instance?.Language ?? "";
+            var cacheKey = (hasWearyTraveler, isDread, language);
+            if (ActCache.TryGetValue(cacheKey, out var cached))
                 return cached;
 
-            var text = DescribeActTransition(hasWearyTraveler);
-            ActCache[hasWearyTraveler] = text;
+            var text = DescribeActTransition(hasWearyTraveler, isDread);
+            ActCache[cacheKey] = text;
             return text;
         }
         catch (Exception error)
@@ -86,7 +89,7 @@ internal static class EventMechanismReader
         }
     }
 
-    internal static string? DescribeActTransition(bool hasWearyTraveler)
+    internal static string? DescribeActTransition(bool hasWearyTraveler, bool isDread = false)
     {
         var method = typeof(AncientEventModel).GetMethod("BeforeEventStarted", DeclaredInstance);
         if (method is null)
@@ -129,10 +132,61 @@ internal static class EventMechanismReader
         if (wearyFactor is null || !hasFullMissingHpBranch)
             return null;
 
-        return hasWearyTraveler
+        var healRule = hasWearyTraveler
             ? $"Entering the next act's opening Ancient room after defeating this act's boss(es) heals floor({wearyFactor.Value.ToString("0.########", CultureInfo.InvariantCulture)} × missing HP)."
             : "Entering the next act's opening Ancient room after defeating this act's boss(es) heals 100% of missing HP.";
+
+        if (!isDread)
+            return healRule;
+
+        var dreadCurseRule = DescribeDreadActTransitionCurse();
+        return dreadCurseRule is null
+            ? $"{healRule} [approx] Dread mode act-transition effect could not be fully verified."
+            : $"{healRule} {dreadCurseRule}";
     }
+
+    private static string? DescribeDreadActTransitionCurse()
+    {
+        var method = typeof(MegaCrit.Sts2.Core.Models.Dread.DreadRunModel).GetMethod("AfterActEntered", DeclaredInstance);
+        if (method is null)
+            return null;
+
+        var body = NativeRuleBody.Read(method);
+        if (body.Incomplete)
+            return null;
+
+        var addStep = body.Calls.FirstOrDefault(step =>
+            step.Call.Method.DeclaringType == typeof(CardPileCmd)
+            && step.Call.Method.Name == nameof(CardPileCmd.AddCursesToDeck));
+        if (addStep is null || addStep.Call.Arguments.Length < 2)
+            return null;
+
+        // Verify the call is guarded by CurrentActIndex > 0 (i.e. not Act 1 entry).
+        var guardedPastFirstAct = addStep.Conditions.Any(c =>
+            c.Value is Operation { Left: Call { Method.Name: "get_CurrentActIndex" }, Right: Constant { Data: 0 } } op
+            && ((op.Operator is "ble" or "ble.un" && !c.Expected)
+                || (op.Operator is "bgt" or "bgt.un" or "cgt" or "cgt.un" && c.Expected)));
+        if (!guardedPastFirstAct)
+            return null;
+
+        // Verify the curse card flows directly into the first argument (single-element list wrapper) and targets run players.
+        var cardType = FindCurseCardType(addStep.Call.Arguments[0]);
+        var iteratesPlayers = body.Calls.Any(s => s.Order < addStep.Order && s.Call.Method.Name == "get_Players");
+        if (cardType is null || !iteratesPlayers)
+            return null;
+
+        return $"Dread mode also adds 1 {NativeRuleText.ModelLabel(cardType)} to your deck upon entering the next act.";
+    }
+
+    private static Type? FindCurseCardType(Value? value) => value switch
+    {
+        null => null,
+        Call { Method: { DeclaringType: var dt, Name: nameof(ModelDb.Card), IsGenericMethod: true } m }
+            when dt == typeof(ModelDb) => m.GetGenericArguments()[0],
+        Call call => call.Arguments.Select(FindCurseCardType).FirstOrDefault(t => t is not null)
+                     ?? FindCurseCardType(call.Receiver),
+        _ => null,
+    };
 
     private static bool IsMissingHpExpression(Value expr) => expr switch
     {

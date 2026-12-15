@@ -69,7 +69,7 @@ public static partial class SemanticText
             for (var i = 0; i < array.Count; i++)
             {
                 var item = array[i];
-                if (parent == "local_keywords" && item is JsonValue value && value.TryGetValue<string>(out var text))
+                if (parent is "local_keywords" or "mode_rules" && item is JsonValue value && value.TryGetValue<string>(out var text))
                     array[i] = Plain(text, language);
                 else if (item is not null)
                     ConvertNode(item, language, parent);
@@ -84,7 +84,7 @@ public static partial class SemanticText
         {
             if (property.Value is JsonValue value
                 && value.TryGetValue<string>(out var text)
-                && (property.Key is "name" or "text" or "description" or "label" or "prompt" or "reason"
+                && (property.Key is "name" or "text" or "description" or "label" or "prompt" or "reason" or "mechanism"
                     || parent is "descriptions" or "modifier_descriptions"))
             {
                 obj[property.Key] = Plain(text, language);

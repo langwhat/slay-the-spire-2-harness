@@ -16,6 +16,7 @@ class RunObservation(SemanticValue):
     defs: tuple[dict[str, JsonValue], ...] | MISSING = MISSING
     location: dict[str, JsonValue] | MISSING = MISSING
     progress: dict[str, JsonValue] | MISSING = MISSING
+    dominion: dict[str, JsonValue] | None | MISSING = MISSING
     card_rarity_offset: float | None | MISSING = MISSING
     player: dict[str, JsonValue] | MISSING = MISSING
     deck: tuple[dict[str, JsonValue], ...] | MISSING = MISSING

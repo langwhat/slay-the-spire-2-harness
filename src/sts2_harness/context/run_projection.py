@@ -567,6 +567,8 @@ class RunDelivery:
                 and state.enemies is not MISSING
             ):
                 sections["enemies"] = [_json(enemy) for enemy in state.enemies]
+        if isinstance(observation.dominion, native.DominionRule):
+            sections["dominion"] = _json(observation.dominion)
         if state.phase is native.Phase.COMBAT and source.encounter is not MISSING:
             sections["encounter"] = _json(source.encounter)
         same_node = self.sections.get("location") == _json(source.location)

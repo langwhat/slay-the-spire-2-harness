@@ -314,9 +314,21 @@ class AscensionRule(WireModel):
     text: Nonempty
 
 
+class DominionRule(WireModel):
+    definition_id: Nonempty
+    boss_id: Nonempty
+    name: Nonempty
+    text: Nonempty
+    mechanism: Nonempty | None | MISSING = MISSING
+    completeness: Literal["partial", "unavailable"] | None | MISSING = MISSING
+
+
 class RunRules(WireModel):
     ascension: Annotated[int, Field(ge=0)]
     rules: tuple[AscensionRule, ...]
+    game_mode: Nonempty | None | MISSING = MISSING
+    mode_rules: tuple[Nonempty, ...] | None | MISSING = MISSING
+    dominion: DominionRule | None | MISSING = MISSING
 
 
 class Power(WireModel):

@@ -1,5 +1,6 @@
 """One battle's model role, execution units, trustworthy facts, and optional review."""
 
+import json
 import logging
 from enum import StrEnum
 
@@ -135,7 +136,7 @@ class CombatAgent(Agent):
     def _initial_context(
         self, documents: tuple[DocumentView, ...], observation: native.Observation
     ) -> Context:
-        system = (
+        system: tuple[TextMessage, ...] = (
             TextMessage(
                 TextRole.SYSTEM,
                 _system(
@@ -145,6 +146,20 @@ class CombatAgent(Agent):
                 ),
             ),
         )
+        rules = observation.run_rules
+        if (isinstance(rules.game_mode, str) and rules.game_mode != "standard") or isinstance(
+            rules.dominion, native.DominionRule
+        ):
+            system += (
+                TextMessage(
+                    TextRole.SYSTEM,
+                    json.dumps(
+                        {"run_rules": rules.model_dump(mode="json", exclude={"dominion"})},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                ),
+            )
         if documents:
             system += (TextMessage(TextRole.SYSTEM, GuidanceContent(guidance=documents)),)
         context = Context(native.DecisionOwner.COMBAT, system=system, minimal=self._tools.minimal)
