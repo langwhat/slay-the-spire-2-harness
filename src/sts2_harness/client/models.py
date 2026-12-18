@@ -620,6 +620,16 @@ class Modifier(WireModel):
     status: Nonempty | MISSING = MISSING
 
 
+class GlobalPreview(WireModel):
+    damage: Nonempty | MISSING = MISSING
+    poison_power: Nonempty | MISSING = MISSING
+
+
+class EnchantmentPreview(WireModel):
+    extra_card_text: bool
+    damage: bool
+
+
 class CardEntry(WireModel):
     definition_id: Nonempty
     name: Nonempty
@@ -643,6 +653,8 @@ class CardEntry(WireModel):
     playable: bool | None | MISSING = MISSING
     needs_target: bool | None | MISSING = MISSING
     blocked_by_no_retrieved_arrow: bool | None | MISSING = MISSING
+    global_preview: GlobalPreview | MISSING = MISSING
+    enchantment_preview: EnchantmentPreview | MISSING = MISSING
     previews: tuple[TargetPreview, ...] | MISSING = MISSING
 
 

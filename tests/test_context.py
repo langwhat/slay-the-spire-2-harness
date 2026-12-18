@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from test_mod_client import COMBAT, RUN
 
 from sts2_harness.client.models import (
@@ -52,6 +53,96 @@ def test_changed_hand_is_complete_and_original_history_stays_unchanged() -> None
     assert "defs" not in update
     assert "enemies" not in update
     assert context.model_input()[0].text == original
+
+
+@pytest.mark.parametrize(
+    ("hp", "block", "energy"), [(37, 0, 0), (37, 0, 3), (18, 0, 0), (18, 11, 3)]
+)
+def test_return_from_selection_reemits_current_combatants_once(
+    hp: int, block: int, energy: int
+) -> None:
+    raw = json.loads(COMBAT)
+    state = raw["state"]
+    state["enemies"].append(
+        {**state["enemies"][0], "ref": "e2", "hp": 37, "max_hp": 50, "hp_display": "numeric"}
+    )
+    context = Context(DecisionOwner.COMBAT)
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(raw)))
+    initial = json.loads(context.model_input()[-1].text)["observation"]
+
+    raw["input_readiness"] = "ready"
+    state.update(screen="combat", selection=None)
+    state["enemies"][1]["hp"] = hp
+    state["player"]["block"] = block
+    state["player"]["resources"]["energy"] = energy
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(raw)))
+    returned = json.loads(context.model_input()[-1].text)["observation"]
+    assert returned["enemies"] == [initial["enemies"][0], {**initial["enemies"][1], "hp": hp}]
+    assert returned["player"] == {
+        **initial["player"],
+        "block": block,
+        "resources": {**initial["player"]["resources"], "energy": energy},
+    }
+    assert "defs" not in returned
+
+    state["piles"]["hand"].remove("c2")
+    state["piles"]["discard"].append("c2")
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(raw)))
+    update = json.loads(context.model_input()[-1].text)["observation"]
+    assert [card["ref"] for card in update["hand"]] == ["c1"]
+    assert "player" not in update and "enemies" not in update
+
+
+def test_enchantment_sources_follow_hand_instances_through_deltas_and_compaction() -> None:
+    raw = json.loads(COMBAT)
+    card = raw["objects"]["c1"]
+    card["enchantment_preview"] = {"extra_card_text": False, "damage": True}
+    card["global_preview"] = {"damage": "POWER.AIM_POWER"}
+    card["previews"] = [{"target": "e1", "text": "Deal 5 damage."}]
+    raw["state"]["piles"]["draw"] = ["c1"]
+    raw["objects"]["c2"]["enchantment"]["status"] = "disabled"
+    observation = Observation.model_validate_json(json.dumps(raw))
+    context = Context(DecisionOwner.COMBAT)
+    context.begin_group(observation, NotesView())
+    context.append_task(CombatActInput(), observation)
+    context.finish_group()
+    initial = json.loads(context.model_input()[0].text)["observation"]
+    disabled, active = initial["hand"]
+    assert disabled["id"] == active["id"]
+    assert "preview_includes" not in disabled
+    assert active["preview_includes"] == {"Damage": ["ENCHANTMENT.ONE", "POWER.AIM_POWER"]}
+    assert active["modifier_text"]["enchantment"] == "附魔说明"
+    assert active["previews"][0]["text"] == "Deal 5 damage."
+    assert "preview_includes" not in json.dumps([initial["defs"], initial["draw"]])
+    candidate = context.compaction_candidate()
+    context.validate_compaction(candidate)
+    context.install_compaction(candidate)
+    baseline = json.loads(context.model_input()[0].text)["context_baseline"]["observation"]
+    assert baseline["hand"] == initial["hand"]
+
+    del card["enchantment_preview"]
+    del card["global_preview"]
+    card["enchantment"]["status"] = "disabled"
+    second = raw["objects"]["c2"]
+    second["enchantment"]["status"] = "normal"
+    second["enchantment_preview"] = {"extra_card_text": True, "damage": False}
+    changed = Observation.model_validate_json(json.dumps(raw))
+    context.append_tool_result(
+        ToolCall("inspect", "combat_inspect", "{}"), QueryToolResult(ReadCompleted(), changed)
+    )
+    update = json.loads(context.model_input()[-1].text)["observation"]
+    first, last = update["hand"]
+    assert first["preview_includes"] == {"extra_card_text": "ENCHANTMENT.ONE"}
+    assert last["enchantment"]["status"] == "disabled"
+    assert "preview_includes" not in last
+    assert "defs" not in update
+
+    card["global_preview"] = {"poison_power": "RELIC.SNECKO_SKULL"}
+    card["enchantment"] = None
+    poison = Observation.model_validate_json(json.dumps(raw))
+    context.append_task(CombatActInput(), poison)
+    hand = json.loads(context.model_input()[-1].text)["observation"]["hand"]
+    assert hand[1]["preview_includes"] == {"PoisonPower": ["RELIC.SNECKO_SKULL"]}
 
 
 def test_pile_membership_aggregates_with_sorted_refs_and_no_pile_order() -> None:

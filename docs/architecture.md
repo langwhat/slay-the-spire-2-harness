@@ -119,7 +119,11 @@ Each agent owns one `Context`. It is the only record of that agent's current mod
 
 **Raw observation and role projection.** The Mod publishes complete, self-contained public facts. Each role's context projects them into its own view. Run's view leaves out combat-internal piles, actors, and previews and keeps Run-owned facts and battle outcomes. External callers get the raw observation. See [ADR 0002](adr/0002-separate-raw-observation-from-role-projection.md).
 
+Combat hand rows can include `preview_includes` from the current instance's `enchantment_preview` and `global_preview`. The `extra_card_text` ID identifies an appended enchantment fragment. The `Damage` and `PoisonPower` lists identify sources already applied to the displayed value per hit or application. During the hand preview, read-only Harmony postfixes observe the modifier lists returned by the existing native calculations for Aim and Snecko Skull. They do not rerun those calculations. Only sources consistent across the base render and its target previews are reported. These facts are local to that hand row. They neither predict future triggers nor establish that a play will resolve. Omission gives no evidence either way.
+
 **Sections and profiles.** State is delivered as complete named sections. When a section changes, the whole section is replaced, not patched field by field. Shared content (card text, power descriptions, and so on) is sent once per context as an immutable profile. Each decision gets a fresh decision surface. See [ADR 0003](adr/0003-project-shared-content-and-complete-sections.md).
+
+When Combat returns from `card_selection` to `combat`, it sends the complete `player` and `enemies` sections from the latest observation, even if unchanged. Damage and resource changes can resolve before or after the selection.
 
 **Append-only, with compaction.** Within a context, new content is appended and earlier messages are not rewritten. When estimated input reaches 90% of `LLM_CONTEXT_WINDOW`, `CapacityPolicy` proposes a compacted input. It is a rebuilt current-state baseline plus the latest complete decision group. The agent installs it only if it validates and is actually smaller. Compaction is mechanical and makes no extra model call.
 

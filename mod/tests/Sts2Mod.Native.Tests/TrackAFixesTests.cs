@@ -1,18 +1,25 @@
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using MegaCrit.Sts2.Core.CardSelection;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Combat.History;
 using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Enchantments;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Relics;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
+using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Acts;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Characters;
+using MegaCrit.Sts2.Core.Models.Enchantments;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Models.Modifiers;
 using MegaCrit.Sts2.Core.Models.Monsters;
@@ -310,6 +317,330 @@ public sealed class TrackAFixesTests
             combatEndAffectsPreview: false));
     }
 
+    // Other native tests depend on missing enchantment titles to exercise ID-only output.
+    private sealed class PreviewLocalization : IDisposable
+    {
+        private readonly Dictionary<string, LocTable> _tables =
+            (Dictionary<string, LocTable>)typeof(LocManager).GetField("_tables", Hidden)!.GetValue(LocManager.Instance)!;
+        private readonly LocTable _cards;
+        private readonly LocTable _enchantments;
+
+        public PreviewLocalization()
+        {
+            _cards = _tables["cards"];
+            _enchantments = _tables["enchantments"];
+            _tables["cards"] = new LocTable("cards", new Dictionary<string, string>
+            {
+                ["TWIN_SHOT.title"] = "Twin Shot",
+                ["TWIN_SHOT.description"] = "Deal {Damage:diff()} damage twice.",
+                ["HAZE.title"] = "Haze",
+                ["HAZE.description"] = "Apply {PoisonPower:diff()} poison and {WeakPower:diff()} weak.",
+                ["BORROWED_TIME.title"] = "Borrowed Time",
+                ["BORROWED_TIME.description"] = "Gain {Energy:diff()} energy.",
+            }, _cards);
+            _tables["enchantments"] = new LocTable("enchantments", new Dictionary<string, string>
+            {
+                ["SHARP.title"] = "Sharp",
+                ["SHARP.description"] = "Deal {Amount} additional damage.",
+                ["SOWN.title"] = "Sown",
+                ["SOWN.extraCardText"] = "Gain {Amount} energy.",
+                ["SOWN.description"] = "The first time, gain {Amount} energy.",
+                ["VIGOROUS.title"] = "Vigorous",
+                ["VIGOROUS.description"] = "The first time, deal {Amount} extra damage.",
+            }, _enchantments);
+        }
+
+        public void Dispose()
+        {
+            _tables["cards"] = _cards;
+            _tables["enchantments"] = _enchantments;
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EnchantmentPreview_IsLocalToTheActiveHandRender(bool damage)
+    {
+        using var localization = new PreviewLocalization();
+        var (run, player) = CreateOfflineRun();
+        var combat = CreateOfflineCombat(run, player, out _);
+        var enemy = AddOfflineEnemy(combat, ModelDb.Monster<BowlbugEgg>().ToMutable(), hp: 40);
+        var card = (CardModel)(damage ? ModelDb.Card<DaggerSpray>().ToMutable() : ModelDb.Card<BorrowedTime>().ToMutable());
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+        player.PlayerCombatState!.Hand.AddInternal(card);
+        var enchantment = (EnchantmentModel)(damage
+            ? ModelDb.Enchantment<Vigorous>().ToMutable()
+            : ModelDb.Enchantment<Sown>().ToMutable());
+        card.EnchantInternal(enchantment, damage ? 8 : 1);
+        enchantment.ModifyCard();
+        var original = card.DynamicVars;
+        var originalEnchantment = enchantment.DynamicVars;
+
+        var rendered = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+        Assert.Equal(new EnchantmentPreview(!damage, damage), rendered.Entry.EnchantmentPreview);
+        Assert.Contains(damage ? "12 damage" : "Gain 4 energy.\n[purple]Gain 1 energy.", rendered.Text);
+        Assert.Same(original, card.DynamicVars);
+        Assert.Same(originalEnchantment, enchantment.DynamicVars);
+        Assert.Null(CardPreviewReader.ReadLiveCard(card, PileType.Draw).Entry.EnchantmentPreview);
+
+        var target = CardPreviewReader.ReadLiveCard(card, PileType.Hand, target: enemy);
+        var combined = CardPreviewReader.WithTargetPreviews(rendered, [(enemy, target)], _ => "e1", differential: false);
+        Assert.Equal(rendered.Entry.EnchantmentPreview, combined.Entry.EnchantmentPreview);
+        Assert.Equal(target.Text, Assert.Single(combined.Entry.Previews!.Value).Text);
+        var unknown = rendered with { Entry = rendered.Entry with { EnchantmentPreview = null } };
+        var differential = CardPreviewReader.WithTargetPreviews(rendered, [(enemy, unknown)], _ => "e1", differential: true);
+        Assert.Null(differential.Entry.Previews);
+        Assert.Null(differential.Entry.EnchantmentPreview);
+
+        enchantment.Status = EnchantmentStatus.Disabled;
+        var disabled = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+        Assert.Null(disabled.Entry.EnchantmentPreview);
+        Assert.Equal("disabled", disabled.Entry.Enchantment!.Status);
+        Assert.Equal(rendered.ModifierDescriptions, disabled.ModifierDescriptions);
+        Assert.Contains(damage ? "4 damage" : "Gain 4 energy.", disabled.Text);
+        Assert.DoesNotContain("[purple]", disabled.Text);
+    }
+
+    [Fact]
+    public void EnchantmentPreview_OmitsFragmentsThatCoincideAfterStylingIsRemoved()
+    {
+        using var localization = new PreviewLocalization();
+        var (run, player) = CreateOfflineRun();
+        CreateOfflineCombat(run, player, out _);
+        var card = (CardModel)ModelDb.Card<BorrowedTime>().ToMutable();
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+        player.PlayerCombatState!.Hand.AddInternal(card);
+        card.DynamicVars.Energy.UpgradeValueBy(-3);
+        card.EnchantInternal((EnchantmentModel)ModelDb.Enchantment<Sown>().ToMutable(), 1);
+
+        var rendered = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+        Assert.Contains("[green]", rendered.Text);
+        Assert.Equal("Gain 1 energy.\nGain 1 energy.", SemanticText.Plain(rendered.Text!, "eng"));
+        Assert.Null(rendered.Entry.EnchantmentPreview);
+    }
+
+    private static void DamagePreviewPostfix(ref decimal __result) => __result = 1;
+
+    private static int _formatCalls;
+    private static void CountFormatting() => _formatCalls++;
+
+    [Theory]
+    [InlineData(typeof(LocString), nameof(LocString.GetRawText))]
+    [InlineData(typeof(DynamicVar), nameof(DynamicVar.ToHighlightedString))]
+    public void PreviewAttribution_DoesNotInvokePatchedFormattersAgain(Type type, string name)
+    {
+        using var localization = new PreviewLocalization();
+        var (run, player) = CreateOfflineRun();
+        CreateOfflineCombat(run, player, out _);
+        var card = (CardModel)ModelDb.Card<DaggerSpray>().ToMutable();
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+        player.PlayerCombatState!.Hand.AddInternal(card);
+        card.EnchantInternal((EnchantmentModel)ModelDb.Enchantment<Vigorous>().ToMutable(), 8);
+
+        var harmony = new HarmonyLib.Harmony("thirdparty.test.format.preview");
+        var method = type.GetMethod(name)!;
+        try
+        {
+            harmony.Patch(method, postfix: new HarmonyLib.HarmonyMethod(typeof(TrackAFixesTests), nameof(CountFormatting)));
+            _formatCalls = 0;
+            CardPreviewReader.ReadLiveCard(card, PileType.Draw);
+            var nativeCalls = _formatCalls;
+            _formatCalls = 0;
+            var hand = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+            Assert.Equal(nativeCalls, _formatCalls);
+            Assert.Null(hand.Entry.EnchantmentPreview);
+        }
+        finally
+        {
+            harmony.Unpatch(method, HarmonyLib.HarmonyPatchType.Postfix, harmony.Id);
+        }
+    }
+
+    [Fact]
+    public void EnchantmentPreview_OmitsDamageWhenGlobalCalculationIsPatched()
+    {
+        using var localization = new PreviewLocalization();
+        var (run, player) = CreateOfflineRun();
+        CreateOfflineCombat(run, player, out _);
+        var card = (CardModel)ModelDb.Card<DaggerSpray>().ToMutable();
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+        player.PlayerCombatState!.Hand.AddInternal(card);
+        card.EnchantInternal((EnchantmentModel)ModelDb.Enchantment<Vigorous>().ToMutable(), 8);
+
+        var harmony = new HarmonyLib.Harmony("thirdparty.test.damage.preview");
+        var method = typeof(Hook).GetMethod(nameof(Hook.ModifyDamage))!;
+        var postfix = typeof(TrackAFixesTests).GetMethod(nameof(DamagePreviewPostfix), BindingFlags.Static | BindingFlags.NonPublic)!;
+        try
+        {
+            harmony.Patch(method, postfix: new HarmonyLib.HarmonyMethod(postfix));
+            var patched = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+            Assert.Null(patched.Entry.EnchantmentPreview);
+        }
+        finally
+        {
+            harmony.Unpatch(method, HarmonyLib.HarmonyPatchType.Postfix, harmony.Id);
+        }
+        Assert.True(CardPreviewReader.ReadLiveCard(card, PileType.Hand).Entry.EnchantmentPreview?.Damage);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void GlobalPreview_TracksOnlyAppliedHandModifiersAcrossTargets(bool arrow)
+    {
+        using var localization = new PreviewLocalization();
+        var (run, player) = CreateOfflineRun();
+        var combat = CreateOfflineCombat(run, player, out var owner);
+        var left = AddOfflineEnemy(combat, ModelDb.Monster<BowlbugEgg>().ToMutable());
+        var right = AddOfflineEnemy(combat, ModelDb.Monster<BowlbugEgg>().ToMutable());
+        var card = (CardModel)(arrow ? (CardModel)ModelDb.Card<TwinShot>() : ModelDb.Card<Haze>()).ToMutable();
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+        player.PlayerCombatState!.Hand.AddInternal(card);
+        var aim = (PowerModel)ModelDb.Power<AimPower>().ToMutable();
+        typeof(PowerModel).GetField("_owner", Hidden)!.SetValue(aim, owner);
+        typeof(PowerModel).GetField("_amount", Hidden)!.SetValue(aim, 6);
+        var powers = (List<PowerModel>)typeof(Creature).GetField("_powers", Hidden)!.GetValue(owner)!;
+        var skull = (RelicModel)ModelDb.Relic<SneckoSkull>().ToMutable();
+        skull.Owner = player;
+        var relics = (List<RelicModel>)typeof(Player).GetField("_relics", Hidden)!.GetValue(player)!;
+        powers.Add(aim);
+        relics.Add(skull);
+        if (arrow)
+        {
+            card.UpgradeInternal();
+            var sharp = (EnchantmentModel)ModelDb.Enchantment<Sharp>().ToMutable();
+            card.EnchantInternal(sharp, 3);
+            sharp.ModifyCard();
+        }
+
+        var field = typeof(CombatManager).GetField("_turnState", Hidden)!;
+        var prior = field.GetValue(CombatManager.Instance);
+        var turn = Activator.CreateInstance(field.FieldType, Hidden, null, [combat], null)!;
+        var running = field.FieldType.GetField("<IsInProgress>k__BackingField", Hidden)!;
+        var harmony = new HarmonyLib.Harmony("sts2-harness.sts2agent");
+        try
+        {
+            field.SetValue(CombatManager.Instance, turn);
+            running.SetValue(turn, true);
+            var original = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+            harmony.CreateClassProcessor(typeof(PreviewModifierCapture)).Patch();
+            var hand = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+            Assert.Equal(original.Text, hand.Text);
+            Assert.Equal(arrow ? "Deal 20 damage twice." : "Apply 5 poison and 1 weak.",
+                SemanticText.Plain(hand.Text!, "eng"));
+            var expected = arrow ? new GlobalPreview(aim.Id.ToString(), null) : new GlobalPreview(null, skull.Id.ToString());
+            Assert.Equal(expected, hand.Entry.GlobalPreview);
+            if (arrow)
+            {
+                Assert.True(hand.Entry.EnchantmentPreview?.Damage);
+                Assert.Null(CardPreviewReader.ReadLiveCard(card, PileType.Hand, blockedByNoRetrievedArrow: true).Entry.GlobalPreview);
+            }
+            Assert.Null(CardPreviewReader.ReadLiveCard(card, PileType.Draw).Entry.GlobalPreview);
+            var a = CardPreviewReader.ReadLiveCard(card, PileType.Hand, target: left);
+            var b = CardPreviewReader.ReadLiveCard(card, PileType.Hand, target: right);
+            var combined = CardPreviewReader.WithTargetPreviews(hand, [(left, a), (right, b)], _ => "enemy", differential: true);
+            Assert.Equal(expected, combined.Entry.GlobalPreview);
+            var unknown = b with { Entry = b.Entry with { GlobalPreview = null } };
+            var mixed = CardPreviewReader.WithTargetPreviews(hand, [(left, a), (right, unknown)], _ => "enemy", differential: true);
+            Assert.Null(mixed.Entry.GlobalPreview);
+            Assert.Null(mixed.Entry.Previews);
+            Assert.Equal(hand.Entry.EnchantmentPreview, mixed.Entry.EnchantmentPreview);
+
+            if (!arrow)
+            {
+                // A starting combat can still accept effects before IsInProgress is true.
+                field.SetValue(CombatManager.Instance, null);
+                var outsideCombat = CardPreviewReader.ReadLiveCard(card, PileType.Hand);
+                Assert.Equal("Apply 4 poison and 1 weak.", SemanticText.Plain(outsideCombat.Text!, "eng"));
+                Assert.Null(outsideCombat.Entry.GlobalPreview);
+                field.SetValue(CombatManager.Instance, turn);
+            }
+            powers.Remove(aim);
+            relics.Remove(skull);
+            Assert.Null(CardPreviewReader.ReadLiveCard(card, PileType.Hand).Entry.GlobalPreview);
+        }
+        finally
+        {
+            field.SetValue(CombatManager.Instance, prior);
+            foreach (var name in new[] { nameof(Hook.ModifyDamage), nameof(Hook.ModifyPowerAmountGiven) })
+                harmony.Unpatch(typeof(Hook).GetMethod(name)!, HarmonyLib.HarmonyPatchType.Postfix, harmony.Id);
+        }
+    }
+
+    private sealed class ConditionalAutoPlay : CardModel
+    {
+        public ConditionalAutoPlay() : base(1, CardType.Skill, CardRarity.Token, TargetType.Self) { }
+
+        protected override async Task OnPlay(PlayerChoiceContext choiceContext, CardPlay cardPlay)
+        {
+            var prefs = new CardSelectorPrefs(SelectionScreenPrompt, 1);
+            var card = (await CardSelectCmd.FromHand(choiceContext, Owner, prefs, null, this)).FirstOrDefault();
+            if (card is null || !IsUpgraded)
+                return;
+            for (var i = 0; i < DynamicVars.Repeat.IntValue; i++)
+                await CardCmd.AutoPlay(choiceContext, card, null);
+        }
+    }
+
+    private sealed class ReselectingAutoPlay : CardModel
+    {
+        public ReselectingAutoPlay() : base(1, CardType.Skill, CardRarity.Token, TargetType.Self) { }
+
+        protected override async Task OnPlay(PlayerChoiceContext choiceContext, CardPlay cardPlay)
+        {
+            var prefs = new CardSelectorPrefs(SelectionScreenPrompt, 1);
+            for (var i = 0; i < DynamicVars.Repeat.IntValue; i++)
+            {
+                var card = (await CardSelectCmd.FromHand(choiceContext, Owner, prefs, null, this)).FirstOrDefault();
+                if (card is null)
+                    return;
+                await CardCmd.AutoPlay(choiceContext, card, null);
+            }
+        }
+    }
+
+    [Fact]
+    public void RepeatedAutoPlay_DoesNotGeneralizeConditionalOrRepeatedSelections()
+    {
+        Assert.Null(ItemMechanismReader.DescribeCard(new ConditionalAutoPlay(), out var conditionalGap));
+        Assert.NotNull(conditionalGap);
+        Assert.Null(ItemMechanismReader.DescribeCard(new ReselectingAutoPlay(), out var reselectGap));
+        Assert.NotNull(reselectGap);
+    }
+
+    [Fact]
+    public async Task RepeatedAutoPlay_ChecksPlayLimitsAgainEvenForTheSameCard()
+    {
+        var (run, player) = CreateOfflineRun();
+        CreateOfflineCombat(run, player, out var owner);
+        var card = (CardModel)ModelDb.Card<Alignment>().ToMutable();
+        typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+        player.PlayerCombatState!.Hand.AddInternal(card);
+        card.UpgradeInternal();
+        card.AfflictInternal((AfflictionModel)ModelDb.Affliction<MegaCrit.Sts2.Core.Models.Afflictions.Bound>().ToMutable(), 3);
+        var chains = (PowerModel)ModelDb.Power<ChainsOfBindingPower>().ToMutable();
+        typeof(PowerModel).GetField("_owner", Hidden)!.SetValue(chains, owner);
+        typeof(PowerModel).GetField("_amount", Hidden)!.SetValue(chains, 3);
+
+        Assert.True(chains.ShouldPlay(card, AutoPlayType.Default));
+        await chains.BeforeCardPlayed(new CardPlay
+        {
+            Card = card, Player = player, Target = null, IsAutoPlay = true,
+            Resources = default, ResultPile = PileType.Discard, PlayIndex = 0, PlayCount = 1,
+        });
+        Assert.False(chains.ShouldPlay(card, AutoPlayType.Default));
+        Assert.False(chains.ShouldPlay(card, AutoPlayType.None));
+        card.ClearAfflictionInternal();
+        Assert.True(chains.ShouldPlay(card, AutoPlayType.Default));
+
+        var rule = ItemMechanismReader.DescribeCard(ModelDb.Card<DecisionsDecisions>());
+        Assert.Contains("separate automatic play attempts", rule);
+        Assert.Contains("same card", rule);
+        Assert.DoesNotContain("separate automatic play attempts",
+            ItemMechanismReader.DescribeCard(ModelDb.Card<BouncingFlask>()) ?? "");
+    }
+
     [Fact]
     public void DifferentialAoePreviews_OmitUnmodifiedEnemiesAndSurfaceVulnerableDifference()
     {
@@ -325,12 +656,12 @@ public sealed class TrackAFixesTests
         var baseRendered = CardPreviewReader.ReadLiveCard(aoeCard, PileType.Hand);
 
         // Neither enemy has modifiers: differential previews must be null (0 extra bytes).
-        var unmodified = CardPreviewReader.BuildDifferentialTargetPreviews(
-            aoeCard,
-            PileType.Hand,
-            baseRendered.Text,
-            [e1, e2],
-            c => ReferenceEquals(c, e1) ? "enemy_0" : "enemy_1");
+        CardEntry Preview() => CardPreviewReader.WithTargetPreviews(
+            baseRendered,
+            new[] { e1, e2 }.Select(c => (c, CardPreviewReader.ReadLiveCard(aoeCard, PileType.Hand, target: c))),
+            c => ReferenceEquals(c, e1) ? "enemy_0" : "enemy_1",
+            differential: true).Entry;
+        var unmodified = Preview().Previews;
         Assert.Null(unmodified);
 
         // Apply VulnerablePower to e2 only: only e2 should appear in differential previews with higher damage.
@@ -339,12 +670,7 @@ public sealed class TrackAFixesTests
         typeof(PowerModel).GetField("_amount", Hidden)!.SetValue(vuln, 2);
         ((List<PowerModel>)typeof(Creature).GetField("_powers", Hidden)!.GetValue(e2)!).Add(vuln);
 
-        var modified = CardPreviewReader.BuildDifferentialTargetPreviews(
-            aoeCard,
-            PileType.Hand,
-            baseRendered.Text,
-            [e1, e2],
-            c => ReferenceEquals(c, e1) ? "enemy_0" : "enemy_1");
+        var modified = Preview().Previews;
         Assert.NotNull(modified);
         var single = Assert.Single(modified!.Value);
         Assert.Equal("enemy_1", single.Target);

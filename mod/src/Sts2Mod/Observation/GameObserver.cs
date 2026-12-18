@@ -1026,7 +1026,7 @@ internal sealed class GameObserver(
         bool? playable = null;
         bool? needsTarget = null;
         bool? blockedByNoRetrievedArrow = null;
-        ImmutableArray<TargetTextPreview>? previews = null;
+        (Creature Target, CardPreviewReader.RenderedCard Render)[]? previews = null;
 
         if (combat is not null)
         {
@@ -1048,27 +1048,22 @@ internal sealed class GameObserver(
             if (requiresTarget)
             {
                 previews = legalTargets
-                    .Select(target => new TargetTextPreview(
-                        registry.GetRef(target),
-                        CardPreviewReader.ReadTargetText(card, pile, target)))
-                    .ToImmutableArray();
+                    .Select(target => (target, CardPreviewReader.ReadLiveCard(card, pile, target: target)))
+                    .ToArray();
             }
         }
 
-        var rendered = CardPreviewReader.ReadLiveCard(card, pile, playable, previews, needsTarget, blockedByNoRetrievedArrow);
-        if (combat is not null
-            && previews is null
-            && pile == PileType.Hand
+        var rendered = CardPreviewReader.ReadLiveCard(card, pile, playable,
+            needsTarget: needsTarget, blockedByNoRetrievedArrow: blockedByNoRetrievedArrow);
+        if (previews is not null)
+            rendered = CardPreviewReader.WithTargetPreviews(rendered, previews, registry.GetRef, differential: false);
+        else if (combat is not null && pile == PileType.Hand
             && card.TargetType is TargetType.AllEnemies or TargetType.RandomEnemy)
         {
-            var diffPreviews = CardPreviewReader.BuildDifferentialTargetPreviews(
-                card,
-                pile,
-                rendered.Text,
-                combat.HittableEnemies,
-                registry.GetRef);
-            if (diffPreviews is not null)
-                rendered = rendered with { Entry = rendered.Entry with { Previews = diffPreviews } };
+            var targets = combat.HittableEnemies
+                .Where(target => target.IsAlive && target.IsHittable)
+                .Select(target => (target, CardPreviewReader.ReadLiveCard(card, pile, target: target)));
+            rendered = CardPreviewReader.WithTargetPreviews(rendered, targets, registry.GetRef, differential: true);
         }
         _objects.Add(reference, rendered.Entry);
         _descriptions.Add(reference, rendered.Text);

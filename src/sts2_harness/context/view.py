@@ -167,7 +167,13 @@ def visible_observation(
     ):
         retained = set((*state.deck, *state.relics, *state.potions))
         objects = {
-            ref: entry.model_copy(update={"previews": MISSING})
+            ref: entry.model_copy(
+                update={
+                    "previews": MISSING,
+                    "enchantment_preview": MISSING,
+                    "global_preview": MISSING,
+                }
+            )
             if isinstance(entry, native.CardEntry)
             else entry
             for ref, entry in observation.objects.items()

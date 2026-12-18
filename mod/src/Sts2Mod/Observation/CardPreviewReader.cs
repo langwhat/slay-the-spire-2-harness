@@ -1,8 +1,15 @@
 using System.Collections.Immutable;
 using System.Reflection;
+using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Enchantments;
+using MegaCrit.Sts2.Core.Hooks;
+using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.TextEffects;
 using Sts2Mod.Core.Observation;
 
 namespace Sts2Mod.Observation;
@@ -30,7 +37,7 @@ internal static class CardPreviewReader
         CardModel card,
         PileType pile,
         bool? playable = null,
-        ImmutableArray<TargetTextPreview>? previews = null,
+        Creature? target = null,
         bool? needsTarget = null,
         bool? blockedByNoRetrievedArrow = null) =>
         ReadCore(
@@ -38,40 +45,150 @@ internal static class CardPreviewReader
             pile,
             unpowered: false,
             previewMode: CardPreviewMode.Normal,
-            target: null,
+            target: target,
             definition: false,
             playable: playable,
-            previews: previews,
             needsTarget: needsTarget,
             blockedByNoRetrievedArrow: blockedByNoRetrievedArrow);
 
-    public static string ReadTargetText(CardModel card, PileType pile, Creature target) =>
-        ReadCore(
-            card,
-            pile,
-            unpowered: false,
-            previewMode: CardPreviewMode.Normal,
-            target: target,
-            definition: false).Text ?? "";
-
-    public static ImmutableArray<TargetTextPreview>? BuildDifferentialTargetPreviews(
-        CardModel card,
-        PileType pile,
-        string? baseText,
-        IEnumerable<Creature> targets,
-        Func<Creature, string> getRef)
+    public static RenderedCard WithTargetPreviews(
+        RenderedCard rendered,
+        IEnumerable<(Creature Target, RenderedCard Render)> targets,
+        Func<Creature, string> getRef,
+        bool differential)
     {
-        var normalizedBase = baseText ?? "";
+        var common = rendered.Entry.EnchantmentPreview;
+        var global = rendered.Entry.GlobalPreview;
         var builder = ImmutableArray.CreateBuilder<TargetTextPreview>();
-        foreach (var target in targets)
+        foreach (var (target, targetRender) in targets)
         {
-            if (!target.IsAlive || !target.IsHittable)
-                continue;
-            var targetText = ReadTargetText(card, pile, target);
-            if (!string.Equals(targetText, normalizedBase, StringComparison.Ordinal))
-                builder.Add(new TargetTextPreview(getRef(target), targetText));
+            // Equal text may still have different sources. Check before suppressing duplicates.
+            if (targetRender.Entry.EnchantmentPreview != common)
+                common = null;
+            if (targetRender.Entry.GlobalPreview != global)
+                global = null;
+            var text = targetRender.Text ?? "";
+            if (!differential || !string.Equals(text, rendered.Text ?? "", StringComparison.Ordinal))
+                builder.Add(new TargetTextPreview(getRef(target), text));
         }
-        return builder.Count > 0 ? builder.ToImmutable() : null;
+        return rendered with
+        {
+            Entry = rendered.Entry with
+            {
+                Previews = differential && builder.Count == 0 ? null : builder.ToImmutable(),
+                EnchantmentPreview = common,
+                GlobalPreview = global,
+            },
+        };
+    }
+
+    private static readonly MethodBase[] PreviewMethods =
+    [
+        .. typeof(CardModel).GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+            .Where(m => m.Name is nameof(CardModel.GetDescriptionForPile) or nameof(CardModel.UpdateDynamicVarPreview)),
+        typeof(EnchantmentModel).GetProperty(nameof(EnchantmentModel.DynamicExtraCardText))!.GetMethod!,
+    ];
+
+    // Global previews recompute damage from BaseValue, applying the enchantment again internally.
+    private static readonly MethodBase[] DamageMethods =
+    [
+        typeof(DamageVar).GetMethod(nameof(DamageVar.UpdateCardPreview))!,
+        typeof(Hook).GetMethod(nameof(Hook.ModifyDamage))!,
+        typeof(CreatureCmd).GetMethod(nameof(CreatureCmd.GetDamageResultsPreview))!,
+    ];
+
+    private static readonly MethodBase[] PoisonMethods =
+    [
+        typeof(PowerVar<PoisonPower>).GetMethod(nameof(PowerVar<PoisonPower>.UpdateCardPreview))!,
+        typeof(Hook).GetMethod(nameof(Hook.ModifyPowerAmountGiven))!,
+    ];
+
+    private static readonly MethodBase[] FormattingMethods =
+    [
+        typeof(CardModel).GetProperty(nameof(CardModel.Description))!.GetMethod!,
+        typeof(LocString).GetMethod(nameof(LocString.GetRawText))!,
+        typeof(LocManager).GetMethod(nameof(LocManager.GetTable))!,
+        typeof(LocTable).GetMethod(nameof(LocTable.GetRawText))!,
+        typeof(DynamicVar).GetMethod(nameof(DynamicVar.ToHighlightedString))!,
+        typeof(StsTextUtilities).GetMethod(nameof(StsTextUtilities.HighlightChangeText))!,
+    ];
+
+    private static (EnchantmentPreview? Enchantment, GlobalPreview? Global) ReadPreviewSources(
+        PreviewModifierCapture? capture, CardModel card, EnchantmentModel? enchantment, DynamicVarSet preview, string text)
+    {
+        if (enchantment is not null && (enchantment.GetType().Assembly != typeof(EnchantmentModel).Assembly
+            || enchantment.Status != EnchantmentStatus.Normal))
+            enchantment = null;
+        if ((enchantment is null && capture?.DamageSource is null && capture?.PoisonSource is null)
+            || card.IsEnchantmentPreview || card.GetType().Assembly != typeof(CardModel).Assembly
+            || MechanismCompatibility.FindExternalHarmonyPatchOwners(PreviewMethods).Count != 0)
+            return default;
+
+        // Native rendering wraps appended fragments before the observation strips markup.
+        var extra = enchantment is not null && card.Affliction is null && HasUniqueExtraText(text)
+            && MechanismCompatibility.FindExternalHarmonyPatchOwners(
+                [enchantment.GetType().GetProperty(nameof(EnchantmentModel.HasExtraCardText))!.GetMethod!]).Count == 0
+            && enchantment.HasExtraCardText;
+
+        // Attribution must not invoke an external formatter a second time after native rendering.
+        string? template = null;
+        bool Visible(DynamicVar variable, MethodBase[] methods)
+        {
+            if (MechanismCompatibility.FindExternalHarmonyPatchOwners(methods).Count != 0
+                || MechanismCompatibility.FindExternalHarmonyPatchOwners(FormattingMethods).Count != 0)
+                return false;
+            template ??= card.Description.GetRawText();
+            return HasUnconditionalVariable(template, variable.Name)
+                && text.Contains(variable.ToHighlightedString(false), StringComparison.Ordinal);
+        }
+
+        // ClearPreview resets EnchantedValue to BaseValue on the clone. PreviewValue also
+        // includes global/target modifiers and cannot establish the enchantment's contribution.
+        var damageVar = preview.TryGetValue("Damage", out var variable) && variable.GetType() == typeof(DamageVar)
+            ? variable : null;
+        var enchantedDamage = damageVar is not null && enchantment is not null && damageVar.EnchantedValue != damageVar.BaseValue
+            && MechanismCompatibility.FindExternalHarmonyPatchOwners([
+                enchantment.GetType().GetMethod(nameof(EnchantmentModel.EnchantDamageAdditive))!,
+                enchantment.GetType().GetMethod(nameof(EnchantmentModel.EnchantDamageMultiplicative))!,
+            ]).Count == 0;
+        var visibleDamage = damageVar is not null && (enchantedDamage || capture?.DamageSource is not null)
+            && Visible(damageVar, DamageMethods);
+        enchantedDamage &= visibleDamage;
+        var damage = visibleDamage ? capture?.DamageSource : null;
+        var poison = capture?.PoisonSource is not null && preview.TryGetValue(nameof(PoisonPower), out var power)
+            && power.GetType() == typeof(PowerVar<PoisonPower>) && Visible(power, PoisonMethods)
+            ? capture.PoisonSource : null;
+        return (extra || enchantedDamage ? new EnchantmentPreview(extra, enchantedDamage) : null,
+            damage is null && poison is null ? null : new GlobalPreview(damage, poison));
+    }
+
+    private static bool HasUniqueExtraText(string text)
+    {
+        const string open = "[purple]";
+        const string close = "[/purple]";
+        var start = text.IndexOf(open, StringComparison.Ordinal);
+        var end = text.IndexOf(close, StringComparison.Ordinal);
+        if (start <= 0 || text[start - 1] != '\n' || end <= start + open.Length
+            || start != text.LastIndexOf(open, StringComparison.Ordinal)
+            || end != text.LastIndexOf(close, StringComparison.Ordinal)
+            || (end + close.Length < text.Length && text[end + close.Length] != '\n'))
+            return false;
+
+        var language = LocManager.Instance.Language;
+        var fragment = SemanticText.Plain(text[(start + open.Length)..end], language);
+        var plain = SemanticText.Plain(text, language);
+        var index = plain.IndexOf(fragment, StringComparison.Ordinal);
+        return !string.IsNullOrWhiteSpace(fragment) && index >= 0
+            && index == plain.LastIndexOf(fragment, StringComparison.Ordinal);
+    }
+
+    private static bool HasUnconditionalVariable(string template, string name)
+    {
+        var index = template.IndexOf("{" + name + ":diff()}", StringComparison.Ordinal);
+        if (index < 0)
+            return false;
+        var prefix = template.AsSpan(0, index);
+        return prefix.Count('{') == prefix.Count('}');
     }
 
     public static CardDefinitionPreview ReadDefinitionPreview(CardModel card, bool definition = false)
@@ -112,7 +229,6 @@ internal static class CardPreviewReader
         Creature? target,
         bool definition,
         bool? playable = null,
-        ImmutableArray<TargetTextPreview>? previews = null,
         bool? needsTarget = null,
         bool? blockedByNoRetrievedArrow = null)
     {
@@ -130,9 +246,12 @@ internal static class CardPreviewReader
             if (enchantment is not null)
                 EnchantmentVarsField.SetValue(enchantment, enchantmentPreview);
 
+            PreviewModifierCapture? capture = null;
             if (!unpowered)
             {
-                card.UpdateDynamicVarPreview(previewMode, target, preview);
+                capture = PreviewModifierCapture.Update(card, target, previewMode, preview,
+                    pile == PileType.Hand && blockedByNoRetrievedArrow != true && !card.IsEnchantmentPreview
+                    && card.GetType().Assembly == typeof(CardModel).Assembly);
                 if (enchantmentPreview is not null)
                     card.UpdateDynamicVarPreview(previewMode, target, enchantmentPreview);
             }
@@ -192,6 +311,9 @@ internal static class CardPreviewReader
                 ? localCost
                 : null;
 
+            var sources = pile == PileType.Hand
+                ? ReadPreviewSources(capture, card, enchantment, preview, text)
+                : default;
             var entry = new CardEntry(
                 card.Id.ToString(),
                 card.Title,
@@ -215,7 +337,8 @@ internal static class CardPreviewReader
                 Playable = playable,
                 NeedsTarget = needsTarget,
                 BlockedByNoRetrievedArrow = blockedByNoRetrievedArrow,
-                Previews = previews,
+                GlobalPreview = sources.Global,
+                EnchantmentPreview = sources.Enchantment,
             };
 
             return new RenderedCard(

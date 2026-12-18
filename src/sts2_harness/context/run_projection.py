@@ -168,6 +168,27 @@ def _duplicates_definition(
     )
 
 
+def _preview_includes(card: native.CardEntry) -> dict[str, JsonValue]:
+    includes: dict[str, JsonValue] = {}
+    damage: list[JsonValue] = []
+    enchantment = card.enchantment_preview
+    if enchantment is not MISSING and card.enchantment is not None:
+        source = card.enchantment.definition_id
+        if enchantment.extra_card_text:
+            includes["extra_card_text"] = source
+        if enchantment.damage:
+            damage.append(source)
+    effects = card.global_preview
+    if effects is not MISSING:
+        if effects.damage is not MISSING:
+            damage.append(effects.damage)
+        if effects.poison_power is not MISSING:
+            includes["PoisonPower"] = [effects.poison_power]
+    if damage:
+        includes["Damage"] = damage
+    return includes
+
+
 def _key(obj: native.ObjectEntry) -> str | None:
     if obj.definition_id is MISSING:
         return None
@@ -303,6 +324,7 @@ class RunDelivery:
             text: bool = False,
             candidate: bool = False,
             show_cost: bool = False,
+            in_hand: bool = False,
         ) -> dict[str, JsonValue]:
             obj = observation.objects.get(ref)
             row = identity(ref)
@@ -381,6 +403,8 @@ class RunDelivery:
             modifier_text = observation.modifier_descriptions.get(ref)
             if modifier_text is not None:
                 row["modifier_text"] = _json(modifier_text)
+            if in_hand and (includes := _preview_includes(obj)):
+                row["preview_includes"] = includes
             if ref in observation.upgrades and actionable:
                 row["upgrade"] = upgrade_changes(
                     obj, observation.descriptions.get(ref), observation.upgrades[ref]
@@ -501,7 +525,7 @@ class RunDelivery:
                 progress["boss"] = [_json(boss) for boss in bosses]
             sections.update(
                 turn=state.turn,
-                hand=[object_row(ref, text=True) for ref in state.piles.hand],
+                hand=[object_row(ref, text=True, in_hand=True) for ref in state.piles.hand],
                 enemies=[_json(enemy) for enemy in state.enemies],
                 inactive_enemies=[_json(enemy) for enemy in state.inactive_enemies],
             )
@@ -817,6 +841,14 @@ class RunDelivery:
             if baseline or self.sections.get(name, MISSING) != content
         }
         changed.update({name: None for name in self.sections if name not in sections})
+        if (
+            self.role is native.DecisionOwner.COMBAT
+            and isinstance(state, native.CombatState)
+            and previous_screen == native.CombatScreen.CARD_SELECTION
+            and state.screen is native.CombatScreen.COMBAT
+        ):
+            # Damage or resource changes can resolve on either side of a selection.
+            changed.update(player=sections["player"], enemies=sections["enemies"])
         if (
             not baseline
             and self.role is native.DecisionOwner.RUN

@@ -489,6 +489,12 @@ public sealed record CardModifierDescriptions(string? Enchantment, string? Affli
 
 public sealed record TargetTextPreview(string Target, string Text);
 
+public sealed record EnchantmentPreview(bool ExtraCardText, bool Damage);
+
+public sealed record GlobalPreview(
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Damage,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PoisonPower);
+
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(CardEntry), "card")]
 [JsonDerivedType(typeof(RelicEntry), "relic")]
@@ -582,6 +588,8 @@ public sealed record CardEntry : CardFacts
         get => _blockedByNoRetrievedArrow;
         init => _blockedByNoRetrievedArrow = value == true ? true : null;
     }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public GlobalPreview? GlobalPreview { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public EnchantmentPreview? EnchantmentPreview { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ImmutableArray<TargetTextPreview>? Previews { get; init; }
 }
 

@@ -4,6 +4,7 @@ using System.Reflection;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Commands.Builders;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Rooms;
 using Sts2Mod.Core.Observation;
@@ -378,7 +379,7 @@ internal static class ItemMechanismReader
                 if (DescribeCardFatalGuard(body) is { } fatalGuard)
                     notes.Add(fatalGuard);
 
-                if (DescribeCardPlaySequence(cardType, body) is { } sequenceRule)
+                if (DescribeCardPlaySequence(onPlay, body, out gap) is { } sequenceRule)
                     notes.Add(sequenceRule);
 
                 if (DescribeCardCostLifetime(body) is { } costLifetime)
@@ -556,8 +557,10 @@ internal static class ItemMechanismReader
         return $"Fatal bonus triggers only if this attack kills a target whose powers all allow Fatal (blocked by {NativeRuleText.ModelLabel(typeof(MegaCrit.Sts2.Core.Models.Powers.MinionPower))} and non-fatal revives).";
     }
 
-    private static string? DescribeCardPlaySequence(Type cardType, NativeRuleBody body)
+    private static string? DescribeCardPlaySequence(MethodInfo onPlay, NativeRuleBody body, out string? gap)
     {
+        gap = null;
+        var cardType = onPlay.DeclaringType!;
         var ordered = body.Calls.GroupBy(s => (s.Epoch, s.Index))
             .OrderBy(g => (g.Key.Epoch, g.Max(s => s.Order), g.Key.Index))
             .ToArray();
@@ -628,6 +631,25 @@ internal static class ItemMechanismReader
             }
         }
 
+        if (selectHandIdx >= 0 && body.Loops.Any(loop => loop.Count is Call
+            { Method.Name: "get_IntValue", Receiver: Call { Method.Name: "get_Repeat" } }))
+        {
+            var attempts = body.Calls.Where(step => step.Call.Method.DeclaringType == typeof(CardCmd)
+                && step.Call.Method.Name == nameof(CardCmd.AutoPlay)).ToArray();
+            if (attempts.Length > 0)
+            {
+                if (attempts is not [var attempt] || !RepeatsSelectedCard(onPlay, body, ordered[selectHandIdx], attempt))
+                {
+                    gap = "unresolved repeated automatic play after hand selection";
+                    return null;
+                }
+
+                // AutoPlay checks ShouldPlay on entry. Replay runs inside one accepted play.
+                return "The selected card gets separate automatic play attempts. Each rechecks play limits, even for the same card. "
+                    + "A one-play-per-turn limit blocks further attempts that turn. Replay happens within one accepted attempt.";
+            }
+        }
+
         // Draw -> select from hand to discard (e.g., Acrobatics, Prepared).
         if (drawIdx >= 0 && selectDiscardHandIdx > drawIdx)
         {
@@ -662,6 +684,41 @@ internal static class ItemMechanismReader
         }
 
         return null;
+    }
+
+    private static bool RepeatsSelectedCard(MethodInfo onPlay, NativeRuleBody body,
+        IGrouping<(int Epoch, int Index), Step> selection, Step attempt)
+    {
+        if (body.Loops.Count != 1 || body.ForeachRanges.Count != 0
+            || attempt.Call.Arguments.ElementAtOrDefault(1) is not Call
+            {
+                Method.Name: nameof(Enumerable.FirstOrDefault),
+                Arguments: [Call { Method.Name: "GetResult", Receiver: Call
+                    { Method.Name: "GetAwaiter", Receiver: Call fromHand } }],
+            } selected
+            || selected.Method.DeclaringType != typeof(Enumerable)
+            || !ReferenceEquals(fromHand, selection.First().Call))
+            return false;
+
+        var loop = body.Loops.Single();
+        if (loop.Count is not Call { Method.DeclaringType: var valueType, Receiver: Call { Method.DeclaringType: var varsType } }
+            || valueType != typeof(DynamicVar) || varsType != typeof(DynamicVarSet)
+            || selection.Key.Index >= loop.Start || attempt.Index < loop.Start || attempt.Index >= loop.End)
+            return false;
+
+        // The async state machine's outer catch is the only handler modeled here.
+        var execution = NativeRuleBody.ResolveExecutionMethod(onPlay);
+        if (execution == onPlay || execution?.GetMethodBody()?.ExceptionHandlingClauses is not
+            [{ Flags: ExceptionHandlingClauseOptions.Clause, CatchType: var caught }] || caught != typeof(Exception))
+            return false;
+
+        // The only permitted bypass is an empty selection. All nonempty paths must
+        // reach the same AutoPlay site inside the counted loop.
+        return body.Terminals.Count == 2 && body.Terminals.All(path =>
+            path.Returned && path.Visited.Contains(selection.Key)
+            && path.Conditions is [var guard] && ReferenceEquals(guard.Value, selected)
+            && guard.Offset < loop.Start
+            && path.Visited.Contains((attempt.Epoch, attempt.Index)) == guard.Expected);
     }
 
     private static bool IsZeroCostPlayableFilter(MethodInfo filterMethod)
