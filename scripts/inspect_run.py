@@ -9,8 +9,16 @@ import sqlite3
 import sys
 import zlib
 from collections import Counter
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from sts2_harness.recording_storage import (
+    SHARED_BLOCK_PREFIX,
+    archive_path,
+    read_blob,
+    readable_archive,
+)
 
 type JsonScalar = str | int | float | bool | None
 type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
@@ -65,10 +73,13 @@ class ArchiveReader:
         raw: object = row["content"]
         text: str
         if isinstance(raw, bytes):
-            try:
-                raw = zlib.decompress(raw)
-            except zlib.error:
-                pass
+            if raw.startswith(SHARED_BLOCK_PREFIX):
+                raw = read_blob(self._conn, digest)
+            else:
+                try:
+                    raw = zlib.decompress(raw)
+                except zlib.error:
+                    pass
             text = raw.decode("utf-8", errors="replace")
         elif isinstance(raw, str):
             text = raw
@@ -522,9 +533,9 @@ def _extract_floors(history: JsonObject, names: dict[str, str]) -> list[JsonObje
 
 
 def _resolve_instance_dir(run_dir: Path) -> Path:
-    if (run_dir / "archive.sqlite").is_file():
+    if archive_path(run_dir / "archive.sqlite").is_file():
         return run_dir
-    if (run_dir / "instance" / "archive.sqlite").is_file():
+    if archive_path(run_dir / "instance" / "archive.sqlite").is_file():
         return run_dir / "instance"
     raise FileNotFoundError(f"archive.sqlite not found under {run_dir}")
 
@@ -555,8 +566,10 @@ def main(argv: list[str] | None = None) -> int:
         args.summary or args.floors or args.audit_pool or args.mechanisms or args.reasons
     )
     instance_dir = _resolve_instance_dir(args.run_dir)
-    reader = ArchiveReader(instance_dir / "archive.sqlite")
-    try:
+    with (
+        readable_archive(instance_dir / "archive.sqlite") as database,
+        closing(ArchiveReader(database)) as reader,
+    ):
         observations = reader.iter_observations()
         names = reader.collect_localized_names(observations)
         history_path = _find_history_run(instance_dir)
@@ -598,8 +611,6 @@ def main(argv: list[str] | None = None) -> int:
             payload["floors"] = list(_extract_floors(history, names))
         if args.reasons or args.all:
             payload["run_reasons"] = list(reader.run_viewer_reasons())
-    finally:
-        reader.close()
 
     if args.json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))

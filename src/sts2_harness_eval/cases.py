@@ -404,7 +404,7 @@ def plan_admission(request: AdmissionRequest, staging: Path) -> AdmissionPlan:
             _unsupported(UnsupportedCause.TARGET, target.sequence)
         return AdmissionPlan(
             SourceRef(
-                archive=request.archive.resolve(),
+                archive=journal.path.resolve(),
                 anchor=request.anchor,
                 semantic_digest=target.semantic_digest,
                 target_cursor=target.confirmed_operation_cursor,

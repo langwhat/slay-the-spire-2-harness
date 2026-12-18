@@ -27,7 +27,7 @@ The output directory holds:
 
 - `status.json`, with the control endpoint, lifecycle stage, identities, archive path, and any in-flight operation or model request. Its `control_intent` field shows the Start/Pause intent separately from work in flight.
 - a shared, size-capped diagnostics log;
-- one `archive.sqlite` per run.
+- one `archive.sqlite` per run, automatically packed as `archive.sqlite.zst` after a confirmed victory or defeat when [verification and compression](library.md#what-is-recorded) succeed.
 
 Ctrl-C or SIGTERM stops after the current decision, its action batch, settlement, and feedback finish, however long that takes. The backend closes its own resources and never starts or stops your game.
 

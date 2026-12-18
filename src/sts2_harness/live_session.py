@@ -2,12 +2,13 @@
 
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
-from sts2_harness.client import ModClient
-from sts2_harness.diagnostics import Diagnostics
-from sts2_harness.game import GameIO, LiveGame
+from sts2_harness.client import ClientUnavailable, ModClient
+from sts2_harness.client import models as native
+from sts2_harness.diagnostics import Diagnostics, RecordingSealFailed
+from sts2_harness.game import GameIO, LiveGame, RunEnded, RunEndReason
 from sts2_harness.journal import ArchiveError, Journal, Manifest, RecordedGame
 from sts2_harness.knowledge import Documents
 from sts2_harness.llm.client import Llm
@@ -20,6 +21,7 @@ from sts2_harness.model_journal import (
 )
 from sts2_harness.model_purpose import ModelPurpose
 from sts2_harness.prompts import PackagedPrompts
+from sts2_harness.recording_storage import pack_archive
 from sts2_harness.session import (
     DeckFactory,
     FlowFactory,
@@ -30,6 +32,33 @@ from sts2_harness.session import (
 )
 from sts2_harness.shadow_ahead import LookaheadPolicy, ShadowAheadGame, ShadowSpawner
 from sts2_harness.user_input_values import UserInputSource
+
+
+async def _completed_location(
+    client: ModClient, manifest: Manifest, ended: RunEnded | None
+) -> native.Location | None:
+    if ended is None or ended.reason is not RunEndReason.TERMINAL:
+        return None
+    observation = ended.observation
+    if observation is None:
+        # A terminal action receipt carries no result. Never infer a win or loss from it.
+        try:
+            state = await client.state()
+        except ClientUnavailable:
+            return None
+        if not isinstance(state, native.StateCompleted):
+            return None
+        observation = state.observation
+    location = observation.location
+    if (
+        location.game_instance_id == manifest.game_instance_id
+        and location.run_id == manifest.run_id
+        and isinstance(observation.state, native.TerminalState)
+        and observation.state.result
+        in (native.TerminalResult.VICTORY, native.TerminalResult.DEFEAT)
+    ):
+        return location
+    return None
 
 
 @asynccontextmanager
@@ -82,10 +111,25 @@ async def live_session(
         journal = Journal.create(archive_path, effective_manifest, diagnostics=diagnostics)
         journal.diagnostics.set_native_card_preview(present_card_rewards)
 
+        completed: native.Location | None = None
+
         def close_recording() -> None:
             # Journal reports sealing failures; ordinary gameplay and cancellation still finish.
-            with suppress(ArchiveError):
+            try:
                 journal.close()
+            except ArchiveError:
+                return
+            if completed is None:
+                return
+            try:
+                packed = pack_archive(archive_path)
+            except ArchiveError as error:
+                journal.diagnostics.emit(
+                    RecordingSealFailed.capture(error).model_copy(update={"error": str(error)})
+                )
+                return
+            if diagnostics is not None:
+                diagnostics.bind_recording(manifest.recording_id, completed, packed)
 
         resources.callback(close_recording)
         gui_live = LiveGame(
@@ -159,3 +203,4 @@ async def live_session(
             user_input=user_input,
         ) as session:
             yield session
+        completed = await _completed_location(client, manifest, session.ended)

@@ -128,7 +128,7 @@ uv run sts2 start --set STS2_MINIMAL=false
 
 ## 录档、复盘与离线评测
 
-内置驱动会自动把每局的每一次游戏操作、模型输入输出、Token 缓存统计与材料读取写入 `runs/<run-directory>/archive.sqlite`（外部驱动仅写诊断日志）。无需启动游戏或联网即可离线检视：
+内置驱动会自动把每局的每一次游戏操作、模型输入输出、Token 缓存统计与材料读取写入 `runs/<run-directory>/archive.sqlite`（外部驱动仅写诊断日志）。确认通关或死亡后，如果压缩能节省空间且还原校验通过，归档会自动保存为 `archive.sqlite.zst`。下面的命令能离线读取两种文件，无需启动游戏或联网。
 
 ```sh
 uv run sts2 journal --archive runs/<run-directory>/archive.sqlite

@@ -86,6 +86,7 @@ class RunSession:
             raise ValueError(
                 f"Unsupported run context policy for this core: {manifest.run_context_policy}."
             )
+        self.ended: RunEnded | None = None
         self.notes = Notes(manifest.initial_notes)
         self.deck_stats = DeckStatistics()
         self.recovery = ToolRecoveryBudget(on_exhausted=self._recovery_exhausted)
@@ -181,7 +182,8 @@ class RunSession:
         if self._flow is None:
             raise RuntimeError("Enter the run session before running its flow.")
         try:
-            return await self._flow.run()
+            self.ended = await self._flow.run()
+            return self.ended
         finally:
             if self._diagnostics is not None and self._mechanism_tracker is not None:
                 summary = self._mechanism_tracker.summary()

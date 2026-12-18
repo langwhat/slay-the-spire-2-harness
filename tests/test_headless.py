@@ -368,6 +368,8 @@ def test_headless_owns_two_concurrent_children_and_runs_one_session_each(
             for name in ("manager", "audio_proxy", "music_proxy")
         )
         assert status["lifecycle"] == "terminal"
+        assert Path(status["archive_path"]) == archive.with_suffix(".sqlite.zst")
+        assert not archive.exists()
         assert not Path(status["user_data_alias"]).exists()
         assert (archive.parent / "engine/audio/overlay.pck").read_bytes() == b"audio"
         import os

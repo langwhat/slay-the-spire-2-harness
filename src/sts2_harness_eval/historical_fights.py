@@ -4,7 +4,6 @@ import argparse
 import json
 import sqlite3
 import sys
-import zlib
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -18,6 +17,7 @@ from pydantic import MISSING, BaseModel, ConfigDict, Field, JsonValue, TypeAdapt
 from sts2_harness.client import models as native
 from sts2_harness.fights import Fight, FightHistory
 from sts2_harness.game import OperationKind
+from sts2_harness.recording_storage import ArchiveError, read_blob, readable_archive
 from sts2_harness_eval.decision_cases import DecisionCase, TaskEvent
 from sts2_harness_eval.stable_suite import InferredValue, infer_old_run_player
 
@@ -134,16 +134,6 @@ def _decode[T: BaseModel](model: type[T], data: bytes, reason: str) -> T:
         raise HistoricalEnrichmentError(reason) from None
 
 
-def _blob(connection: sqlite3.Connection, digest: str) -> bytes:
-    row = connection.execute("SELECT content FROM blobs WHERE digest = ?", (digest,)).fetchone()
-    if row is None:
-        raise HistoricalEnrichmentError("A recorded native blob is missing.")
-    data = zlib.decompress(row[0])
-    if _sha(data) != digest:
-        raise HistoricalEnrichmentError("A recorded native blob has an invalid digest.")
-    return data
-
-
 def _old_observation(
     value: JsonValue, inferred: list[InferredValue], path: str
 ) -> native.Observation:
@@ -182,7 +172,7 @@ def _archive_segments(
     if row is None or row[0] != proof.anchor_cursor:
         raise HistoricalEnrichmentError("The replayed model anchor does not match the archive.")
     reason = "The replayed semantic digest does not match the archive."
-    model_input = _decode(_ArchivedInput, _blob(connection, row[1]), reason)
+    model_input = _decode(_ArchivedInput, read_blob(connection, row[1]), reason)
     if model_input.semantic_digest != proof.anchor_semantic_digest:
         raise HistoricalEnrichmentError(reason)
     attempts = connection.execute(
@@ -190,7 +180,7 @@ def _archive_segments(
     ).fetchall()
     reason = "The replayed request digests do not match the archive."
     protocols = tuple(
-        _decode(_ArchivedAttempt, _blob(connection, item[0]), reason).protocol_encoding_digest
+        _decode(_ArchivedAttempt, read_blob(connection, item[0]), reason).protocol_encoding_digest
         for item in attempts
     )
     if not protocols or protocols != proof.anchor_protocol_digests:
@@ -217,7 +207,7 @@ def _archive_segments(
         if OperationKind(kind) in (OperationKind.SETTLE, OperationKind.PRESENT):
             pending_change = True
         for digest in recorded.observations:
-            raw = _OBJECT.validate_json(_blob(connection, digest))
+            raw = _OBJECT.validate_json(read_blob(connection, digest))
             observation = _old_observation(
                 raw, inferred, f"records[{sequence}].observations[{digest}]"
             )
@@ -305,7 +295,10 @@ def enrich_historical_case(
         raise HistoricalEnrichmentError(
             "An active archive WAL cannot be verified by its file digest."
         )
-    with closing(sqlite3.connect(f"{archive.resolve().as_uri()}?mode=ro", uri=True)) as connection:
+    with (
+        readable_archive(archive) as database,
+        closing(sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)) as connection,
+    ):
         segments, inferred = _archive_segments(connection, case, proof)
     if wal.exists() and wal.stat().st_size:
         raise HistoricalEnrichmentError(
@@ -441,7 +434,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.source_replay_sha256,
             args.output,
         )
-    except (OSError, ValueError, sqlite3.Error, zlib.error) as error:
+    except (OSError, ValueError, sqlite3.Error, ArchiveError) as error:
         detail = str(error).partition("\n")[0]
         print(f"Historical enrichment error: {type(error).__name__}: {detail}", file=sys.stderr)
         return 2

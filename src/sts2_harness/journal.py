@@ -6,7 +6,6 @@ import json
 import os
 import sqlite3
 import subprocess
-import zlib
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass
@@ -85,7 +84,6 @@ from sts2_harness.journal_models import (
     BlobCollector,
     BlobDecoding,
     BlobEncoding,
-    BlobKind,
     ConfigurationSnapshot,
     DeckContextPolicy,
     HandoffRecord,
@@ -114,10 +112,18 @@ from sts2_harness.journal_models import (
 )
 from sts2_harness.llm.messages import FailureKind
 from sts2_harness.note_values import InitialNotes
+from sts2_harness.recording_storage import ArchiveError as ArchiveError
+from sts2_harness.recording_storage import (
+    BlobWriter,
+    archive_path,
+    archive_sha256,
+    read_blob,
+    readable_archive,
+)
 from sts2_harness.results import HandoffCompletion, Reason
 
 _WRITE_TIMEOUT_SECONDS = 0.1
-CURRENT_ARCHIVE_SCHEMA: Literal[22] = 22
+CURRENT_ARCHIVE_SCHEMA: Literal[23] = 23
 
 
 class CoreIdentity(TypedDict):
@@ -220,7 +226,7 @@ class SessionMaterials(native.WireModel):
 
 
 class Manifest(native.WireModel):
-    schema_version: Literal[21, 22] = CURRENT_ARCHIVE_SCHEMA
+    schema_version: Literal[21, 22, 23] = CURRENT_ARCHIVE_SCHEMA
     scope: Literal["game_model_material_control"] = "game_model_material_control"
     exact_replay_supported: Literal[False] = False
     model_requests_supported: Literal[True] = True
@@ -250,7 +256,7 @@ class Manifest(native.WireModel):
     @model_validator(mode="after")
     def archive_conditions(self) -> Self:
         if self.schema_version == 21 and self.core_revision is not None:
-            raise ValueError("Core revisions require archive schema 22.")
+            raise ValueError("Core revisions require archive schema 22 or later.")
         if not isinstance(self.variant, SceneVariant):
             return self
         initial = self.variant.initial
@@ -379,10 +385,6 @@ class RecordedViewerReason(ViewerReason):
     cursor: int
 
 
-class ArchiveError(Exception):
-    """An invalid configuration, unsupported archive, or corrupt recorded evidence."""
-
-
 _REQUEST = TypeAdapter(GameRequest)
 _OUTCOME = TypeAdapter(GameSuccess | GameFailure)
 _NATIVE = TypeAdapter(NativeReply)
@@ -437,6 +439,8 @@ class Journal:
         self, path: Path, manifest: Manifest, *, diagnostics: Diagnostics | None = None
     ) -> None:
         self.path = path
+        self._database = path
+        self._writer = BlobWriter()
         self.manifest = manifest
         self._resources = ExitStack()
         self.diagnostics = diagnostics or Diagnostics.console(manifest.recording_id)
@@ -459,17 +463,7 @@ class Journal:
         self._storage_error: GapCause | None = None
         self._parent: Journal | None = None
 
-    @staticmethod
-    def archive_sha256(path: Path) -> str:
-        """Hash a standalone sealed archive without binding transient WAL pages."""
-        try:
-            with path.open("rb") as source:
-                if source.read(20)[18:20] != b"\x01\x01":
-                    raise ArchiveError("A sealed standalone recording archive is required.")
-                source.seek(0)
-                return hashlib.file_digest(source, "sha256").hexdigest()
-        except OSError:
-            raise ArchiveError("Cannot read the sealed recording archive.") from None
+    archive_sha256 = staticmethod(archive_sha256)
 
     @classmethod
     def create(
@@ -477,7 +471,9 @@ class Journal:
     ) -> "Journal":
         if not manifest.recording_id or not manifest.core_version:
             raise ArchiveError("Recording identity and core version are required.")
-        if path.exists() or path.is_symlink():
+        if path.suffix == ".zst":
+            raise ArchiveError("A writable recording requires an unpacked path.")
+        if archive_path(path).exists() or path.is_symlink():
             raise ArchiveError("A recording archive already exists at that path.")
         if path.parent.exists() and not path.parent.is_dir():
             raise ArchiveError("The recording parent must be a directory.")
@@ -614,7 +610,10 @@ class Journal:
     def read_manifest(cls, path: Path) -> Manifest:
         """Read local metadata without following parents or expanding evidence bodies."""
         try:
-            with closing(cls._read_connection(path)) as connection:
+            with (
+                readable_archive(path) as database,
+                closing(cls._read_connection(database)) as connection,
+            ):
                 rows = connection.execute("SELECT value FROM manifest").fetchall()
                 if len(rows) != 1 or not isinstance(rows[0][0], str):
                     raise ArchiveError("The recording manifest is missing or ambiguous.")
@@ -632,7 +631,19 @@ class Journal:
     @classmethod
     def open(cls, path: Path) -> "Journal":
         try:
-            with closing(cls._read_connection(path)) as connection:
+            with ExitStack() as resources:
+                path = archive_path(path)
+                database = resources.enter_context(readable_archive(path))
+                journal = cls._open_database(path, database)
+                journal._resources.enter_context(resources.pop_all())
+                return journal
+        except OSError:
+            raise ArchiveError("Cannot unpack the recording archive.") from None
+
+    @classmethod
+    def _open_database(cls, path: Path, database: Path) -> "Journal":
+        try:
+            with closing(cls._read_connection(database)) as connection:
                 row = connection.execute("SELECT value FROM manifest").fetchone()
                 if row is None or not isinstance(row[0], str):
                     raise ArchiveError("The recording manifest is missing.")
@@ -652,6 +663,7 @@ class Journal:
                 "Cannot read the recording archive or its schema is unsupported."
             ) from None
         journal = cls(path, manifest)
+        journal._database = database
         try:
             journal._inherit_parent()
         except ArchiveError:
@@ -677,38 +689,24 @@ class Journal:
     def _read_connection(path: Path) -> sqlite3.Connection:
         return sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
 
+    def _reader(self) -> sqlite3.Connection:
+        try:
+            return self._read_connection(self._database)
+        except sqlite3.OperationalError:
+            # A live inspector can outlast the writer's transition to a packed archive.
+            path = archive_path(self.path)
+            if not self._read_only or path == self.path:
+                raise
+            self._database = self._resources.enter_context(readable_archive(path))
+            self.path = path
+            return self._read_connection(self._database)
+
     def _blob(self, connection: sqlite3.Connection, value: native.WireModel) -> str:
         collector = BlobCollector()
         content = value.model_dump_json(context=BlobEncoding(collector.collect)).encode()
         for kind, block in collector.blocks.values():
-            self._content_blob(connection, block, kind)
-        return self._content_blob(connection, content)
-
-    @staticmethod
-    def _content_blob(
-        connection: sqlite3.Connection,
-        content: bytes,
-        kind: BlobKind = BlobKind.VALUE,
-    ) -> str:
-        digest = hashlib.sha256(content).hexdigest()
-        connection.execute(
-            "INSERT OR IGNORE INTO blobs VALUES (?,?,?)",
-            (digest, zlib.compress(content), kind.value),
-        )
-        return digest
-
-    @staticmethod
-    def _read_blob(connection: sqlite3.Connection, digest: str) -> bytes:
-        row = connection.execute("SELECT content FROM blobs WHERE digest=?", (digest,)).fetchone()
-        if row is None or not isinstance(row[0], bytes):
-            raise ArchiveError("A recording content block is missing.")
-        try:
-            content = zlib.decompress(row[0])
-        except zlib.error:
-            raise ArchiveError("A recording content block is corrupt.") from None
-        if hashlib.sha256(content).hexdigest() != digest:
-            raise ArchiveError("A recording content block failed its integrity check.")
-        return content
+            self._writer.write(connection, block, kind)
+        return self._writer.write(connection, content)
 
     def _allocate(self) -> int:
         if self._read_only:
@@ -803,15 +801,15 @@ class Journal:
             )
 
     def variant_preparations(self) -> tuple[RecordedVariantPrefixPreparation, ...]:
-        if not self.path.exists():
+        if not archive_path(self.path).exists():
             return ()
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 rows = connection.execute(
                     "SELECT timeline_index,source_model_sequence,value FROM variant_preparations "
                     "ORDER BY timeline_index"
                 ).fetchall()
-                decoding = BlobDecoding(lambda item: self._read_blob(connection, item))
+                decoding = BlobDecoding(lambda item: read_blob(connection, item))
                 result: list[RecordedVariantPrefixPreparation] = []
                 for index, (timeline_index, sequence, raw) in enumerate(rows, 1):
                     value = VariantPrefixPreparation.model_validate_json(raw)
@@ -841,21 +839,21 @@ class Journal:
                     ):
                         raise ArchiveError("Variant preparation order is inconsistent.")
                     configuration = ConfigurationSnapshot.model_validate_json(
-                        self._read_blob(connection, value.configuration_ref)
+                        read_blob(connection, value.configuration_ref)
                     )
                     before = PreparationInput.model_validate_json(
-                        self._read_blob(connection, value.input_before_ref), context=decoding
+                        read_blob(connection, value.input_before_ref), context=decoding
                     )
                     after = (
                         PreparationInput.model_validate_json(
-                            self._read_blob(connection, value.input_after_ref), context=decoding
+                            read_blob(connection, value.input_after_ref), context=decoding
                         )
                         if value.input_after_ref is not None
                         else None
                     )
                     baseline = (
                         PreparationBaseline.model_validate_json(
-                            self._read_blob(connection, value.baseline_ref), context=decoding
+                            read_blob(connection, value.baseline_ref), context=decoding
                         )
                         if value.baseline_ref is not None
                         else None
@@ -919,9 +917,9 @@ class Journal:
         with self._storage() as connection:
             if connection is not None:
                 for kind, block in collector.blocks.values():
-                    self._content_blob(connection, block, kind)
+                    self._writer.write(connection, block, kind)
                 suffix = tuple(
-                    self._content_blob(connection, content) for content in encoded[prefix:]
+                    self._writer.write(connection, content) for content in encoded[prefix:]
                 )
                 preparation_ref = None
                 if preparation is not None:
@@ -1034,15 +1032,13 @@ class Journal:
 
     def card_choices(self) -> tuple[CardChoiceCompletion, ...]:
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 rows = connection.execute(
                     "SELECT stream,call_id,value FROM card_choices ORDER BY rowid"
                 ).fetchall()
                 result: list[CardChoiceCompletion] = []
                 for stream, call_id, raw in rows:
-                    value = CardChoiceCompletion.model_validate_json(
-                        self._read_blob(connection, raw)
-                    )
+                    value = CardChoiceCompletion.model_validate_json(read_blob(connection, raw))
                     if (value.stream, self._card_choice_key(value)) != (stream, call_id):
                         raise ArchiveError("The card choice evidence identity is inconsistent.")
                     result.append(value)
@@ -1062,7 +1058,7 @@ class Journal:
 
     def viewer_reasons(self) -> tuple[RecordedViewerReason, ...]:
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 exists = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='viewer_reasons'"
                 ).fetchone()
@@ -1117,7 +1113,7 @@ class Journal:
                 ).fetchone()
                 if row is None:
                     raise ArchiveError("The capacity recovery decision is missing.")
-                record = RecoveryRecord.model_validate_json(self._read_blob(connection, row[0]))
+                record = RecoveryRecord.model_validate_json(read_blob(connection, row[0]))
                 if (
                     record.rejected != rejected
                     or record.decision is not RecoveryDecision.RETRY
@@ -1219,7 +1215,7 @@ class Journal:
             )
             start = max(start, prefix.before_sequence)
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 has_handoffs = (
                     connection.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' "
@@ -1235,7 +1231,7 @@ class Journal:
                 ).fetchall()
                 result: list[ModelRecord] = []
                 for sequence, cursor, role, stream, position, digest, delivered, failure in rows:
-                    delta = InputDelta.model_validate_json(self._read_blob(connection, digest))
+                    delta = InputDelta.model_validate_json(read_blob(connection, digest))
                     chain = [delta]
                     seen = {sequence}
                     while chain[-1].base_sequence is not None:
@@ -1248,20 +1244,18 @@ class Journal:
                         ).fetchone()
                         if row is None:
                             raise ArchiveError("A model input prefix base is missing.")
-                        chain.append(
-                            InputDelta.model_validate_json(self._read_blob(connection, row[0]))
-                        )
+                        chain.append(InputDelta.model_validate_json(read_blob(connection, row[0])))
                     messages: tuple[str, ...] = ()
                     for part in reversed(chain):
                         if part.prefix_length > len(messages):
                             raise ArchiveError("A model input prefix exceeds its durable base.")
                         messages = messages[: part.prefix_length] + part.suffix
-                    content = tuple(self._read_blob(connection, item) for item in messages)
+                    content = tuple(read_blob(connection, item) for item in messages)
                     semantic_digest = hashlib.sha256(b"[" + b",".join(content) + b"]").hexdigest()
                     if semantic_digest != delta.semantic_digest:
                         raise ArchiveError("A model input failed its semantic integrity check.")
                     configuration = ConfigurationSnapshot.model_validate_json(
-                        self._read_blob(connection, delta.configuration)
+                        read_blob(connection, delta.configuration)
                     )
                     if (
                         "capacity_policy" not in configuration.model_fields_set
@@ -1281,10 +1275,8 @@ class Journal:
                     ).fetchall()
                     attempts = tuple(
                         ModelAttempt.model_validate_json(
-                            self._read_blob(connection, row[1]),
-                            context=BlobDecoding(
-                                lambda digest: self._read_blob(connection, digest)
-                            ),
+                            read_blob(connection, row[1]),
+                            context=BlobDecoding(lambda digest: read_blob(connection, digest)),
                         )
                         for row in attempt_rows
                     )
@@ -1296,7 +1288,7 @@ class Journal:
                     ):
                         raise ArchiveError("Model attempt indices are not contiguous.")
                     input_digest = hashlib.sha256(
-                        b"[" + b",".join(content) + b"]" + self._read_blob(connection, delta.tools)
+                        b"[" + b",".join(content) + b"]" + read_blob(connection, delta.tools)
                     ).hexdigest()
                     if any(
                         attempt.input_digest is not None and attempt.input_digest != input_digest
@@ -1304,16 +1296,14 @@ class Journal:
                     ):
                         raise ArchiveError("A model attempt input failed its integrity check.")
                     tools = ToolSet.model_validate_json(
-                        self._read_blob(connection, delta.tools),
-                        context=BlobDecoding(lambda digest: self._read_blob(connection, digest)),
+                        read_blob(connection, delta.tools),
+                        context=BlobDecoding(lambda digest: read_blob(connection, digest)),
                     )
                     preparation = self._read_preparation(connection, delta.preparation, tools)
                     decoded_input = tuple(
                         MESSAGE.validate_json(
                             item,
-                            context=BlobDecoding(
-                                lambda digest: self._read_blob(connection, digest)
-                            ),
+                            context=BlobDecoding(lambda digest: read_blob(connection, digest)),
                         )
                         for item in content
                     )
@@ -1323,14 +1313,12 @@ class Journal:
                     recovery = None
                     if recovery_row is not None:
                         recovery_refs = RecoveryRecord.model_validate_json(
-                            self._read_blob(connection, recovery_row[0])
+                            read_blob(connection, recovery_row[0])
                         )
                         candidate = (
                             PreparationInput.model_validate_json(
-                                self._read_blob(connection, recovery_refs.candidate_input_ref),
-                                context=BlobDecoding(
-                                    lambda digest: self._read_blob(connection, digest)
-                                ),
+                                read_blob(connection, recovery_refs.candidate_input_ref),
+                                context=BlobDecoding(lambda digest: read_blob(connection, digest)),
                             )
                             if recovery_refs.candidate_input_ref is not None
                             else None
@@ -1388,7 +1376,7 @@ class Journal:
                     handoff = legacy_handoff
                     if handoff_row is not None:
                         handoff_record = HandoffRecord.model_validate_json(
-                            self._read_blob(connection, handoff_row[0])
+                            read_blob(connection, handoff_row[0])
                         )
                         ref = handoff_record.attempt
                         if (
@@ -1438,14 +1426,14 @@ class Journal:
     ) -> RecordedPreparation | None:
         if digest is None:
             return None
-        refs = PreparationReferences.model_validate_json(self._read_blob(connection, digest))
-        decoding = BlobDecoding(lambda item: self._read_blob(connection, item))
+        refs = PreparationReferences.model_validate_json(read_blob(connection, digest))
+        decoding = BlobDecoding(lambda item: read_blob(connection, item))
         before = PreparationInput.model_validate_json(
-            self._read_blob(connection, refs.input_before_ref), context=decoding
+            read_blob(connection, refs.input_before_ref), context=decoding
         )
         after = (
             PreparationInput.model_validate_json(
-                self._read_blob(connection, refs.input_after_ref), context=decoding
+                read_blob(connection, refs.input_after_ref), context=decoding
             )
             if refs.input_after_ref is not None
             else None
@@ -1454,7 +1442,7 @@ class Journal:
             raise ArchiveError("A preparation tool set differs from its model request.")
         baseline = (
             PreparationBaseline.model_validate_json(
-                self._read_blob(connection, refs.baseline_ref), context=decoding
+                read_blob(connection, refs.baseline_ref), context=decoding
             ).message
             if refs.baseline_ref is not None
             else None
@@ -1498,19 +1486,15 @@ class Journal:
             )
             start = max(start, prefix.before_sequence)
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 return inherited + tuple(
                     MaterialRecord(
                         sequence=sequence,
                         confirmed_operation_cursor=cursor,
-                        request=MATERIAL_REQUEST.validate_json(
-                            self._read_blob(connection, request)
-                        ),
+                        request=MATERIAL_REQUEST.validate_json(read_blob(connection, request)),
                         reply=MATERIAL_REPLY.validate_json(
-                            self._read_blob(connection, reply),
-                            context=BlobDecoding(
-                                lambda digest: self._read_blob(connection, digest)
-                            ),
+                            read_blob(connection, reply),
+                            context=BlobDecoding(lambda digest: read_blob(connection, digest)),
                         )
                         if reply is not None
                         else None,
@@ -1870,8 +1854,13 @@ class Journal:
             yield None
             return
         try:
-            with closing(connection), connection:
-                yield connection
+            try:
+                with closing(connection), connection:
+                    yield connection
+            except BaseException:
+                # A rolled-back block must never be used as a dictionary.
+                self._writer = BlobWriter()
+                raise
         except (sqlite3.ProgrammingError, sqlite3.IntegrityError):
             raise
         except (OSError, sqlite3.DatabaseError) as error:
@@ -1888,7 +1877,7 @@ class Journal:
     @property
     def gaps(self) -> tuple[Gap, ...]:
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 rows = connection.execute(
                     "SELECT first_sequence,last_sequence,cause FROM gaps ORDER BY first_sequence"
                 ).fetchall()
@@ -1932,7 +1921,7 @@ class Journal:
         """Return records in sequence order; ``attempts=False`` leaves attempt evidence empty."""
         prefix = self.manifest.parent
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 rows = connection.execute(
                     "SELECT sequence,cursor,operation_id,request,reply FROM records "
                     "WHERE sequence>=? "
@@ -1954,7 +1943,7 @@ class Journal:
                             index=index,
                             encoding_digest=digest,
                             endpoint=Endpoint(endpoint),
-                            reply=_NATIVE.validate_json(self._read_blob(connection, digest)),
+                            reply=_NATIVE.validate_json(read_blob(connection, digest)),
                         )
                         for index, endpoint, digest in connection.execute(
                             "SELECT attempt,endpoint,digest FROM attempts "
@@ -1967,12 +1956,10 @@ class Journal:
                     if stored_json is not None:
                         stored = StoredReply.model_validate_json(stored_json)
                         reply = RecordedResult(
-                            outcome=_OUTCOME.validate_json(
-                                self._read_blob(connection, stored.outcome)
-                            ),
+                            outcome=_OUTCOME.validate_json(read_blob(connection, stored.outcome)),
                             observations=tuple(
                                 native.Observation.model_validate_json(
-                                    self._read_blob(connection, digest)
+                                    read_blob(connection, digest)
                                 )
                                 for digest in stored.observations
                             ),
@@ -1982,9 +1969,7 @@ class Journal:
                             sequence=sequence,
                             confirmed_operation_cursor=cursor,
                             operation_id=operation_id,
-                            request=_REQUEST.validate_json(
-                                self._read_blob(connection, request_digest)
-                            ),
+                            request=_REQUEST.validate_json(read_blob(connection, request_digest)),
                             reply=reply,
                             attempts=evidence,
                         )
@@ -2100,7 +2085,7 @@ class Journal:
     ) -> tuple["Summary", ...]:
         prefix = self.manifest.parent
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 self._check_summaries(connection)
                 rows = connection.execute(
                     "SELECT value FROM summaries "
@@ -2211,7 +2196,7 @@ class Journal:
     @property
     def storage(self) -> "StorageSummary":
         try:
-            with closing(self._read_connection(self.path)) as connection:
+            with closing(self._reader()) as connection:
                 row = connection.execute(
                     "SELECT COUNT(*),COALESCE(SUM(LENGTH(content)),0), "
                     "COALESCE(SUM(kind='material'),0), COALESCE(SUM(kind='document'),0), "

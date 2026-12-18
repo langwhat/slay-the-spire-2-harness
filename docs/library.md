@@ -92,9 +92,15 @@ These classes live in `sts2_harness.game`, `sts2_harness.execution`, and `sts2_h
 - The first input in a stream is stored in full; later inputs store a common prefix plus the new suffix. Materials, documents, and native outputs share compressed content blocks.
 - A recording gap never becomes the base of a later input, and editing source files never changes history.
 
+**Block compression.** Schema 23 groups large JSON blocks by their first field. A group of up to 16 distinct blocks shares its first block as a Zstandard dictionary when this saves space. That first block is always independently readable. Each lookup needs at most one additional block. Digests identify the original content.
+
 **Storage failures.** Previously written records remain available. A recording gap marks the affected sequence range and is the authoritative record of what is missing. The journal does not backfill failed writes. When storage recovers, the journal persists the gap and resumes recording. Gameplay continues without resending game actions because of a recording failure. `journal.availability` tells an unsaved initial manifest apart from a usable archive. Existing archives and invalid paths are rejected rather than overwritten.
 
 **Sealing.** If sealing fails, the archive and its WAL are left in place with a diagnostic. Keep both files; there is no command to seal them later. Evaluation refuses unsealed archives.
+
+**Completed live runs.** After a confirmed victory or defeat, the built-in driver packs the sealed database into `archive.sqlite.zst`. It removes the original only after the packed file is smaller and its restored SQLite bytes match the original SHA-256. Unconfirmed endings, interruptions and failed compression leave the database in place. Packaging does not change the archive digest used by evaluation.
+
+`Journal.open`, the CLI, offline replay and `scripts/inspect_run.py` read packed files directly. When the original path is absent, readers also look for its `.zst` sibling. Each packed reader holds a private temporary SQLite file until closed. Allow space for the expanded database and use the actual file path for retention and pruning.
 
 While a Journal is recording, inspect the archive only through `sts2 journal` or a read-only SQLite connection, and close it before recording ends.
 

@@ -128,7 +128,7 @@ See [docs/running.md](docs/running.md) for startup, live user input, external to
 
 ## Recordings, retrospectives, and offline evaluation
 
-With built-in driving, every run writes its game operations, model exchanges, token/cache usage, and material reads to `runs/<run-directory>/archive.sqlite` (external driving writes diagnostics only). Inspect any archive offline with no game or network:
+With built-in driving, every run writes its game operations, model exchanges, token/cache usage, and material reads to `runs/<run-directory>/archive.sqlite` (external driving writes diagnostics only). Completed victories and defeats are automatically compressed to `archive.sqlite.zst` when this saves space. The same offline command reads either file without a game or network connection.
 
 ```sh
 uv run sts2 journal --archive runs/<run-directory>/archive.sqlite

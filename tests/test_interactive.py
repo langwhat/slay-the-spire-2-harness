@@ -23,6 +23,7 @@ from sts2_harness.live_session import live_session
 from sts2_harness.llm.client import Llm
 from sts2_harness.note_values import NotesState, NotesView
 from sts2_harness.session import RunSession
+from sts2_harness_eval import ModelAnchor, Reached, reach
 
 
 def ready_run() -> native.Observation:
@@ -192,23 +193,32 @@ def test_resident_process_waits_for_start_and_isolates_new_runs(
     assert [manifest.run_id for manifest in manifests] == ["run", "next-run"]
     assert sessions[0].notes is not sessions[1].notes
     assert sessions[0].recovery is not sessions[1].recovery
-    archives = sorted((tmp_path / "resident").glob("*/archive.sqlite"))
+    archives = sorted((tmp_path / "resident").glob("*/archive.sqlite.zst"))
     assert len(archives) == 2
     revisions = {manifest.recording_id: manifest.core_revision for manifest in manifests}
+
+    async def replay(path: Path, anchor: ModelAnchor) -> None:
+        async with reach(path, anchor) as result:
+            assert isinstance(result, Reached) and result.anchor == anchor
+
     for path in archives:
         archive = Journal.open(path)
         assert archive.manifest.initial_notes == ""
-        assert archive.manifest.schema_version == 22
+        assert archive.manifest.schema_version == 23
         assert archive.manifest.core_version == version("sts2-harness")
         assert archive.manifest.core_revision == revisions[archive.manifest.recording_id]
         assert archive.manifest.minimal is minimal
         assert archive.operations()[0].request.kind.value == "pause"
         assert archive.gaps == ()
+        target = archive.requests()[-1]
+        anchor = ModelAnchor(archive.manifest.recording_id, target.sequence)
         archive.close()
+        asyncio.run(replay(path, anchor))
     status = json.loads((tmp_path / "resident" / "status.json").read_text())
     assert status["lifecycle"] == "stopped"
     assert status["control_endpoint"] == "http://mod/control"
     assert status["run_id"] == "next-run"
+    assert Path(status["archive_path"]) in archives
 
 
 def test_disconnect_keeps_session_and_shutdown_settles_an_admitted_unit(tmp_path: Path) -> None:
