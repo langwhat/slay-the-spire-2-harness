@@ -19,6 +19,7 @@ internal sealed class PreviewModifierCapture(CardModel card, Creature? target)
     private int _damageCalls;
     private int _poisonCalls;
     public string? DamageSource { get; private set; }
+    public (Creature Dealer, decimal Damage)? DamageInput { get; private set; }
     public string? PoisonSource { get; private set; }
 
     public static PreviewModifierCapture? Update(
@@ -43,11 +44,14 @@ internal sealed class PreviewModifierCapture(CardModel card, Creature? target)
 
     // A second hook of the same kind makes the originating variable ambiguous.
     [HarmonyPostfix, HarmonyPatch(typeof(Hook), nameof(Hook.ModifyDamage))]
-    private static void ObserveDamage(CardModel? cardSource, Creature? target, IEnumerable<AbstractModel> modifiers)
+    private static void ObserveDamage(CardModel? cardSource, Creature? target, Creature? dealer, decimal damage,
+        IEnumerable<AbstractModel> modifiers)
     {
         if (_active is not { } scope || !scope.Matches(cardSource, target))
             return;
-        scope.DamageSource = ++scope._damageCalls == 1 && modifiers is List<AbstractModel> list
+        var unique = ++scope._damageCalls == 1;
+        scope.DamageInput = unique && dealer is not null ? (dealer, damage) : null;
+        scope.DamageSource = unique && modifiers is List<AbstractModel> list
             ? list.Find(model => model is AimPower)?.Id.ToString()
             : null;
     }

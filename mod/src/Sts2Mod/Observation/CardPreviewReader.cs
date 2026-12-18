@@ -119,7 +119,10 @@ internal static class CardPreviewReader
         if (enchantment is not null && (enchantment.GetType().Assembly != typeof(EnchantmentModel).Assembly
             || enchantment.Status != EnchantmentStatus.Normal))
             enchantment = null;
-        if ((enchantment is null && capture?.DamageSource is null && capture?.PoisonSource is null)
+        var hp = capture?.DamageInput is { } input
+            ? DamageHpReader.Read(preview, input.Dealer, input.Damage)
+            : null;
+        if ((enchantment is null && capture?.DamageSource is null && capture?.PoisonSource is null && hp is null)
             || card.IsEnchantmentPreview || card.GetType().Assembly != typeof(CardModel).Assembly
             || MechanismCompatibility.FindExternalHarmonyPatchOwners(PreviewMethods).Count != 0)
             return default;
@@ -155,11 +158,12 @@ internal static class CardPreviewReader
             && Visible(damageVar, DamageMethods);
         enchantedDamage &= visibleDamage;
         var damage = visibleDamage ? capture?.DamageSource : null;
+        var hpSource = hp is { } scaled && Visible(scaled.Variable, DamageMethods) ? scaled.Source : null;
         var poison = capture?.PoisonSource is not null && preview.TryGetValue(nameof(PoisonPower), out var power)
             && power.GetType() == typeof(PowerVar<PoisonPower>) && Visible(power, PoisonMethods)
             ? capture.PoisonSource : null;
         return (extra || enchantedDamage ? new EnchantmentPreview(extra, enchantedDamage) : null,
-            damage is null && poison is null ? null : new GlobalPreview(damage, poison));
+            damage is null && poison is null && hpSource is null ? null : new GlobalPreview(damage, poison, hpSource));
     }
 
     private static bool HasUniqueExtraText(string text)

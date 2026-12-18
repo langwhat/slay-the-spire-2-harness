@@ -182,6 +182,9 @@ def _preview_includes(card: native.CardEntry) -> dict[str, JsonValue]:
     if effects is not MISSING:
         if effects.damage is not MISSING:
             damage.append(effects.damage)
+        if effects.damage_hp is not MISSING:
+            hp = effects.damage_hp
+            damage.append({"id": hp.definition_id, hp.stat.value: hp.value})
         if effects.poison_power is not MISSING:
             includes["PoisonPower"] = [effects.poison_power]
     if damage:

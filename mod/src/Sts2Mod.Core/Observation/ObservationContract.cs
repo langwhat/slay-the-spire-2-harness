@@ -491,9 +491,18 @@ public sealed record TargetTextPreview(string Target, string Text);
 
 public sealed record EnchantmentPreview(bool ExtraCardText, bool Damage);
 
+public enum DamageHpStat
+{
+    CurrentHp,
+    MaxHp,
+}
+
+public sealed record DamageHpSource(string DefinitionId, DamageHpStat Stat, int Value);
+
 public sealed record GlobalPreview(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Damage,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PoisonPower);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PoisonPower,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DamageHpSource? DamageHp = null);
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(CardEntry), "card")]

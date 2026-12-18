@@ -620,9 +620,21 @@ class Modifier(WireModel):
     status: Nonempty | MISSING = MISSING
 
 
+class DamageHpStat(StrEnum):
+    CURRENT_HP = "current_hp"
+    MAX_HP = "max_hp"
+
+
+class DamageHpSource(WireModel):
+    definition_id: Nonempty
+    stat: DamageHpStat
+    value: Annotated[int, Field(gt=0)]
+
+
 class GlobalPreview(WireModel):
     damage: Nonempty | MISSING = MISSING
     poison_power: Nonempty | MISSING = MISSING
+    damage_hp: DamageHpSource | MISSING = MISSING
 
 
 class EnchantmentPreview(WireModel):

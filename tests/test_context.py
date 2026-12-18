@@ -145,6 +145,33 @@ def test_enchantment_sources_follow_hand_instances_through_deltas_and_compaction
     assert hand[1]["preview_includes"] == {"PoisonPower": ["RELIC.SNECKO_SKULL"]}
 
 
+def test_hp_damage_inputs_follow_live_hand_values_without_changing_definitions() -> None:
+    raw = json.loads(COMBAT)
+    context = Context(DecisionOwner.COMBAT)
+    for ref, stat in (("c1", "current_hp"), ("c2", "max_hp")):
+        raw["objects"][ref]["global_preview"] = {
+            "damage_hp": {"definition_id": "MONSTER.OSTY", "stat": stat, "value": 6}
+        }
+    context.append_task(CombatActInput(), Observation.model_validate_json(json.dumps(raw)))
+    first = json.loads(context.model_input()[-1].text)["observation"]
+    maximum, current = first["hand"]
+    assert maximum["preview_includes"] == {"Damage": [{"id": "MONSTER.OSTY", "max_hp": 6}]}
+    assert current["preview_includes"] == {"Damage": [{"id": "MONSTER.OSTY", "current_hp": 6}]}
+    assert "preview_includes" not in json.dumps(first["defs"])
+
+    raw["objects"]["c1"]["global_preview"]["damage_hp"]["value"] = 1
+    context.append_tool_result(
+        ToolCall("inspect", "combat_inspect", "{}"),
+        QueryToolResult(ReadCompleted(), Observation.model_validate_json(json.dumps(raw))),
+    )
+    update = json.loads(context.model_input()[-1].text)["observation"]
+    assert update["hand"][0] == maximum
+    assert update["hand"][1]["preview_includes"] == {
+        "Damage": [{"id": "MONSTER.OSTY", "current_hp": 1}]
+    }
+    assert "defs" not in update
+
+
 def test_pile_membership_aggregates_with_sorted_refs_and_no_pile_order() -> None:
     observation = Observation.model_validate_json(COMBAT)
     state = observation.state

@@ -36,6 +36,7 @@ using MegaCrit.Sts2.Core.Timeline;
 using MegaCrit.Sts2.Core.Timeline.Epochs;
 using MegaCrit.Sts2.Core.Unlocks;
 using Sts2Mod.Core.Observation;
+using Sts2Mod.Core.Transport;
 using Sts2Mod.Observation;
 using Xunit;
 
@@ -331,6 +332,12 @@ public sealed class TrackAFixesTests
             _enchantments = _tables["enchantments"];
             _tables["cards"] = new LocTable("cards", new Dictionary<string, string>
             {
+                ["UNLEASH.title"] = "UNLEASH",
+                ["UNLEASH.description"] = "Deal {CalculatedDamage:diff()} damage.",
+                ["PROTECTOR.title"] = "PROTECTOR",
+                ["PROTECTOR.description"] = "Deal {CalculatedDamage:diff()} damage.",
+                ["SQUEEZE.title"] = "SQUEEZE",
+                ["SQUEEZE.description"] = "Deal {CalculatedDamage:diff()} damage.",
                 ["TWIN_SHOT.title"] = "Twin Shot",
                 ["TWIN_SHOT.description"] = "Deal {Damage:diff()} damage twice.",
                 ["HAZE.title"] = "Haze",
@@ -482,6 +489,107 @@ public sealed class TrackAFixesTests
             harmony.Unpatch(method, HarmonyLib.HarmonyPatchType.Postfix, harmony.Id);
         }
         Assert.True(CardPreviewReader.ReadLiveCard(card, PileType.Hand).Entry.EnchantmentPreview?.Damage);
+    }
+
+    [Fact]
+    public void DamageHp_TracksTheNativeMultiplierAcrossHpChangesAndTargets()
+    {
+        using var localization = new PreviewLocalization();
+        var (run, player) = CreateOfflineRun();
+        var combat = CreateOfflineCombat(run, player, out var owner);
+        var enemy = AddOfflineEnemy(combat, ModelDb.Monster<BowlbugEgg>().ToMutable());
+        var osty = new Creature(ModelDb.Monster<Osty>().ToMutable(), owner.Side, null);
+        typeof(Creature).GetField("<CombatState>k__BackingField", Hidden)!.SetValue(osty, combat);
+        osty.SetMaxHpInternal(6);
+        osty.SetCurrentHpInternal(1);
+        player.PlayerCombatState!.AddPetInternal(osty);
+
+        CardModel HandCard(CardModel model)
+        {
+            var card = (CardModel)model.ToMutable();
+            typeof(CardModel).GetField("_owner", Hidden)!.SetValue(card, player);
+            player.PlayerCombatState.Hand.AddInternal(card);
+            return card;
+        }
+        var unleash = HandCard(ModelDb.Card<Unleash>());
+        var protector = HandCard(ModelDb.Card<Protector>());
+        var squeeze = HandCard(ModelDb.Card<Squeeze>());
+        var field = typeof(CombatManager).GetField("_turnState", Hidden)!;
+        var prior = field.GetValue(CombatManager.Instance);
+        var turn = Activator.CreateInstance(field.FieldType, Hidden, null, [combat], null)!;
+        var harmony = new HarmonyLib.Harmony("sts2-harness.sts2agent");
+        try
+        {
+            field.SetValue(CombatManager.Instance, turn);
+            field.FieldType.GetField("<IsInProgress>k__BackingField", Hidden)!.SetValue(turn, true);
+            var original = CardPreviewReader.ReadLiveCard(unleash, PileType.Hand);
+            harmony.CreateClassProcessor(typeof(PreviewModifierCapture)).Patch();
+            var hand = CardPreviewReader.ReadLiveCard(unleash, PileType.Hand);
+            Assert.Equal(original.Text, hand.Text);
+            Assert.Equal("Deal 7 damage.", SemanticText.Plain(hand.Text!, "eng"));
+            Assert.Equal(new DamageHpSource("MONSTER.OSTY", DamageHpStat.CurrentHp, 1), hand.Entry.GlobalPreview?.DamageHp);
+            Assert.Equal("\"current_hp\"", JsonContract.Serialize(hand.Entry.GlobalPreview!.DamageHp!.Stat));
+            var vulnerable = (PowerModel)ModelDb.Power<VulnerablePower>().ToMutable();
+            typeof(PowerModel).GetField("_owner", Hidden)!.SetValue(vulnerable, enemy);
+            typeof(PowerModel).GetField("_amount", Hidden)!.SetValue(vulnerable, 2);
+            ((List<PowerModel>)typeof(Creature).GetField("_powers", Hidden)!.GetValue(enemy)!).Add(vulnerable);
+            var target = CardPreviewReader.ReadLiveCard(unleash, PileType.Hand, target: enemy);
+            Assert.Equal("Deal 10 damage.", SemanticText.Plain(target.Text!, "eng"));
+            var combined = CardPreviewReader.WithTargetPreviews(hand, [(enemy, target)], _ => "e1", differential: false);
+            Assert.Equal(hand.Entry.GlobalPreview, combined.Entry.GlobalPreview);
+            Assert.Null(CardPreviewReader.ReadLiveCard(unleash, PileType.Draw).Entry.GlobalPreview);
+            Assert.Null(CardPreviewReader.ReadLiveCard(squeeze, PileType.Hand).Entry.GlobalPreview);
+            var max = CardPreviewReader.ReadLiveCard(protector, PileType.Hand);
+            Assert.Equal("Deal 16 damage.", SemanticText.Plain(max.Text!, "eng"));
+            Assert.Equal(new DamageHpSource("MONSTER.OSTY", DamageHpStat.MaxHp, 6), max.Entry.GlobalPreview?.DamageHp);
+            Assert.Equal("\"max_hp\"", JsonContract.Serialize(max.Entry.GlobalPreview!.DamageHp!.Stat));
+
+            osty.SetCurrentHpInternal(6);
+            var healed = CardPreviewReader.ReadLiveCard(unleash, PileType.Hand);
+            Assert.Equal("Deal 12 damage.", SemanticText.Plain(healed.Text!, "eng"));
+            Assert.Equal(new DamageHpSource("MONSTER.OSTY", DamageHpStat.CurrentHp, 6), healed.Entry.GlobalPreview?.DamageHp);
+            Assert.Equal(max.Entry.GlobalPreview, CardPreviewReader.ReadLiveCard(protector, PileType.Hand).Entry.GlobalPreview);
+            var mixed = CardPreviewReader.WithTargetPreviews(healed, [(enemy, target)], _ => "e1", differential: false);
+            Assert.Null(mixed.Entry.GlobalPreview);
+
+            unleash.UpgradeInternal();
+            Assert.Equal(healed.Entry.GlobalPreview, CardPreviewReader.ReadLiveCard(unleash, PileType.Hand).Entry.GlobalPreview);
+            var external = new HarmonyLib.Harmony("thirdparty.test.hp.preview");
+            MethodInfo[] methods =
+            [
+                typeof(CalculatedVar).GetMethod(nameof(CalculatedVar.Calculate))!,
+                typeof(CalculatedDamageVar).GetProperty(nameof(CalculatedDamageVar.IsFromOsty))!.GetMethod!,
+                typeof(DynamicVar).GetProperty(nameof(DynamicVar.BaseValue))!.GetMethod!,
+            ];
+            foreach (var method in methods)
+            {
+                try
+                {
+                    external.Patch(method, postfix: new HarmonyLib.HarmonyMethod(typeof(TrackAFixesTests), nameof(CountFormatting)));
+                    // The blocked hand render runs the same native preview with source capture disabled.
+                    _formatCalls = 0;
+                    CardPreviewReader.ReadLiveCard(unleash, PileType.Hand, blockedByNoRetrievedArrow: true);
+                    var nativeCalls = _formatCalls;
+                    _formatCalls = 0;
+                    Assert.Null(CardPreviewReader.ReadLiveCard(unleash, PileType.Hand).Entry.GlobalPreview);
+                    Assert.Equal(nativeCalls, _formatCalls);
+                }
+                finally
+                {
+                    external.Unpatch(method, HarmonyLib.HarmonyPatchType.Postfix, external.Id);
+                }
+                Assert.Equal(healed.Entry.GlobalPreview, CardPreviewReader.ReadLiveCard(unleash, PileType.Hand).Entry.GlobalPreview);
+            }
+            osty.SetCurrentHpInternal(0);
+            Assert.Null(CardPreviewReader.ReadLiveCard(unleash, PileType.Hand).Entry.GlobalPreview);
+            Assert.Null(CardPreviewReader.ReadLiveCard(protector, PileType.Hand).Entry.GlobalPreview);
+        }
+        finally
+        {
+            field.SetValue(CombatManager.Instance, prior);
+            foreach (var name in new[] { nameof(Hook.ModifyDamage), nameof(Hook.ModifyPowerAmountGiven) })
+                harmony.Unpatch(typeof(Hook).GetMethod(name)!, HarmonyLib.HarmonyPatchType.Postfix, harmony.Id);
+        }
     }
 
     [Theory]
