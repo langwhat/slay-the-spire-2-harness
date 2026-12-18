@@ -361,6 +361,10 @@ public sealed class ShopAndRestSiteLifecycleTests
         Assert.Empty(witherGaps);
         Assert.NotNull(witherText);
         Assert.Contains("counter cards left starts at 6 (shown as display_amount)", witherText);
+        Assert.Contains(witherText.Split('\n'), line =>
+            line.StartsWith("Base card · ", StringComparison.Ordinal)
+            && line.Contains("CARD.WITHER", StringComparison.Ordinal)
+            && line.Contains("deal 3 unpowered damage", StringComparison.Ordinal));
 
         var (panacheText, panacheGaps) = PowerMechanismReader.Describe(
             typeof(MegaCrit.Sts2.Core.Models.Powers.PanachePower),

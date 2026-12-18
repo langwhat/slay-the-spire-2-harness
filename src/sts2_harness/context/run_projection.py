@@ -89,6 +89,60 @@ def _json(value: native.WireModel) -> dict[str, JsonValue]:
     return _JSON_OBJECT.validate_json(value.to_json())
 
 
+def _project_enemy(
+    enemy: native.Enemy, catalog: dict[str, tuple[native.GeneratedCard, ...]]
+) -> dict[str, JsonValue]:
+    row = _json(enemy)
+    previews = catalog.get(enemy.ref, ())
+    if not previews:
+        return row
+
+    # A hover tip may describe a related card (e.g. Hang) without generating it.
+    # Withering Presence previews the card it would generate now, even at upgrades=0.
+    matches = [
+        item
+        for item in previews
+        if item.source.definition_id == "POWER.WITHERING_PRESENCE_POWER"
+        and item.card.definition_id == "CARD.WITHER"
+    ]
+    if len(matches) != 1 or not matches[0].card.text:
+        return row
+
+    preview = matches[0]
+    powers = row["powers"]
+    assert isinstance(powers, list)
+    holders = [
+        power
+        for power in powers
+        if isinstance(power, dict) and power["definition_id"] == preview.source.definition_id
+    ]
+    if len(holders) != 1:
+        return row
+
+    card = card_rules(preview.card, preview.card.text)
+    _add_card_details(card, _json(preview.card))
+    holders[0]["current_generated"] = [card]
+    catalog[enemy.ref] = tuple(item for item in previews if item is not preview)
+    return row
+
+
+def _add_card_details(row: dict[str, JsonValue], raw: dict[str, JsonValue]) -> None:
+    for field_name in (
+        "local_keywords",
+        "cost_without_global_effects",
+        *DEFAULT_FALSE_CARD_FLAGS,
+        "enchantment",
+        "affliction",
+    ):
+        value = raw.get(field_name)
+        if field_name == "local_keywords" and value == raw.get("keywords"):
+            continue
+        if field_name == "cost_without_global_effects" and value == raw.get("cost"):
+            continue
+        if value is not None and value is not False and value != []:
+            row[field_name] = value
+
+
 def _slim(
     value: JsonValue,
     definitions: dict[str, dict[str, JsonValue]] | None = None,
@@ -212,7 +266,7 @@ def definition_references(value: JsonValue) -> set[str]:
     if isinstance(identity, str) and "name" in value:
         references.add(identity)
     for name, child in value.items():
-        if name not in ("defs", "generated", "deck_upgrades"):
+        if name not in ("defs", "generated", "current_generated", "deck_upgrades"):
             references.update(definition_references(child))
     return references
 
@@ -389,20 +443,7 @@ class RunDelivery:
                 row["needs_target"] = True
             if obj.blocked_by_no_retrieved_arrow is True and actionable:
                 row["blocked_by_no_retrieved_arrow"] = True
-            for field_name in (
-                "local_keywords",
-                "cost_without_global_effects",
-                *DEFAULT_FALSE_CARD_FLAGS,
-                "enchantment",
-                "affliction",
-            ):
-                value = raw.get(field_name)
-                if field_name == "local_keywords" and value == raw.get("keywords"):
-                    continue
-                if field_name == "cost_without_global_effects" and value == raw.get("cost"):
-                    continue
-                if value is not None and value is not False and value != []:
-                    row[field_name] = value
+            _add_card_details(row, raw)
             modifier_text = observation.modifier_descriptions.get(ref)
             if modifier_text is not None:
                 row["modifier_text"] = _json(modifier_text)
@@ -521,6 +562,7 @@ class RunDelivery:
             assert isinstance(player, dict)
             for name in ("gold", "potion_slot_count", "base_orb_slots", "base_draw"):
                 player.pop(name, None)
+        catalog = dict(observation.generated)
         if self.role is native.DecisionOwner.COMBAT and isinstance(state, native.CombatState):
             if bosses := upcoming_act_bosses(source.map, state.progress):
                 progress = sections["progress"]
@@ -529,7 +571,7 @@ class RunDelivery:
             sections.update(
                 turn=state.turn,
                 hand=[object_row(ref, text=True, in_hand=True) for ref in state.piles.hand],
-                enemies=[_json(enemy) for enemy in state.enemies],
+                enemies=[_project_enemy(enemy, catalog) for enemy in state.enemies],
                 inactive_enemies=[_json(enemy) for enemy in state.inactive_enemies],
             )
             for name in ("draw", "discard", "exhaust", "other"):
@@ -731,7 +773,7 @@ class RunDelivery:
             return {"name": ref}
 
         generated: dict[str, dict[str, JsonValue]] = {}
-        for ref, cards in observation.generated.items():
+        for ref, cards in catalog.items():
             if not cards:
                 continue
             raw_entry: dict[str, JsonValue] = {

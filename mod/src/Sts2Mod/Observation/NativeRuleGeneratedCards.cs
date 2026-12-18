@@ -17,7 +17,7 @@ internal sealed partial class NativeRuleText
         foreach (var cardType in _generatedCards.OrderBy(type => ModelDb.GetId(type).ToString(), StringComparer.Ordinal))
         {
             if (DescribeGeneratedCard(cardType) is { } summary)
-                lines.Add($"{ModelLabel(cardType)} · {summary}");
+                lines.Add($"Base card · {ModelLabel(cardType)} · {summary}");
             else
                 Gap($"{cardType.Name}/generated card rule");
         }
