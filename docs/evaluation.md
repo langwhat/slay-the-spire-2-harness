@@ -8,6 +8,28 @@ Three offline evaluation paths share recorded evidence but answer different ques
 
 [Gameplay retrospectives](gameplay-retrospectives.md) describes how to choose among them after a run.
 
+## Reusing a live battle
+
+Use the first Combat request, including any opening card selection. Look for an admitted
+case in the existing `CaseStore` before replaying the run. Match its archive, recording ID,
+model sequence and endpoint. For a new case, run `admit_case` with the recording's core,
+game and Mod versions. A history rejection reports the failing sequence when available.
+Use `reach` at the original anchor to identify the first incompatible input.
+
+For a fresh battle decision, use `take_over` with `SceneStart` and the intended current
+materials. New original cases bind the sealed archive's SHA-256. With a matching digest,
+restoration reads from the verified map checkpoint and still checks the target request,
+native identities and loaded observations. A fresh scene without material replacements
+skips rebuilding the recorded conversation. Historical continuations and material
+replacements still read the prefix. A changed archive invalidates the shortcut.
+
+An omitted enemy move history equals an empty one. A reloaded map can lack the previous
+combat's played-card list when the preceding room has unloaded. This difference is
+recorded in admission evidence. Changed card lists and combat state still fail verification.
+Keep the case store with its source archive. The binding and reference files are gzip
+compressed and content-addressed. Use `CaseStore.binding` and `CaseStore.reference` to
+read them. The battle journal retains the model requests, observations and receipts.
+
 ## Frozen decision evaluation
 
 The stable evaluator runs a fixed set of recorded decisions through the current role and

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import os
 import tempfile
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, Never
 from uuid import uuid4
 
 import httpx2 as httpx
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import MISSING, Field, TypeAdapter, ValidationError
 
 from sts2_harness.client import ClientUnavailable
 from sts2_harness.client import models as native
@@ -94,12 +95,17 @@ type CaseEndpoint = Annotated[
 
 class Case(native.WireModel):
     schema_version: Literal[1] = 1
+    archive_sha256: Sha256 | MISSING = MISSING
     id: CaseId
     source: SourceRef
     checkpoint: CheckpointRef
     binding: Sha256
     evidence: Sha256
     endpoint: CaseEndpoint
+
+    def check_archive(self, digest: str) -> None:
+        if self.archive_sha256 is not MISSING and self.archive_sha256 != digest:
+            raise ArchiveError("The admitted case archive has changed.")
 
 
 class ShortcutBinding(native.WireModel):
@@ -197,6 +203,7 @@ class ReplaySpan:
 
 @dataclass(frozen=True)
 class AdmissionPlan:
+    archive_sha256: Sha256
     source: SourceRef
     manifest: Manifest
     boundary_sequence: int
@@ -275,20 +282,45 @@ def _ends_follow_on(target: native.Observation, span: ReplaySpan, stopped: bool)
 _RECORD_PAGE = 256
 
 
-def _records(journal: Journal) -> Iterator[Record]:
+def _records(journal: Journal, first: int) -> Iterator[Record]:
     """Decode records page by page so planning stops reading once the follow-on ends."""
     last = journal.operations(limit=1, attempts=False)
     end = last[-1].sequence if last else 0
-    for start in range(1, end + 1, _RECORD_PAGE):
-        yield from journal.operations(start=start, stop=start + _RECORD_PAGE - 1, attempts=False)
+    # A checkpoint is usually just a few operations before the target.
+    page = _RECORD_PAGE if first == 1 else 32
+    # Keep page ends aligned so loading cannot read beyond the last admission page.
+    page_start = first - (first - 1) % page
+    for start in range(page_start, end + 1, page):
+        yield from journal.operations(
+            start=max(first, start), stop=start + page - 1, attempts=False
+        )
 
 
 def plan_admission(request: AdmissionRequest, staging: Path) -> AdmissionPlan:
     """Select one nearest map and the original confirmed follow-on interval."""
-    Journal.archive_sha256(request.archive)
+    return _plan(request, staging)
+
+
+def plan_restore(case: Case, staging: Path) -> AdmissionPlan:
+    """A sealed, previously verified archive needs only its map-to-target interval."""
+    request = AdmissionRequest(
+        id=case.id, archive=case.source.archive, anchor=case.source.anchor, endpoint=case.endpoint
+    )
+    return _plan(request, staging, case)
+
+
+def _plan(request: AdmissionRequest, staging: Path, case: Case | None = None) -> AdmissionPlan:
+    archive_sha256 = Journal.archive_sha256(request.archive)
+    if case is not None:
+        case.check_archive(archive_sha256)
     with closing(Journal.open(request.archive)) as journal:
         manifest = journal.manifest
-        records = _records(journal)
+        checkpoint = (
+            case.checkpoint
+            if case is not None and case.archive_sha256 is not MISSING and manifest.variant is None
+            else None
+        )
+        records = _records(journal, checkpoint.boundary_sequence if checkpoint else 1)
         target = next(
             (
                 item
@@ -319,7 +351,7 @@ def plan_admission(request: AdmissionRequest, staging: Path) -> AdmissionPlan:
         stopped = False
         follow: list[ReplaySpan] = []
         end_sequence: int | None = None
-        cursor = 0
+        cursor = checkpoint.boundary_cursor if checkpoint else 0
         for record in records:
             if record.sequence >= target.sequence and not target_selected:
                 if pending or target.confirmed_operation_cursor != cursor:
@@ -392,8 +424,9 @@ def plan_admission(request: AdmissionRequest, staging: Path) -> AdmissionPlan:
         assert target_observation is not None
         if end_sequence is None:
             _unsupported(UnsupportedCause.FOLLOW_ON, target.sequence)
-        if any(gap.first_sequence <= end_sequence for gap in journal.gaps):
-            _unsupported(UnsupportedCause.HISTORY)
+        first_gap = min((gap.first_sequence for gap in journal.gaps), default=None)
+        if first_gap is not None and first_gap <= end_sequence:
+            _unsupported(UnsupportedCause.HISTORY, first_gap)
         if boundary is None:
             _unsupported(UnsupportedCause.NO_BOUNDARY)
         assert boundary is not None
@@ -403,6 +436,7 @@ def plan_admission(request: AdmissionRequest, staging: Path) -> AdmissionPlan:
         if target.confirmed_operation_cursor < cursor:
             _unsupported(UnsupportedCause.TARGET, target.sequence)
         return AdmissionPlan(
+            archive_sha256,
             SourceRef(
                 archive=journal.path.resolve(),
                 anchor=request.anchor,
@@ -540,8 +574,11 @@ class CaseStore:
     def __init__(self, directory: Path) -> None:
         self.directory = directory.resolve()
 
-    def _path(self, group: Artifact, digest: str) -> Path:
-        return self.directory / group / (digest + ".json")
+    def artifact_path(self, group: Artifact, key: str) -> Path:
+        path = self.directory / group / (key + ".json")
+        if group is Artifact.EVIDENCE or path.exists():
+            return path
+        return path.with_suffix(".json.gz")
 
     def _immutable(self, path: Path, content: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -563,15 +600,19 @@ class CaseStore:
 
     def content(self, group: Artifact, value: native.WireModel) -> str:
         content = value.model_dump_json().encode()
+        if group is not Artifact.EVIDENCE:
+            # Neighboring reads repeat the deck, descriptions and native identity bindings.
+            content = gzip.compress(content, compresslevel=3, mtime=0)
         key = sha256(content).hexdigest()
-        self._immutable(self._path(group, key), content)
+        self._immutable(self.artifact_path(group, key), content)
         return key
 
     def _read(self, group: Artifact, key: str) -> bytes:
-        content = self._path(group, key).read_bytes()
+        path = self.artifact_path(group, key)
+        content = path.read_bytes()
         if sha256(content).hexdigest() != key:
             raise ArchiveError("A case dependency has changed.")
-        return content
+        return gzip.decompress(content) if path.suffix == ".gz" else content
 
     def checkpoint_path(self, checkpoint: CheckpointRef) -> Path:
         path = self.directory / "checkpoints" / checkpoint.sha256 / "current_run.save"
@@ -598,23 +639,17 @@ class CaseStore:
         case = Case.model_validate_json((self.directory / "cases" / f"{case_id}.json").read_bytes())
         if case.id != case_id:
             raise ArchiveError("The requested case identity has changed.")
+        if case.archive_sha256 is not MISSING:
+            case.check_archive(Journal.archive_sha256(case.source.archive))
         self.checkpoint_path(case.checkpoint)
         self.reference(self.binding(case))
         self._read(Artifact.EVIDENCE, case.evidence)
         with closing(Journal.open(case.source.archive)) as journal:
             if journal.manifest.recording_id != case.source.anchor.recording_id:
                 raise ArchiveError("The referenced source recording has changed.")
-            target = next(
-                (
-                    record
-                    for record in journal.requests()
-                    if record.sequence == case.source.anchor.model_sequence
-                ),
-                None,
-            )
+            target = journal.request(case.source.anchor.model_sequence)
             if (
-                target is None
-                or target.semantic_digest != case.source.semantic_digest
+                target.semantic_digest != case.source.semantic_digest
                 or target.confirmed_operation_cursor != case.source.target_cursor
             ):
                 raise ArchiveError("The referenced source request has changed.")
@@ -654,13 +689,13 @@ async def admit_case(
             plan = plan_admission(request, Path(temporary))
             async with reach(request.archive, request.anchor) as reached:
                 if not isinstance(reached, Reached):
-                    _unsupported(UnsupportedCause.HISTORY)
+                    _unsupported(UnsupportedCause.HISTORY, reached.sequence)
                 assert isinstance(reached, Reached)
                 if (
                     reached.confirmed_operation_cursor != plan.source.target_cursor
                     or reached.semantic_digest != plan.source.semantic_digest
                 ):
-                    _unsupported(UnsupportedCause.HISTORY)
+                    _unsupported(UnsupportedCause.HISTORY, request.anchor.model_sequence)
             restorer = NativeRestorer(launch, store)
             stage = Stage.CAPTURE
             captured = await restorer.capture(
@@ -679,6 +714,7 @@ async def admit_case(
                 Artifact.EVIDENCE, AdmissionEvidence(request=request, stage=Stage.LOAD, result=None)
             )
             provisional = Case(
+                archive_sha256=plan.archive_sha256,
                 id=request.id,
                 source=plan.source,
                 checkpoint=captured.checkpoint,

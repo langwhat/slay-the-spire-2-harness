@@ -4,7 +4,7 @@ import re
 from collections.abc import Mapping
 from enum import StrEnum
 
-from pydantic import JsonValue, TypeAdapter
+from pydantic import MISSING, JsonValue, TypeAdapter
 
 from sts2_harness.client import models as native
 from sts2_harness.deck import card_rewards
@@ -58,8 +58,7 @@ class Publication(native.WireModel):
     read: IdentityRead
 
 
-# A map frontier loaded from a save starts without the room that preceded it, so the loaded
-# observation reports no room type where the recording named one; nothing else may differ.
+# A loaded map lacks the preceding room and its in-memory list of cards played.
 LOADABLE_ROOM_TYPES = ("monster", "elite", "boss", "event", "restsite", "shop", "treasure")
 
 
@@ -68,6 +67,7 @@ class AllowedMapDifference(native.WireModel):
     field_path: str = "state.progress.room_type"
     before: str
     after: None = None
+    omitted_battle_cards_played: bool = False
 
 
 class Reference(native.WireModel):
@@ -154,7 +154,19 @@ def _translate(value: JsonValue, refs: dict[str, str], field: str = "") -> JsonV
 def _difference(left: JsonValue, right: JsonValue, path: str = "") -> str | None:
     if isinstance(left, dict) and isinstance(right, dict):
         if left.keys() != right.keys():
-            return path + ".keys"
+            # The journal materializes the empty enemy move history that live reads omit.
+            if (
+                left.keys() ^ right.keys() == {"recent_moves"}
+                and left.get("recent_moves", []) == right.get("recent_moves", []) == []
+                and (
+                    path.startswith(("state.enemies[", "state.inactive_enemies["))
+                    or left.get("kind") == "enemy"
+                )
+            ):
+                left = {**left, "recent_moves": []}
+                right = {**right, "recent_moves": []}
+            else:
+                return path + ".keys"
         for key in left:
             difference = _difference(left[key], right[key], f"{path}.{key}".lstrip("."))
             if difference is not None:
@@ -669,9 +681,18 @@ def _compare_loaded(
         and state.progress.room_type in LOADABLE_ROOM_TYPES
         and loaded.progress.room_type is None
     ):
-        allowed = AllowedMapDifference(
-            source_sequence=reference.source_sequence, before=state.progress.room_type
+        omitted = (
+            state.progress.room_type in ("monster", "elite", "boss")
+            and state.battle_cards_played is not MISSING
+            and loaded.battle_cards_played is MISSING
         )
+        allowed = AllowedMapDifference(
+            source_sequence=reference.source_sequence,
+            before=state.progress.room_type,
+            omitted_battle_cards_played=omitted,
+        )
+        if omitted:
+            state = state.model_copy(update={"battle_cards_played": MISSING})
         before = before.model_copy(
             update={
                 "state": state.model_copy(

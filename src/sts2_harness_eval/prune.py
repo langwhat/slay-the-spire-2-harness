@@ -12,7 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from sts2_harness.journal import ArchiveError, Journal, Manifest, SceneVariant
 from sts2_harness.native_template import Sha256, TemplateManifest, digest
-from sts2_harness_eval.cases import Case, CaseStore
+from sts2_harness_eval.cases import Artifact, Case, CaseStore
 
 
 @dataclass(frozen=True)
@@ -160,8 +160,7 @@ class ArchivePruner:
         if not scope.complete or not scope.offline:
             raise ArchiveError("Retention inspection requires a complete offline scope.")
         paths = tuple(self._file(path) for path in scope.archives)
-        for path in paths:
-            Journal.archive_sha256(path)
+        hashes = {path: Journal.archive_sha256(path) for path in paths}
         manifests = {path: Journal.read_manifest(path) for path in paths}
         runs = {path: RunRef(path, manifest.recording_id) for path, manifest in manifests.items()}
         requested = tuple(
@@ -180,7 +179,7 @@ class ArchivePruner:
         ]
         shared: list[SharedDependency] = []
         for directory in scope.case_stores:
-            self._cases(directory, runs, roots, shared)
+            self._cases(directory, runs, hashes, roots, shared)
         reasons: dict[RunRef, list[Protection]] = {}
         for root in roots:
             run = root.source if isinstance(root, CaseDependency) else root
@@ -271,6 +270,7 @@ class ArchivePruner:
         self,
         directory: Path,
         runs: dict[Path, RunRef],
+        hashes: dict[Path, str],
         roots: list[RunRef | CaseDependency],
         shared: list[SharedDependency],
     ) -> None:
@@ -288,6 +288,7 @@ class ArchivePruner:
             source = runs.get(self._file(case.source.archive))
             if source is None or source.recording_id != case.source.anchor.recording_id:
                 raise ArchiveError("A case source is outside scope or its identity has changed.")
+            case.check_archive(hashes[source.archive])
             dependency = CaseDependency(store.directory, case.id, source)
             roots.append(dependency)
             checkpoint_path = self._file(
@@ -304,16 +305,12 @@ class ArchivePruner:
                     dependency,
                 )
             )
-            for kind, key in (
-                (SharedKind.BINDING, case.binding),
-                (SharedKind.REFERENCE, binding.reference),
-                (SharedKind.EVIDENCE, case.evidence),
+            for kind, group, key in (
+                (SharedKind.BINDING, Artifact.BINDINGS, case.binding),
+                (SharedKind.REFERENCE, Artifact.REFERENCES, binding.reference),
+                (SharedKind.EVIDENCE, Artifact.EVIDENCE, case.evidence),
             ):
-                content_path = self._file(
-                    store.directory
-                    / (kind.value + "s" if kind is not SharedKind.EVIDENCE else "evidence")
-                    / (key + ".json")
-                )
+                content_path = self._file(store.artifact_path(group, key))
                 if digest(content_path) != key:
                     raise ArchiveError("A shared case dependency has changed.")
                 shared.append(SharedDependency(kind, content_path, key, dependency))

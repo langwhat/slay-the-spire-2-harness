@@ -87,7 +87,6 @@ from sts2_harness_eval._scene import SceneSession
 from sts2_harness_eval.cases import (
     AdmissionFailure,
     AdmissionPlan,
-    AdmissionRequest,
     AfterDecisionsSpec,
     Case,
     CaseEndpoint,
@@ -95,7 +94,7 @@ from sts2_harness_eval.cases import (
     Mismatch,
     RunEndSpec,
     Stage,
-    plan_admission,
+    plan_restore,
 )
 from sts2_harness_eval.cases import (
     Unsupported as AdmissionUnsupported,
@@ -318,15 +317,7 @@ class _Takeover:
         initial_cancellations = caller.cancelling()
         try:
             with ExitStack() as resources:
-                plan = plan_admission(
-                    AdmissionRequest(
-                        id=self.case.id,
-                        archive=self.case.source.archive,
-                        anchor=self.case.source.anchor,
-                        endpoint=self.case.endpoint,
-                    ),
-                    self.restorer.store.directory,
-                )
+                plan = plan_restore(self.case, self.restorer.store.directory)
                 if plan.source != self.case.source:
                     raise ReplayRejected(
                         Rejected(
@@ -336,12 +327,12 @@ class _Takeover:
                         )
                     )
                 source = resources.enter_context(closing(Journal.open(self.case.source.archive)))
-                records = prefix(source, self.case.source.anchor)
-                target = source.request(self.case.source.anchor.model_sequence)
                 if self.variant is not None and isinstance(self.variant.start, SceneStart):
                     return await self._scene(
-                        resources, plan, source, records, self.variant, self.variant.start
+                        resources, plan, source, self.variant, self.variant.start
                     )
+                records = prefix(source, self.case.source.anchor)
+                target = source.request(self.case.source.anchor.model_sequence)
                 return await self._historical(resources, plan, source, records, target)
 
         except SessionStopped:
@@ -430,17 +421,23 @@ class _Takeover:
         resources: ExitStack,
         plan: AdmissionPlan,
         source: Journal,
-        records: tuple[Dependency, ...],
         variant: MaterialVariant,
         start: SceneStart,
     ) -> TakeoverResult:
         if source.manifest.variant is not None:
             raise VariantError("New scenes require an original verified case.")
         declared = replacements(variant)
-        materials = Materials(declared)
-        materials.preflight(
-            tuple(record for record in records if isinstance(record, (ModelRecord, MaterialRecord)))
-        )
+        # A fresh scene consumes no historical messages. Replacements still need
+        # every recorded material version, and unsealed cases need full preflight.
+        if declared or self.case.archive_sha256 is MISSING:
+            records = prefix(source, self.case.source.anchor)
+            Materials(declared).preflight(
+                tuple(
+                    record
+                    for record in records
+                    if isinstance(record, (ModelRecord, MaterialRecord))
+                )
+            )
         if not isinstance(plan.target.state, native.CombatState):
             return TakeoverUnsupported(
                 self.branch,

@@ -28,7 +28,6 @@ from sts2_harness.native_template import NativeTemplate
 from sts2_harness_eval.cases import (
     AdmissionFailure,
     AdmissionPlan,
-    AdmissionRequest,
     Case,
     CaseStore,
     CheckpointRef,
@@ -37,7 +36,7 @@ from sts2_harness_eval.cases import (
     ShortcutBinding,
     Unsupported,
     UnsupportedCause,
-    plan_admission,
+    plan_restore,
 )
 from sts2_harness_eval.checkpoints import (
     CheckpointClient,
@@ -591,15 +590,7 @@ class NativeRestorer:
     ) -> AsyncGenerator[LoadedTarget]:
         binding = self.store.binding(case)
         reference = self.store.reference(binding)
-        plan = plan_admission(
-            AdmissionRequest(
-                id=case.id,
-                archive=case.source.archive,
-                anchor=case.source.anchor,
-                endpoint=case.endpoint,
-            ),
-            self.store.directory,
-        )
+        plan = plan_restore(case, self.store.directory)
         if plan.source != case.source:
             raise CheckpointUncertain("The original request dependency changed.")
         self._recipe(plan, case.checkpoint)
